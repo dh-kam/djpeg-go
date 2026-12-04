@@ -2,6 +2,7 @@ package marker
 
 import (
 	"errors"
+	"github.com/dh-kam/djpeg-go/internal/domain"
 	"io"
 )
 
@@ -11,10 +12,10 @@ func NewDecompressor() *Decompressor {
 	d := &Decompressor{}
 
 	// Zero out table pointers
-	for i := 0; i < NumQuantTbls; i++ {
+	for i := 0; i < domain.NumQuantTbls; i++ {
 		d.QuantTbls[i] = nil
 	}
-	for i := 0; i < NumHuffTbls; i++ {
+	for i := 0; i < domain.NumHuffTbls; i++ {
 		d.DCHuffTbls[i] = nil
 		d.ACHuffTbls[i] = nil
 	}
@@ -245,8 +246,8 @@ func (d *Decompressor) Abort() {
 	d.ImageWidth = 0
 	d.ImageHeight = 0
 	d.NumComponents = 0
-	d.JPEGColorSpace = CSUnknown
-	d.OutColorSpace = CSUnknown
+	d.JPEGColorSpace = domain.CSUnknown
+	d.OutColorSpace = domain.CSUnknown
 	d.OutputWidth = 0
 	d.OutputHeight = 0
 	d.OutColorComponents = 0
@@ -269,7 +270,7 @@ func (d *Decompressor) Abort() {
 	d.YDensity = 1
 	d.SawAdobeMarker = false
 	d.AdobeTransform = 0
-	d.ColorTransform = CTNone
+	d.ColorTransform = domain.CTNone
 	d.CCIR601Sampling = false
 }
 
@@ -290,8 +291,8 @@ func (d *Decompressor) ResyncToRestart(desired int) error {
 }
 
 // GetQuantTable returns the quantization table at the given index, or nil.
-func (d *Decompressor) GetQuantTable(index int) *QuantTable {
-	if index < 0 || index >= NumQuantTbls {
+func (d *Decompressor) GetQuantTable(index int) *domain.QuantTable {
+	if index < 0 || index >= domain.NumQuantTbls {
 		return nil
 	}
 	return d.QuantTbls[index]
@@ -299,8 +300,8 @@ func (d *Decompressor) GetQuantTable(index int) *QuantTable {
 
 // GetHuffTable returns the Huffman table at the given index.
 // isDC selects DC (true) or AC (false) tables.
-func (d *Decompressor) GetHuffTable(index int, isDC bool) *HuffTable {
-	if index < 0 || index >= NumHuffTbls {
+func (d *Decompressor) GetHuffTable(index int, isDC bool) *domain.HuffTable {
+	if index < 0 || index >= domain.NumHuffTbls {
 		return nil
 	}
 	if isDC {
@@ -342,7 +343,7 @@ func (d *Decompressor) ValidateHeader() error {
 	}
 	for ci := 0; ci < d.NumComponents; ci++ {
 		qt := d.CompInfo[ci].QuantTblNo
-		if qt < 0 || qt >= NumQuantTbls {
+		if qt < 0 || qt >= domain.NumQuantTbls {
 			return ErrNoQuantTable
 		}
 	}

@@ -4,6 +4,7 @@ package marker
 
 import (
 	"errors"
+	"github.com/dh-kam/djpeg-go/internal/domain"
 	"io"
 )
 
@@ -64,61 +65,6 @@ const (
 	M_TEM   = 0x01
 )
 
-// Constants from jpeglib.h.
-const (
-	DCTSize          = 8
-	DCTSize2         = 64
-	NumQuantTbls     = 4
-	NumHuffTbls      = 4
-	NumArithTbls     = 16
-	MaxCompsInScan   = 4
-	MaxSampFactor    = 4
-	MaxBlocksInMCU   = 10
-	MaxComponents    = 10
-	JPEGMaxDimension = 65500
-	RGBPixelSize     = 3
-)
-
-// Color space enumeration.
-type ColorSpace int
-
-const (
-	CSUnknown   ColorSpace = iota
-	CSGrayScale            // monochrome
-	CSRGB                  // red/green/blue, standard RGB (sRGB)
-	CSYCbCr                // Y/Cb/Cr (also known as YUV)
-	CSCMYK                 // C/M/Y/K
-	CSYCCK                 // Y/Cb/Cr/K
-	CSBGRGB                // big gamut red/green/blue
-	CSBGYCC                // big gamut Y/Cb/Cr
-)
-
-// Color transform enumeration.
-type ColorTransform int
-
-const (
-	CTNone          ColorTransform = 0
-	CTSubtractGreen ColorTransform = 1
-)
-
-// DCT method enumeration.
-type DCTMethod int
-
-const (
-	DCTISlow DCTMethod = iota
-	DCTIFast
-	DCTFloat
-)
-
-// Dither mode enumeration.
-type DitherMode int
-
-const (
-	DitherNone DitherMode = iota
-	DitherOrdered
-	DitherFS
-)
-
 // Return codes for marker reading / consume_input.
 const (
 	JPEGSuspended        = 0
@@ -142,19 +88,6 @@ const (
 	DStateBufPost  = 209
 	DStateStopping = 210
 )
-
-// Quantization table: 64 values in natural (row-major) order.
-type QuantTable struct {
-	QuantVal  [DCTSize2]uint16
-	SentTable bool
-}
-
-// Huffman table.
-type HuffTable struct {
-	Bits      [17]uint8 // Bits[k] = # of symbols with code length k; Bits[0] unused
-	HuffVal   [256]uint8
-	SentTable bool
-}
 
 // ComponentInfo holds basic info about one component (color channel).
 type ComponentInfo struct {
@@ -186,7 +119,7 @@ type ComponentInfo struct {
 	LastRowHeight  int
 
 	// Saved quantization table for component
-	QuantTable *QuantTable
+	QuantTable *domain.QuantTable
 
 	// Private per-component DCT/IDCT storage
 	DCTTable interface{}
@@ -212,21 +145,21 @@ type Decompressor struct {
 	ImageWidth     int
 	ImageHeight    int
 	NumComponents  int
-	JPEGColorSpace ColorSpace
+	JPEGColorSpace domain.ColorSpace
 
 	// Decompression parameters (set before StartDecompress)
-	OutColorSpace            ColorSpace
+	OutColorSpace            domain.ColorSpace
 	ScaleNum                 uint
 	ScaleDenom               uint
 	OutputGamma              float64
 	BufferedImage            bool
 	RawDataOut               bool
-	DCTMethod                DCTMethod
+	DCTMethod                domain.IDCTMethod
 	DoFancyUpsampling        bool
 	DisableChromaIDCTScaling bool
 	DoBlockSmoothing         bool
 	QuantizeColors           bool
-	DitherMode               DitherMode
+	DitherMode               domain.DitherMode
 	TwoPassQuantize          bool
 	DesiredNumColors         int
 	Enable1PassQuant         bool
@@ -255,9 +188,9 @@ type Decompressor struct {
 	ProgressiveMode bool
 	ArithCodeFlag   bool
 
-	ArithDCL [NumArithTbls]uint8
-	ArithDCU [NumArithTbls]uint8
-	ArithACK [NumArithTbls]uint8
+	ArithDCL [domain.NumArithTbls]uint8
+	ArithDCU [domain.NumArithTbls]uint8
+	ArithACK [domain.NumArithTbls]uint8
 
 	RestartInterval uint
 
@@ -270,7 +203,7 @@ type Decompressor struct {
 	YDensity         uint16
 	SawAdobeMarker   bool
 	AdobeTransform   uint8
-	ColorTransform   ColorTransform
+	ColorTransform   domain.ColorTransform
 	CCIR601Sampling  bool
 
 	MarkerList *SavedMarker
@@ -285,11 +218,11 @@ type Decompressor struct {
 
 	// Per-scan fields
 	CompsInScan    int
-	CurCompInfo    [MaxCompsInScan]*ComponentInfo
+	CurCompInfo    [domain.MaxCompsInScan]*ComponentInfo
 	MCUsPerRow     int
 	MCURowsInScan  int
 	BlocksInMCU    int
-	MCUMembership  [MaxBlocksInMCU]int
+	MCUMembership  [domain.MaxBlocksInMCU]int
 	Ss, Se, Ah, Al int
 
 	BlockSize    int
@@ -302,9 +235,9 @@ type Decompressor struct {
 	GlobalState int
 
 	// Tables
-	QuantTbls  [NumQuantTbls]*QuantTable
-	DCHuffTbls [NumHuffTbls]*HuffTable
-	ACHuffTbls [NumHuffTbls]*HuffTable
+	QuantTbls  [domain.NumQuantTbls]*domain.QuantTable
+	DCHuffTbls [domain.NumHuffTbls]*domain.HuffTable
+	ACHuffTbls [domain.NumHuffTbls]*domain.HuffTable
 
 	// Coefficient bits for progressive
 	CoefBits [][]int
@@ -356,8 +289,3 @@ var (
 	ErrDACIndex          = errors.New("jpeg: bogus DAC index")
 	ErrDACValue          = errors.New("jpeg: bogus DAC value")
 )
-
-// JDivRoundUp divides a by b, rounding up (integer ceiling division).
-func JDivRoundUp(a, b int) int {
-	return (a + b - 1) / b
-}

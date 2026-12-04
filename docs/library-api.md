@@ -11,6 +11,52 @@ provides stable entry points for external Go modules that need libjpeg-style
 JPEG decompressor behavior. The `cmd/djpeg` command is a frontend and parity
 tool, not the primary library contract.
 
+## Recommended Entry Point: `codec`
+
+For most applications use the `codec` package. It is the SDK facade: one
+`Decoder` interface, a config-driven factory, context support, an input size
+cap, and reporting of which backend decoded the image.
+
+```go
+import "github.com/dh-kam/djpeg-go/codec"
+
+dec, err := codec.NewDecoder(codec.Config{
+	// Ordered backends: one entry decodes with it, several form a fallback chain.
+	Backends:      []codec.Backend{codec.BackendDjpeg, codec.BackendStdlib},
+	Options:       []libjpeg.Option{libjpeg.WithCompatibility(libjpeg.CompatibilityPopplerPDF)},
+	MaxInputBytes: 64 << 20, // 0 = unlimited
+})
+if err != nil {
+	return err // errors.Is(err, codec.ErrInvalidConfig)
+}
+
+res, err := dec.DecodeRasterContext(ctx, r)
+if err != nil {
+	return err
+}
+raster := res.Raster // *libjpeg.Raster: Gray8, RGB24 or CMYK32
+used := res.Backend  // codec.BackendDjpeg or codec.BackendStdlib
+```
+
+| Topic | Behavior |
+|---|---|
+| Methods | `DecodeRaster`/`DecodeConfig` (shorthand for `context.Background()`), `DecodeRasterContext`/`DecodeConfigContext` (return `*Result`/`*ConfigResult` with the `Backend` used). |
+| Options | `Config.Options` are defaults; per-call options are appended and override them. |
+| Fallback | Backends are tried in order; the first success wins. All failing returns one error wrapping every backend's error (`errors.Is` works for each). A single backend returns its error unchanged. |
+| Unsupported options | `BackendStdlib` returns `libjpeg.ErrUnsupported` for scaling, quantization, raw output and similar options, so a chain moves on to the next backend. Pure quality options (IDCT, upsampling, compatibility profile) are ignored by it. |
+| Input limit | `MaxInputBytes` caps what is read; exceeding it returns `codec.ErrInputTooLarge` (also matches `libjpeg.ErrMemoryLimit`). A limit, a fallback chain or a cancellable context buffers the input in memory; otherwise a single backend reads the reader directly. |
+| Cancellation | Decoders cannot be interrupted. With a cancellable context the input is buffered (reading stops once the context is done), the decode runs on its own goroutine, and a cancelled call returns `ctx.Err()` immediately while the abandoned decode finishes in the background. The caller's reader is not touched after the call returns. |
+| Concurrency | A `Decoder` is safe for concurrent use. |
+| Output layout | Gray8 for 1 component, RGB24 for 3, CMYK32 for 4, regardless of backend. CMYK samples keep libjpeg raw polarity (Adobe files store inverted CMYK, 0 = full ink). |
+| Metadata | `DecodeConfig` reports consistent `SawAdobeMarker`, `AdobeTransform`, `InputComponents`, `InputColorSpace` and related fields on every backend. |
+
+The rest of this guide documents the root `libjpeg` package, which `codec`
+builds on. Treat the lower-level APIs (`NewDecoder` on the root package,
+scanline reading, coefficient and raw component output, mutable decoder
+parameters, marker processors, tables) as advanced libjpeg-compatible
+functionality. See [stability.md](stability.md) for what is covered by
+compatibility promises.
+
 ## Choosing an API
 
 Use `Decode` when you want an `image.Image` and standard Go image
@@ -493,15 +539,19 @@ The default compatibility mode preserves the current IJG 9f exact-parity path.
 raster, err := libjpeg.DecodeRaster(r)
 ```
 
-For PDF DCT streams that should match Poppler or ImageMagick style output, use
-the Poppler compatibility preset:
+To match libjpeg-turbo based decoders (ImageMagick, Poppler, browsers, Pillow),
+use the libjpeg-turbo profile:
 
 ```go
 raster, err := libjpeg.DecodeRaster(
 	r,
-	libjpeg.WithCompatibility(libjpeg.CompatibilityPopplerPDF),
+	libjpeg.WithCompatibility(libjpeg.CompatibilityLibjpegTurbo),
 )
 ```
+
+`CompatibilityPopplerPDF` currently behaves identically (it names the PDF DCT
+stream use case); prefer `CompatibilityLibjpegTurbo` when you just want
+libjpeg-turbo output.
 
 This uses the libjpeg-style integer IDCT default, 8x8 chroma IDCT, and fancy
 upsampling for the PDF fixture class that matches Poppler/ImageMagick output.
@@ -510,7 +560,7 @@ Keep it opt-in because changing the default would break IJG 9f exact parity.
 The CLI/debug equivalent is:
 
 ```bash
-djpeg --compatibility poppler-pdf --ppm input.jpg > output.ppm
+djpeg --compatibility libjpeg-turbo --ppm input.jpg > output.ppm
 ```
 
 `WithTurboFancy()` and `--turbo-fancy` remain as deprecated aliases:
@@ -993,6 +1043,7 @@ decoder inputs, including non-seekable readers. Use `DecodeCoefficients` or
 | `--colors 64` | `libjpeg.WithQuantizeColors(64)` |
 | `--dither fs` | `libjpeg.WithDitherMode(libjpeg.DitherFloydSteinberg)` |
 | `--onepass` | `libjpeg.WithQuantizationMode(libjpeg.QuantizationOnePass)` |
+| `--compatibility libjpeg-turbo` | `libjpeg.WithCompatibility(libjpeg.CompatibilityLibjpegTurbo)` |
 | `--compatibility poppler-pdf` | `libjpeg.WithCompatibility(libjpeg.CompatibilityPopplerPDF)` |
 | `--turbo-fancy` | `libjpeg.WithTurboFancy()` deprecated alias |
 | `--input-colorspace rgb` | `libjpeg.WithInputColorSpace(libjpeg.InputRGB)` |
@@ -1030,14 +1081,13 @@ package rules for external consumers.
 
 ## Compatibility Notes
 
-- Baseline and extended sequential non-progressive JPEGs are the supported
-  paths, including Huffman and arithmetic entropy coding.
-- Progressive JPEG scanlines, raw component output, and coefficients can be
-  decoded by one-shot APIs and low-level decoder inputs, including non-seekable
-  readers.
+- All coding processes (baseline, extended sequential, progressive) are
+  supported with Huffman and arithmetic entropy coding. Scanlines, raw
+  component output, and coefficients can be decoded by one-shot APIs and
+  low-level decoder inputs, including non-seekable readers.
 - `Decode` returns a `*Raster` behind the `image.Image` interface. This keeps
   raw bytes available without forcing an RGBA allocation.
 - The package does not call `image.RegisterFormat` automatically. Use
   `libjpeg.Decode` explicitly when you need this decoder's parity behavior.
 - The default option set is chosen to preserve IJG 9f exact parity for the
-  current random100 corpus.
+  current random100 corpus (`CompatibilityDefault`).

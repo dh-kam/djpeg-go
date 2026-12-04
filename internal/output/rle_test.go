@@ -12,10 +12,10 @@ func TestRLEWriterGrayscale(t *testing.T) {
 	w := &rleWriter{}
 
 	info := &ImageInfo{
-		Width:        4,
-		Height:       2,
+		Width:         4,
+		Height:        2,
 		NumComponents: 1,
-		ColorSpace:   ColorSpaceGrayscale,
+		ColorSpace:    ColorSpaceGrayscale,
 	}
 
 	if err := w.Start(&buf, info); err != nil {
@@ -54,10 +54,10 @@ func TestRLEWriterRGB(t *testing.T) {
 	w := &rleWriter{}
 
 	info := &ImageInfo{
-		Width:        2,
-		Height:       1,
+		Width:         2,
+		Height:        1,
 		NumComponents: 3,
-		ColorSpace:   ColorSpaceRGB,
+		ColorSpace:    ColorSpaceRGB,
 	}
 
 	if err := w.Start(&buf, info); err != nil {
@@ -97,10 +97,10 @@ func TestRLEWriterTooLarge(t *testing.T) {
 	w := &rleWriter{}
 
 	info := &ImageInfo{
-		Width:        40000,
-		Height:       1,
+		Width:         40000,
+		Height:        1,
 		NumComponents: 1,
-		ColorSpace:   ColorSpaceGrayscale,
+		ColorSpace:    ColorSpaceGrayscale,
 	}
 
 	err := w.Start(&buf, info)
@@ -116,10 +116,10 @@ func TestRLEWriterTooManyScanlines(t *testing.T) {
 	w := &rleWriter{}
 
 	info := &ImageInfo{
-		Width:        2,
-		Height:       1,
+		Width:         2,
+		Height:        1,
 		NumComponents: 1,
-		ColorSpace:   ColorSpaceGrayscale,
+		ColorSpace:    ColorSpaceGrayscale,
 	}
 
 	if err := w.Start(&buf, info); err != nil {

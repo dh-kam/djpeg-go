@@ -12,10 +12,10 @@ func TestTargaWriterColor(t *testing.T) {
 	w := &targaWriter{}
 
 	info := &ImageInfo{
-		Width:        2,
-		Height:       2,
+		Width:         2,
+		Height:        2,
 		NumComponents: 3,
-		ColorSpace:   ColorSpaceRGB,
+		ColorSpace:    ColorSpaceRGB,
 	}
 
 	if err := w.Start(&buf, info); err != nil {
@@ -93,10 +93,10 @@ func TestTargaWriterGrayscale(t *testing.T) {
 	w := &targaWriter{}
 
 	info := &ImageInfo{
-		Width:        4,
-		Height:       1,
+		Width:         4,
+		Height:        1,
 		NumComponents: 1,
-		ColorSpace:   ColorSpaceGrayscale,
+		ColorSpace:    ColorSpaceGrayscale,
 	}
 
 	if err := w.Start(&buf, info); err != nil {

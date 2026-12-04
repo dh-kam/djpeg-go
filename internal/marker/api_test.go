@@ -2,6 +2,7 @@ package marker
 
 import (
 	"bytes"
+	"github.com/dh-kam/djpeg-go/internal/domain"
 	"testing"
 )
 
@@ -89,7 +90,7 @@ func TestDecompressorValidateHeader(t *testing.T) {
 				d.CompInfo = []ComponentInfo{
 					{QuantTblNo: 0},
 				}
-				d.QuantTbls[0] = &QuantTable{}
+				d.QuantTbls[0] = &domain.QuantTable{}
 			},
 			wantErr: false,
 		},
@@ -149,7 +150,7 @@ func TestDecompressorValidateHeader(t *testing.T) {
 
 func TestDecompressorGetQuantTable(t *testing.T) {
 	d := NewDecompressor()
-	d.QuantTbls[0] = &QuantTable{}
+	d.QuantTbls[0] = &domain.QuantTable{}
 
 	qt := d.GetQuantTable(0)
 	if qt == nil {
@@ -166,16 +167,16 @@ func TestDecompressorGetQuantTable(t *testing.T) {
 		t.Error("GetQuantTable(-1) should be nil")
 	}
 
-	qt = d.GetQuantTable(NumQuantTbls)
+	qt = d.GetQuantTable(domain.NumQuantTbls)
 	if qt != nil {
-		t.Errorf("GetQuantTable(%d) should be nil", NumQuantTbls)
+		t.Errorf("GetQuantTable(%d) should be nil", domain.NumQuantTbls)
 	}
 }
 
 func TestDecompressorGetHuffTable(t *testing.T) {
 	d := NewDecompressor()
-	d.DCHuffTbls[0] = &HuffTable{}
-	d.ACHuffTbls[1] = &HuffTable{}
+	d.DCHuffTbls[0] = &domain.HuffTable{}
+	d.ACHuffTbls[1] = &domain.HuffTable{}
 
 	ht := d.GetHuffTable(0, true)
 	if ht == nil {
@@ -495,7 +496,7 @@ func TestDecompressorReadHeaderFullYCbCr(t *testing.T) {
 	if d.ImageWidth != 8 || d.ImageHeight != 8 {
 		t.Errorf("dimensions = %dx%d, want 8x8", d.ImageWidth, d.ImageHeight)
 	}
-	if d.OutColorSpace != CSRGB {
-		t.Errorf("OutColorSpace = %d, want CSRGB", d.OutColorSpace)
+	if d.OutColorSpace != domain.CSRGB {
+		t.Errorf("OutColorSpace = %d, want domain.CSRGB", d.OutColorSpace)
 	}
 }

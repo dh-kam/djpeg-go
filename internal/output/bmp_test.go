@@ -13,10 +13,10 @@ func TestBMPWriterColor(t *testing.T) {
 	w := &bmpWriter{}
 
 	info := &ImageInfo{
-		Width:        2,
-		Height:       2,
+		Width:         2,
+		Height:        2,
 		NumComponents: 3,
-		ColorSpace:   ColorSpaceRGB,
+		ColorSpace:    ColorSpaceRGB,
 	}
 
 	if err := w.Start(&buf, info); err != nil {
@@ -118,10 +118,10 @@ func TestBMPWriterGrayscale(t *testing.T) {
 	w := &bmpWriter{}
 
 	info := &ImageInfo{
-		Width:        4,
-		Height:       2,
+		Width:         4,
+		Height:        2,
 		NumComponents: 1,
-		ColorSpace:   ColorSpaceGrayscale,
+		ColorSpace:    ColorSpaceGrayscale,
 	}
 
 	if err := w.Start(&buf, info); err != nil {
@@ -207,10 +207,10 @@ func TestBMPWriterTooManyScanlines(t *testing.T) {
 	w := &bmpWriter{}
 
 	info := &ImageInfo{
-		Width:        2,
-		Height:       1,
+		Width:         2,
+		Height:        1,
 		NumComponents: 3,
-		ColorSpace:   ColorSpaceRGB,
+		ColorSpace:    ColorSpaceRGB,
 	}
 
 	if err := w.Start(&buf, info); err != nil {

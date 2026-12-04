@@ -41,7 +41,7 @@ type Options struct {
 	InputColorSpace  string `flag:"input-colorspace" usage:"Interpret JPEG samples as auto, grayscale, rgb, ycbcr, cmyk, ycck, big-gamut-rgb, or big-gamut-ycbcr"`
 	OutputColorSpace string `flag:"output-colorspace" usage:"Force output samples as auto, grayscale, rgb, ycbcr, cmyk, ycck, big-gamut-rgb, or big-gamut-ycbcr"`
 	ColorTransform   string `flag:"color-transform" usage:"Inverse color transform: auto, none, subtract-green"`
-	Compatibility    string `flag:"compatibility" usage:"Compatibility profile: default, ijg9, poppler-pdf"`
+	Compatibility    string `flag:"compatibility" usage:"Compatibility profile: default, ijg9, libjpeg-turbo, poppler-pdf"`
 	TurboFancy       bool   `flag:"turbo-fancy" usage:"Deprecated alias for --compatibility poppler-pdf"`
 	CPUProfile       string `flag:"cpuprofile" usage:"Write CPU profile to FILE"`
 
@@ -60,7 +60,11 @@ type Options struct {
 
 // VersionString returns the CLI version shown by --version.
 func VersionString() string {
-	return fmt.Sprintf("djpeg-go %s (commit %s, built %s, based on IJG libjpeg %s)", Version, Commit, Date, UpstreamVersion)
+	version := Version
+	if version == "dev" {
+		version = djpeg.Version()
+	}
+	return fmt.Sprintf("djpeg-go %s (commit %s, built %s, based on IJG libjpeg %s)", version, Commit, Date, UpstreamVersion)
 }
 
 // NewRootCommand creates the djpeg root command.
@@ -84,7 +88,7 @@ func NewRootCommand() *cobra.Command {
 		String("input-colorspace", "auto", "Interpret JPEG samples as auto, grayscale, rgb, ycbcr, cmyk, ycck, big-gamut-rgb, or big-gamut-ycbcr").
 		String("output-colorspace", "auto", "Force output samples as auto, grayscale, rgb, ycbcr, cmyk, ycck, big-gamut-rgb, or big-gamut-ycbcr").
 		String("color-transform", "auto", "Inverse color transform: auto, none, subtract-green").
-		String("compatibility", "default", "Compatibility profile: default, ijg9, poppler-pdf").
+		String("compatibility", "default", "Compatibility profile: default, ijg9, libjpeg-turbo, poppler-pdf").
 		Bool("turbo-fancy", false, "Deprecated alias for --compatibility poppler-pdf").
 		String("cpuprofile", "", "Write CPU profile to FILE").
 		Bool("ppm", false, "Output PPM/PGM format").

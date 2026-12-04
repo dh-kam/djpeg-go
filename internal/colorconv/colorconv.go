@@ -1,0 +1,139 @@
+// Package colorconv provides the color conversion lookup tables of the
+// decompression pipeline (jdcolor.c): the fixed-point YCbCr and big-gamut
+// YCbCr to RGB tables and the RGB to luma tables.
+//
+// It depends only on the domain package.
+package colorconv
+
+import "github.com/dh-kam/djpeg-go/internal/domain"
+
+const (
+	scaleBits = 16
+	oneHalf   = 1 << (scaleBits - 1)
+)
+
+// fix scales a real number to SCALEBITS fixed point (the FIX() macro).
+func fix(x float64) int32 {
+	return int32(x*(1<<scaleBits) + 0.5)
+}
+
+// Tables are the precomputed lookup tables for one JPEG-to-output conversion.
+// A table set that a conversion does not need is nil.
+//
+// YCbCr to RGB, indexed by the 8-bit Cb or Cr sample:
+//
+//	R = Y + CrR[Cr]
+//	G = Y + (CbG[Cb] + CrG[Cr]) >> 16
+//	B = Y + CbB[Cb]
+//
+// CrR and CbB are already descaled; CrG and CbG are still scaled by 2^16
+// (CbG includes the rounding term).
+type Tables struct {
+	CrR, CbB, CrG, CbG []int
+
+	// RGB to luma: Y = (RY[R] + GY[G] + BY[B]) >> 16 (BY includes rounding).
+	RY, GY, BY []int32
+
+	consts Constants
+}
+
+// Constants selects the YCbCr coefficients the tables are built from.
+type Constants int
+
+const (
+	// ConstantsIJG are the libjpeg 9 coefficients (1.402, 1.772, 0.714136286,
+	// 0.344136286).
+	ConstantsIJG Constants = iota
+	// ConstantsTurbo are the libjpeg-turbo coefficients (1.40200, 1.77200,
+	// 0.71414, 0.34414), used to match output of libjpeg-turbo based decoders
+	// such as ImageMagick and Poppler.
+	ConstantsTurbo
+)
+
+// NewTables builds the lookup tables needed to convert samples of color space
+// jpeg to color space out with the libjpeg 9 coefficients. Unknown color
+// spaces behave like YCbCr (input) and RGB (output).
+func NewTables(jpeg, out domain.ColorSpace) *Tables {
+	return NewTablesFor(jpeg, out, ConstantsIJG)
+}
+
+// NewTablesFor is NewTables with an explicit choice of YCbCr coefficients.
+func NewTablesFor(jpeg, out domain.ColorSpace, c Constants) *Tables {
+	jpeg, out = domain.NormalizeConversion(jpeg, out)
+	t := &Tables{consts: c}
+	switch out {
+	case domain.CSGrayScale:
+		if jpeg == domain.CSRGB {
+			t.buildRGBYTables()
+		}
+	case domain.CSRGB:
+		switch jpeg {
+		case domain.CSYCbCr:
+			t.buildYCCTables()
+		case domain.CSBGYCC:
+			t.buildBigGamutYCCTables()
+		}
+	case domain.CSCMYK:
+		if jpeg == domain.CSYCCK {
+			t.buildYCCTables()
+		}
+	case domain.CSYCCK:
+		if jpeg == domain.CSCMYK {
+			t.buildRGBYTables()
+		}
+	}
+	return t
+}
+
+// buildYCCTables builds the standard YCbCr to RGB tables:
+//
+//	R = Y + 1.402 * (Cr - 128)
+//	G = Y - 0.344136286 * (Cb - 128) - 0.714136286 * (Cr - 128)
+//	B = Y + 1.772 * (Cb - 128)
+func (t *Tables) buildYCCTables() {
+	t.alloc()
+	crG, cbG := 0.714136286, 0.344136286
+	if t.consts == ConstantsTurbo {
+		crG, cbG = 0.71414, 0.34414
+	}
+	for i := 0; i <= domain.MaxJSample; i++ {
+		x := int32(i - domain.CenterJSample)
+		t.CrR[i] = int((fix(1.402)*x + oneHalf) >> scaleBits)
+		t.CbB[i] = int((fix(1.772)*x + oneHalf) >> scaleBits)
+		t.CrG[i] = int((-fix(crG)) * x)
+		t.CbG[i] = int((-fix(cbG))*x + oneHalf)
+	}
+}
+
+// buildBigGamutYCCTables builds the wide gamut (bg-sYCC) tables, which use
+// twice the standard coefficients.
+func (t *Tables) buildBigGamutYCCTables() {
+	t.alloc()
+	for i := 0; i <= domain.MaxJSample; i++ {
+		x := int32(i - domain.CenterJSample)
+		t.CrR[i] = int((fix(2.804)*x + oneHalf) >> scaleBits)
+		t.CbB[i] = int((fix(3.544)*x + oneHalf) >> scaleBits)
+		t.CrG[i] = int((-fix(1.428272572)) * x)
+		t.CbG[i] = int((-fix(0.688272572))*x + oneHalf)
+	}
+}
+
+// buildRGBYTables builds the RGB to luma tables:
+// Y = 0.299 * R + 0.587 * G + 0.114 * B.
+func (t *Tables) buildRGBYTables() {
+	t.RY = make([]int32, domain.MaxJSample+1)
+	t.GY = make([]int32, domain.MaxJSample+1)
+	t.BY = make([]int32, domain.MaxJSample+1)
+	for i := int32(0); i <= domain.MaxJSample; i++ {
+		t.RY[i] = fix(0.299) * i
+		t.GY[i] = fix(0.587) * i
+		t.BY[i] = fix(0.114)*i + oneHalf
+	}
+}
+
+func (t *Tables) alloc() {
+	t.CrR = make([]int, domain.MaxJSample+1)
+	t.CbB = make([]int, domain.MaxJSample+1)
+	t.CrG = make([]int, domain.MaxJSample+1)
+	t.CbG = make([]int, domain.MaxJSample+1)
+}

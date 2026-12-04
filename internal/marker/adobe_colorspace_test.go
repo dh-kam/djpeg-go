@@ -1,16 +1,19 @@
 package marker
 
-import "testing"
+import (
+	"github.com/dh-kam/djpeg-go/internal/domain"
+	"testing"
+)
 
 func TestDefaultDecompressParmsAdobeThreeComponentTransforms(t *testing.T) {
 	tests := []struct {
 		name      string
 		transform uint8
-		want      ColorSpace
+		want      domain.ColorSpace
 	}{
-		{name: "transform_0_rgb", transform: 0, want: CSRGB},
-		{name: "transform_1_ycbcr", transform: 1, want: CSYCbCr},
-		{name: "unknown_transform_assumes_ycbcr", transform: 2, want: CSYCbCr},
+		{name: "transform_0_rgb", transform: 0, want: domain.CSRGB},
+		{name: "transform_1_ycbcr", transform: 1, want: domain.CSYCbCr},
+		{name: "unknown_transform_assumes_ycbcr", transform: 2, want: domain.CSYCbCr},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -19,7 +22,7 @@ func TestDefaultDecompressParmsAdobeThreeComponentTransforms(t *testing.T) {
 			if d.JPEGColorSpace != tt.want {
 				t.Fatalf("JPEGColorSpace = %v, want %v", d.JPEGColorSpace, tt.want)
 			}
-			if d.OutColorSpace != CSRGB {
+			if d.OutColorSpace != domain.CSRGB {
 				t.Fatalf("OutColorSpace = %v, want RGB", d.OutColorSpace)
 			}
 		})
@@ -30,11 +33,11 @@ func TestDefaultDecompressParmsAdobeFourComponentTransforms(t *testing.T) {
 	tests := []struct {
 		name      string
 		transform uint8
-		want      ColorSpace
+		want      domain.ColorSpace
 	}{
-		{name: "transform_0_cmyk", transform: 0, want: CSCMYK},
-		{name: "transform_1_assumes_ycck", transform: 1, want: CSYCCK},
-		{name: "transform_2_ycck", transform: 2, want: CSYCCK},
+		{name: "transform_0_cmyk", transform: 0, want: domain.CSCMYK},
+		{name: "transform_1_assumes_ycck", transform: 1, want: domain.CSYCCK},
+		{name: "transform_2_ycck", transform: 2, want: domain.CSYCCK},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -43,7 +46,7 @@ func TestDefaultDecompressParmsAdobeFourComponentTransforms(t *testing.T) {
 			if d.JPEGColorSpace != tt.want {
 				t.Fatalf("JPEGColorSpace = %v, want %v", d.JPEGColorSpace, tt.want)
 			}
-			if d.OutColorSpace != CSCMYK {
+			if d.OutColorSpace != domain.CSCMYK {
 				t.Fatalf("OutColorSpace = %v, want CMYK", d.OutColorSpace)
 			}
 		})
@@ -53,13 +56,13 @@ func TestDefaultDecompressParmsAdobeFourComponentTransforms(t *testing.T) {
 func TestDefaultDecompressParmsComponentIDsPrecedeAdobe(t *testing.T) {
 	rgb := adobeDecompressor(3, 1, []int{'R', 'G', 'B'})
 	defaultDecompressParms(rgb)
-	if rgb.JPEGColorSpace != CSRGB {
+	if rgb.JPEGColorSpace != domain.CSRGB {
 		t.Fatalf("RGB component IDs inferred %v, want RGB", rgb.JPEGColorSpace)
 	}
 
 	ycck := adobeDecompressor(4, 0, []int{1, 2, 3, 4})
 	defaultDecompressParms(ycck)
-	if ycck.JPEGColorSpace != CSYCCK {
+	if ycck.JPEGColorSpace != domain.CSYCCK {
 		t.Fatalf("YCCK component IDs inferred %v, want YCCK", ycck.JPEGColorSpace)
 	}
 }
@@ -70,7 +73,7 @@ func adobeDecompressor(numComponents int, transform uint8, componentIDs []int) *
 		CompInfo:          make([]ComponentInfo, numComponents),
 		SawAdobeMarker:    true,
 		AdobeTransform:    transform,
-		BlockSize:         DCTSize,
+		BlockSize:         domain.DCTSize,
 		DoFancyUpsampling: true,
 	}
 	for i, id := range componentIDs {

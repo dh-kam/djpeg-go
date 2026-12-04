@@ -2,6 +2,7 @@ package marker
 
 import (
 	"bytes"
+	"github.com/dh-kam/djpeg-go/internal/domain"
 	"io"
 	"testing"
 )
@@ -28,17 +29,17 @@ func buildSOF0Grayscale() []byte {
 	// SOF0: 8x8, 1 component, 8-bit precision
 	buf.Write([]byte{0xFF, 0xC0})
 	buf.Write([]byte{0x00, 0x0B}) // length = 11
-	buf.WriteByte(0x08)            // precision = 8
+	buf.WriteByte(0x08)           // precision = 8
 	buf.Write([]byte{0x00, 0x08}) // height = 8
 	buf.Write([]byte{0x00, 0x08}) // width = 8
-	buf.WriteByte(0x01)            // 1 component
-	buf.WriteByte(0x01)            // component ID = 1
-	buf.WriteByte(0x11)            // sampling: H=1, V=1
-	buf.WriteByte(0x00)            // quant table 0
+	buf.WriteByte(0x01)           // 1 component
+	buf.WriteByte(0x01)           // component ID = 1
+	buf.WriteByte(0x11)           // sampling: H=1, V=1
+	buf.WriteByte(0x00)           // quant table 0
 	// DHT: minimal DC table (category 0 -> code 00)
 	buf.Write([]byte{0xFF, 0xC4})
 	buf.Write([]byte{0x00, 0x14}) // length = 20 (2 + 1 + 16 + 1)
-	buf.WriteByte(0x00)            // DC table 0
+	buf.WriteByte(0x00)           // DC table 0
 	// bits[1..16]: 1 code of length 2, rest 0
 	buf.Write([]byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
@@ -47,7 +48,7 @@ func buildSOF0Grayscale() []byte {
 	// DHT: minimal AC table
 	buf.Write([]byte{0xFF, 0xC4})
 	buf.Write([]byte{0x00, 0x14}) // length = 20 (2 + 1 + 16 + 1)
-	buf.WriteByte(0x10)            // AC table 0
+	buf.WriteByte(0x10)           // AC table 0
 	buf.Write([]byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
 	// huffval: symbol 0x00 (EOB)
@@ -55,12 +56,12 @@ func buildSOF0Grayscale() []byte {
 	// SOS
 	buf.Write([]byte{0xFF, 0xDA})
 	buf.Write([]byte{0x00, 0x08}) // length = 8
-	buf.WriteByte(0x01)            // 1 component
-	buf.WriteByte(0x01)            // component ID = 1
-	buf.WriteByte(0x00)            // DC table 0, AC table 0
-	buf.WriteByte(0x00)            // Ss = 0
-	buf.WriteByte(0x3F)            // Se = 63
-	buf.WriteByte(0x00)            // Ah = 0, Al = 0
+	buf.WriteByte(0x01)           // 1 component
+	buf.WriteByte(0x01)           // component ID = 1
+	buf.WriteByte(0x00)           // DC table 0, AC table 0
+	buf.WriteByte(0x00)           // Ss = 0
+	buf.WriteByte(0x3F)           // Se = 63
+	buf.WriteByte(0x00)           // Ah = 0, Al = 0
 	// Compressed data (just zeros for one MCU)
 	buf.Write([]byte{0x00, 0x00, 0x00, 0x00})
 	// EOI
@@ -82,12 +83,12 @@ func TestNewDecompressor(t *testing.T) {
 	if d.inputCtl == nil {
 		t.Error("inputCtl should be initialized")
 	}
-	for i := 0; i < NumQuantTbls; i++ {
+	for i := 0; i < domain.NumQuantTbls; i++ {
 		if d.QuantTbls[i] != nil {
 			t.Errorf("QuantTbls[%d] should be nil initially", i)
 		}
 	}
-	for i := 0; i < NumHuffTbls; i++ {
+	for i := 0; i < domain.NumHuffTbls; i++ {
 		if d.DCHuffTbls[i] != nil {
 			t.Errorf("DCHuffTbls[%d] should be nil initially", i)
 		}
@@ -177,8 +178,8 @@ func TestReadHeaderSetsDefaults(t *testing.T) {
 	if d.OutputGamma != 1.0 {
 		t.Errorf("OutputGamma = %f, want 1.0", d.OutputGamma)
 	}
-	if d.DCTMethod != DCTISlow {
-		t.Errorf("DCTMethod = %d, want %d", d.DCTMethod, DCTISlow)
+	if d.DCTMethod != domain.IDCTISlow {
+		t.Errorf("DCTMethod = %d, want %d", d.DCTMethod, domain.IDCTISlow)
 	}
 }
 
@@ -232,7 +233,7 @@ func TestReadHeaderDQT(t *testing.T) {
 	// DQT marker: table 0, 8-bit values
 	buf.Write([]byte{0xFF, 0xDB})
 	buf.Write([]byte{0x00, 0x43}) // length = 67
-	buf.WriteByte(0x00)            // 8-bit precision, table 0
+	buf.WriteByte(0x00)           // 8-bit precision, table 0
 	for i := 0; i < 64; i++ {
 		buf.WriteByte(byte(i + 1))
 	}
@@ -240,13 +241,13 @@ func TestReadHeaderDQT(t *testing.T) {
 	// SOF0: 8x8, 1 component
 	buf.Write([]byte{0xFF, 0xC0})
 	buf.Write([]byte{0x00, 0x0B}) // length = 11
-	buf.WriteByte(0x08)            // precision = 8
+	buf.WriteByte(0x08)           // precision = 8
 	buf.Write([]byte{0x00, 0x08}) // height = 8
 	buf.Write([]byte{0x00, 0x08}) // width = 8
-	buf.WriteByte(0x01)            // 1 component
-	buf.WriteByte(0x01)            // component ID
-	buf.WriteByte(0x11)            // sampling
-	buf.WriteByte(0x00)            // quant table 0
+	buf.WriteByte(0x01)           // 1 component
+	buf.WriteByte(0x01)           // component ID
+	buf.WriteByte(0x11)           // sampling
+	buf.WriteByte(0x00)           // quant table 0
 
 	// DHT: minimal DC table
 	buf.Write([]byte{0xFF, 0xC4})
@@ -391,10 +392,10 @@ func TestReadHeaderUnsupportedSOF(t *testing.T) {
 	buf.WriteByte(0xC3) // SOF3 (unsupported)
 	// minimal SOF data to not cause read errors before validation
 	buf.Write([]byte{0x00, 0x08}) // length
-	buf.WriteByte(0x08)            // precision
+	buf.WriteByte(0x08)           // precision
 	buf.Write([]byte{0x00, 0x01}) // height
 	buf.Write([]byte{0x00, 0x01}) // width
-	buf.WriteByte(0x00)            // 0 components
+	buf.WriteByte(0x00)           // 0 components
 	buf.Write([]byte{0xFF, 0xD9}) // EOI
 
 	d := NewDecompressor()
@@ -416,14 +417,14 @@ func TestReadHeaderJFIF(t *testing.T) {
 	// APP0 (JFIF) marker
 	buf.Write([]byte{0xFF, 0xE0})
 	buf.Write([]byte{0x00, 0x10}) // length = 16
-	buf.Write([]byte("JFIF\x00"))  // identifier
-	buf.WriteByte(0x01)             // major version
-	buf.WriteByte(0x02)             // minor version
-	buf.WriteByte(0x01)             // density units (dots per inch)
-	buf.Write([]byte{0x00, 0x48})  // X density = 72
-	buf.Write([]byte{0x00, 0x48})  // Y density = 72
-	buf.WriteByte(0x00)             // thumbnail width
-	buf.WriteByte(0x00)             // thumbnail height
+	buf.Write([]byte("JFIF\x00")) // identifier
+	buf.WriteByte(0x01)           // major version
+	buf.WriteByte(0x02)           // minor version
+	buf.WriteByte(0x01)           // density units (dots per inch)
+	buf.Write([]byte{0x00, 0x48}) // X density = 72
+	buf.Write([]byte{0x00, 0x48}) // Y density = 72
+	buf.WriteByte(0x00)           // thumbnail width
+	buf.WriteByte(0x00)           // thumbnail height
 
 	buf.Write([]byte{0xFF, 0xD9}) // EOI
 
@@ -459,11 +460,11 @@ func TestReadHeaderAdobe(t *testing.T) {
 	// APP14 (Adobe) marker
 	buf.Write([]byte{0xFF, 0xEE})
 	buf.Write([]byte{0x00, 0x0E}) // length = 14
-	buf.Write([]byte("Adobe"))     // identifier
-	buf.Write([]byte{0x00, 0x64})  // version
-	buf.Write([]byte{0x00, 0x00})  // flags0
-	buf.Write([]byte{0x00, 0x00})  // flags1
-	buf.WriteByte(0x01)             // transform = YCbCr
+	buf.Write([]byte("Adobe"))    // identifier
+	buf.Write([]byte{0x00, 0x64}) // version
+	buf.Write([]byte{0x00, 0x00}) // flags0
+	buf.Write([]byte{0x00, 0x00}) // flags1
+	buf.WriteByte(0x01)           // transform = YCbCr
 
 	buf.Write([]byte{0xFF, 0xD9}) // EOI
 
@@ -618,7 +619,7 @@ func TestJDivRoundUp(t *testing.T) {
 		{100, 7, 15},
 	}
 	for _, tt := range tests {
-		got := JDivRoundUp(tt.a, tt.b)
+		got := domain.JDivRoundUp(tt.a, tt.b)
 		if got != tt.want {
 			t.Errorf("JDivRoundUp(%d, %d) = %d, want %d", tt.a, tt.b, got, tt.want)
 		}

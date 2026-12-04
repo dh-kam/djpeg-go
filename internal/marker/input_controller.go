@@ -1,5 +1,7 @@
 package marker
 
+import "github.com/dh-kam/djpeg-go/internal/domain"
+
 // inputController holds the private state for the input controller.
 // Ported from jdinput.c my_input_controller.
 type inputController struct {
@@ -16,7 +18,7 @@ type inputController struct {
 // Ported from jdinput.c initial_setup().
 func initialSetup(d *Decompressor) error {
 	// Make sure image isn't bigger than we can handle
-	if d.ImageHeight > JPEGMaxDimension || d.ImageWidth > JPEGMaxDimension {
+	if d.ImageHeight > domain.JPEGMaxDimension || d.ImageWidth > domain.JPEGMaxDimension {
 		return ErrImageTooBig
 	}
 
@@ -26,7 +28,7 @@ func initialSetup(d *Decompressor) error {
 	}
 
 	// Check that number of components won't exceed internal array sizes
-	if d.NumComponents > MaxComponents {
+	if d.NumComponents > domain.MaxComponents {
 		return ErrComponentCount
 	}
 
@@ -35,8 +37,8 @@ func initialSetup(d *Decompressor) error {
 	d.MaxVSampFactor = 1
 	for ci := 0; ci < d.NumComponents; ci++ {
 		compptr := &d.CompInfo[ci]
-		if compptr.HSampFactor <= 0 || compptr.HSampFactor > MaxSampFactor ||
-			compptr.VSampFactor <= 0 || compptr.VSampFactor > MaxSampFactor {
+		if compptr.HSampFactor <= 0 || compptr.HSampFactor > domain.MaxSampFactor ||
+			compptr.VSampFactor <= 0 || compptr.VSampFactor > domain.MaxSampFactor {
 			return ErrBadSampling
 		}
 		if compptr.HSampFactor > d.MaxHSampFactor {
@@ -50,75 +52,75 @@ func initialSetup(d *Decompressor) error {
 	// Derive block_size, natural_order, and lim_Se
 	if d.IsBaselineFlag || (d.ProgressiveMode && d.CompsInScan > 0) {
 		// no pseudo SOS marker
-		d.BlockSize = DCTSize
-		d.NaturalOrder = NaturalOrder
-		d.LimSe = DCTSize2 - 1
+		d.BlockSize = domain.DCTSize
+		d.NaturalOrder = domain.NaturalOrder
+		d.LimSe = domain.DCTSize2 - 1
 	} else {
 		switch d.Se {
 		case 1*1 - 1:
 			d.BlockSize = 1
-			d.NaturalOrder = NaturalOrder
+			d.NaturalOrder = domain.NaturalOrder
 			d.LimSe = d.Se
 		case 2*2 - 1:
 			d.BlockSize = 2
-			d.NaturalOrder = NaturalOrder2
+			d.NaturalOrder = domain.NaturalOrder2
 			d.LimSe = d.Se
 		case 3*3 - 1:
 			d.BlockSize = 3
-			d.NaturalOrder = NaturalOrder3
+			d.NaturalOrder = domain.NaturalOrder3
 			d.LimSe = d.Se
 		case 4*4 - 1:
 			d.BlockSize = 4
-			d.NaturalOrder = NaturalOrder4
+			d.NaturalOrder = domain.NaturalOrder4
 			d.LimSe = d.Se
 		case 5*5 - 1:
 			d.BlockSize = 5
-			d.NaturalOrder = NaturalOrder5
+			d.NaturalOrder = domain.NaturalOrder5
 			d.LimSe = d.Se
 		case 6*6 - 1:
 			d.BlockSize = 6
-			d.NaturalOrder = NaturalOrder6
+			d.NaturalOrder = domain.NaturalOrder6
 			d.LimSe = d.Se
 		case 7*7 - 1:
 			d.BlockSize = 7
-			d.NaturalOrder = NaturalOrder7
+			d.NaturalOrder = domain.NaturalOrder7
 			d.LimSe = d.Se
 		case 8*8 - 1:
 			d.BlockSize = 8
-			d.NaturalOrder = NaturalOrder
-			d.LimSe = DCTSize2 - 1
+			d.NaturalOrder = domain.NaturalOrder
+			d.LimSe = domain.DCTSize2 - 1
 		case 9*9 - 1:
 			d.BlockSize = 9
-			d.NaturalOrder = NaturalOrder
-			d.LimSe = DCTSize2 - 1
+			d.NaturalOrder = domain.NaturalOrder
+			d.LimSe = domain.DCTSize2 - 1
 		case 10*10 - 1:
 			d.BlockSize = 10
-			d.NaturalOrder = NaturalOrder
-			d.LimSe = DCTSize2 - 1
+			d.NaturalOrder = domain.NaturalOrder
+			d.LimSe = domain.DCTSize2 - 1
 		case 11*11 - 1:
 			d.BlockSize = 11
-			d.NaturalOrder = NaturalOrder
-			d.LimSe = DCTSize2 - 1
+			d.NaturalOrder = domain.NaturalOrder
+			d.LimSe = domain.DCTSize2 - 1
 		case 12*12 - 1:
 			d.BlockSize = 12
-			d.NaturalOrder = NaturalOrder
-			d.LimSe = DCTSize2 - 1
+			d.NaturalOrder = domain.NaturalOrder
+			d.LimSe = domain.DCTSize2 - 1
 		case 13*13 - 1:
 			d.BlockSize = 13
-			d.NaturalOrder = NaturalOrder
-			d.LimSe = DCTSize2 - 1
+			d.NaturalOrder = domain.NaturalOrder
+			d.LimSe = domain.DCTSize2 - 1
 		case 14*14 - 1:
 			d.BlockSize = 14
-			d.NaturalOrder = NaturalOrder
-			d.LimSe = DCTSize2 - 1
+			d.NaturalOrder = domain.NaturalOrder
+			d.LimSe = domain.DCTSize2 - 1
 		case 15*15 - 1:
 			d.BlockSize = 15
-			d.NaturalOrder = NaturalOrder
-			d.LimSe = DCTSize2 - 1
+			d.NaturalOrder = domain.NaturalOrder
+			d.LimSe = domain.DCTSize2 - 1
 		case 16*16 - 1:
 			d.BlockSize = 16
-			d.NaturalOrder = NaturalOrder
-			d.LimSe = DCTSize2 - 1
+			d.NaturalOrder = domain.NaturalOrder
+			d.LimSe = domain.DCTSize2 - 1
 		default:
 			return ErrBadProgression
 		}
@@ -135,21 +137,21 @@ func initialSetup(d *Decompressor) error {
 		compptr.DCVScaledSize = d.BlockSize
 
 		// Size in DCT blocks
-		compptr.WidthInBlocks = JDivRoundUp(
+		compptr.WidthInBlocks = domain.JDivRoundUp(
 			d.ImageWidth*compptr.HSampFactor,
 			d.MaxHSampFactor*d.BlockSize,
 		)
-		compptr.HeightInBlocks = JDivRoundUp(
+		compptr.HeightInBlocks = domain.JDivRoundUp(
 			d.ImageHeight*compptr.VSampFactor,
 			d.MaxVSampFactor*d.BlockSize,
 		)
 
 		// Size in samples
-		compptr.DownsampledWidth = JDivRoundUp(
+		compptr.DownsampledWidth = domain.JDivRoundUp(
 			d.ImageWidth*compptr.HSampFactor,
 			d.MaxHSampFactor,
 		)
-		compptr.DownsampledHeight = JDivRoundUp(
+		compptr.DownsampledHeight = domain.JDivRoundUp(
 			d.ImageHeight*compptr.VSampFactor,
 			d.MaxVSampFactor,
 		)
@@ -161,7 +163,7 @@ func initialSetup(d *Decompressor) error {
 	}
 
 	// Compute number of fully interleaved MCU rows
-	d.TotalIMCURows = JDivRoundUp(
+	d.TotalIMCURows = domain.JDivRoundUp(
 		d.ImageHeight,
 		d.MaxVSampFactor*d.BlockSize,
 	)
@@ -207,12 +209,12 @@ func perScanSetup(d *Decompressor) error {
 		d.MCUMembership[0] = 0
 	} else {
 		// Interleaved (multi-component) scan
-		if d.CompsInScan <= 0 || d.CompsInScan > MaxCompsInScan {
+		if d.CompsInScan <= 0 || d.CompsInScan > domain.MaxCompsInScan {
 			return ErrComponentCount
 		}
 
 		// Overall image size in MCUs
-		d.MCUsPerRow = JDivRoundUp(
+		d.MCUsPerRow = domain.JDivRoundUp(
 			d.ImageWidth,
 			d.MaxHSampFactor*d.BlockSize,
 		)
@@ -243,7 +245,7 @@ func perScanSetup(d *Decompressor) error {
 
 			// Prepare array describing MCU composition
 			mcublks := compptr.MCUBlocks
-			if d.BlocksInMCU+mcublks > MaxBlocksInMCU {
+			if d.BlocksInMCU+mcublks > domain.MaxBlocksInMCU {
 				return ErrBadMCUSize
 			}
 			for mcublks > 0 {
@@ -267,7 +269,7 @@ func latchQuantTables(d *Decompressor) error {
 			continue
 		}
 		qtblno := compptr.QuantTblNo
-		if qtblno < 0 || qtblno >= NumQuantTbls || d.QuantTbls[qtblno] == nil {
+		if qtblno < 0 || qtblno >= domain.NumQuantTbls || d.QuantTbls[qtblno] == nil {
 			return ErrNoQuantTable
 		}
 		// Save away the quantization table
@@ -398,20 +400,20 @@ func coreOutputDimensions(d *Decompressor) {
 	blockSize := d.BlockSize
 
 	if blockSize == 0 {
-		blockSize = DCTSize
+		blockSize = domain.DCTSize
 	}
 
 	if scaleNum*blockSize <= scaleDenom {
-		d.OutputWidth = JDivRoundUp(d.ImageWidth, blockSize)
-		d.OutputHeight = JDivRoundUp(d.ImageHeight, blockSize)
+		d.OutputWidth = domain.JDivRoundUp(d.ImageWidth, blockSize)
+		d.OutputHeight = domain.JDivRoundUp(d.ImageHeight, blockSize)
 		d.MinDCTHScaledSize = 1
 		d.MinDCTVScaledSize = 1
 	} else {
 		// Determine the scale factor
 		for scale := 1; scale <= 16; scale++ {
 			if scaleNum*blockSize <= scaleDenom*scale {
-				d.OutputWidth = JDivRoundUp(d.ImageWidth*scale, blockSize)
-				d.OutputHeight = JDivRoundUp(d.ImageHeight*scale, blockSize)
+				d.OutputWidth = domain.JDivRoundUp(d.ImageWidth*scale, blockSize)
+				d.OutputHeight = domain.JDivRoundUp(d.ImageHeight*scale, blockSize)
 				d.MinDCTHScaledSize = scale
 				d.MinDCTVScaledSize = scale
 				break
@@ -433,9 +435,9 @@ func coreOutputDimensions(d *Decompressor) {
 		compptr := &d.CompInfo[ci]
 		hSize := 1
 		if !d.RawDataOut {
-			threshold := DCTSize / 2
+			threshold := domain.DCTSize / 2
 			if d.DoFancyUpsampling && !d.DisableChromaIDCTScaling {
-				threshold = DCTSize
+				threshold = domain.DCTSize
 			}
 			for d.MinDCTHScaledSize*hSize <= threshold &&
 				d.MaxHSampFactor%(compptr.HSampFactor*hSize*2) == 0 {
@@ -446,9 +448,9 @@ func coreOutputDimensions(d *Decompressor) {
 
 		vSize := 1
 		if !d.RawDataOut {
-			threshold := DCTSize / 2
+			threshold := domain.DCTSize / 2
 			if d.DoFancyUpsampling && !d.DisableChromaIDCTScaling {
-				threshold = DCTSize
+				threshold = domain.DCTSize
 			}
 			for d.MinDCTVScaledSize*vSize <= threshold &&
 				d.MaxVSampFactor%(compptr.VSampFactor*vSize*2) == 0 {
@@ -464,11 +466,11 @@ func coreOutputDimensions(d *Decompressor) {
 		}
 
 		compptr.MCUSampleWidth = compptr.MCUWidth * compptr.DCHScaledSize
-		compptr.DownsampledWidth = JDivRoundUp(
+		compptr.DownsampledWidth = domain.JDivRoundUp(
 			d.ImageWidth*compptr.HSampFactor*compptr.DCHScaledSize,
 			d.MaxHSampFactor*d.BlockSize,
 		)
-		compptr.DownsampledHeight = JDivRoundUp(
+		compptr.DownsampledHeight = domain.JDivRoundUp(
 			d.ImageHeight*compptr.VSampFactor*compptr.DCVScaledSize,
 			d.MaxVSampFactor*d.BlockSize,
 		)

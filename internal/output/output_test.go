@@ -1,6 +1,7 @@
 package output
 
 import (
+	"io"
 	"strings"
 	"testing"
 )
@@ -92,5 +93,32 @@ func TestColormapStruct(t *testing.T) {
 	}
 	if cm.Maps[0][0] != 255 {
 		t.Errorf("Maps[0][0] = %d, want 255", cm.Maps[0][0])
+	}
+}
+
+type nullWriter struct{ started bool }
+
+func (n *nullWriter) Start(io.Writer, *ImageInfo) error { n.started = true; return nil }
+func (n *nullWriter) WriteScanline([]byte) error        { return nil }
+func (n *nullWriter) Finish() error                     { return nil }
+
+func TestRegisterAddsFormatWithoutTouchingFactory(t *testing.T) {
+	const custom Format = "test-null"
+	if _, err := NewWriter(custom); err == nil {
+		t.Fatal("custom format must be unknown before registration")
+	}
+	Register(custom, func() Writer { return &nullWriter{} })
+	w, err := NewWriter(custom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.(*nullWriter); !ok {
+		t.Fatalf("NewWriter returned %T", w)
+	}
+	// Built-in formats stay available.
+	for _, f := range []Format{FormatPPM, FormatBMP, FormatBMPOS2, FormatGIF, FormatGIF0, FormatTarga, FormatRLE} {
+		if _, err := NewWriter(f); err != nil {
+			t.Errorf("%s: %v", f, err)
+		}
 	}
 }

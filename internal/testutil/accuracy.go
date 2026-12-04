@@ -8,17 +8,17 @@ import (
 // AccuracyReport generates a detailed accuracy comparison report between
 // a reference image and the decoder output.
 type AccuracyReport struct {
-	ImageName    string
-	Width        int
-	Height       int
-	Components   int
-	MaxDiff      int
-	AvgDiff      float64
-	PctExact     float64
-	DiffCount    int
-	TotalSamples int
+	ImageName     string
+	Width         int
+	Height        int
+	Components    int
+	MaxDiff       int
+	AvgDiff       float64
+	PctExact      float64
+	DiffCount     int
+	TotalSamples  int
 	DiffPositions []DiffPosition
-	Histogram    map[int]int
+	Histogram     map[int]int
 }
 
 // GenerateAccuracyReport creates an AccuracyReport from a PixelComparator.

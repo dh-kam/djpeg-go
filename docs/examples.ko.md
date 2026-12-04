@@ -208,14 +208,16 @@ upstream 호환 uncompressed GIF 출력:
 ./dist/djpeg-linux-amd64-debug --gif0 --outfile output.gif input.jpg
 ```
 
-## Poppler/ImageMagick 호환 4:2:0 출력
+## Poppler/ImageMagick 호환 출력
 
-일부 PDF image stream은 IJG 9f chroma IDCT scaling 대신 libjpeg-turbo 방식의
-8x8 chroma IDCT와 fancy upsampling을 사용할 때 Poppler/ImageMagick 출력과
-일치합니다.
+PDF 렌더러(Poppler, ImageMagick)는 libjpeg-turbo를 사용하며, IJG 9f와는 chroma
+IDCT scaling, fancy upsampling, 일부 color 상수가 다릅니다. `libjpeg-turbo`(동작 동일: `poppler-pdf`)
+profile은 모든 샘플링 레이아웃, progressive, arithmetic, restart interval
+stream에서 libjpeg-turbo 2.1 출력을 픽셀 단위로 재현합니다(libjpeg-turbo가
+지원하지 않는 BG-YCC 제외).
 
 ```bash
-./dist/djpeg-linux-amd64-debug --compatibility poppler-pdf --ppm input.jpg > output.ppm
+./dist/djpeg-linux-amd64-debug --compatibility libjpeg-turbo --ppm input.jpg > output.ppm
 ```
 
 `--turbo-fancy`는 이 profile의 deprecated alias로 유지합니다.
@@ -285,13 +287,15 @@ go test ./tests \
   -benchmem \
   -benchtime=5x \
   -count=1 \
-  -cpuprofile docs/djpeg-go-cpu.pprof \
-  -memprofile docs/djpeg-go-mem.pprof
+  -cpuprofile /tmp/cpu.pprof \
+  -memprofile /tmp/mem.pprof
 ```
 
 ## Exact Parity 확인
 
-Go CLI를 빌드하고 로컬 IJG 9f C reference와 비교:
+Go CLI를 빌드하고 순정 IJG 9f C reference(`jpeg-9f/.libs/djpeg` 또는 설치된
+`djpeg`)와 비교합니다. 번들된 `jpeg-9f/` 트리는 축약본이라 그대로는 빌드되지
+않습니다:
 
 ```bash
 go build -o /tmp/djpeg_go_exact100 ./cmd/djpeg

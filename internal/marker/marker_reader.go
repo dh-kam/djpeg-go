@@ -2,6 +2,7 @@ package marker
 
 import (
 	"encoding/binary"
+	"github.com/dh-kam/djpeg-go/internal/domain"
 	"io"
 )
 
@@ -27,9 +28,6 @@ type markerReader struct {
 	bytesRead uint
 
 	// Internal read buffer
-	buf    []byte
-	bufPos int
-	bufLen int
 
 	scratch [4]byte
 }
@@ -70,15 +68,6 @@ func (mr *markerReader) readUint16(d *Decompressor) (uint16, error) {
 	return binary.BigEndian.Uint16(mr.scratch[:2]), nil
 }
 
-// readUint32 reads a big-endian uint32 from the source.
-func (mr *markerReader) readUint32(d *Decompressor) (uint32, error) {
-	_, err := io.ReadFull(d.Src, mr.scratch[:4])
-	if err != nil {
-		return 0, err
-	}
-	return binary.BigEndian.Uint32(mr.scratch[:4]), nil
-}
-
 // skipBytes skips n bytes from the source.
 func (mr *markerReader) skipBytes(d *Decompressor, n int64) error {
 	if n <= 0 {
@@ -96,7 +85,7 @@ func getSOI(d *Decompressor) error {
 	}
 
 	// Reset all parameters defined to be reset by SOI
-	for i := 0; i < NumArithTbls; i++ {
+	for i := 0; i < domain.NumArithTbls; i++ {
 		d.ArithDCL[i] = 0
 		d.ArithDCU[i] = 1
 		d.ArithACK[i] = 5
@@ -104,8 +93,8 @@ func getSOI(d *Decompressor) error {
 	d.RestartInterval = 0
 
 	// Set initial assumptions
-	d.JPEGColorSpace = CSUnknown
-	d.ColorTransform = CTNone
+	d.JPEGColorSpace = domain.CSUnknown
+	d.ColorTransform = domain.CTNone
 	d.CCIR601Sampling = false
 
 	d.SawJFIFMarker = false
@@ -237,7 +226,7 @@ func getSOS(d *Decompressor) error {
 	}
 	numComps := int(n)
 
-	if int(length) != numComps*2+6 || numComps > MaxCompsInScan ||
+	if int(length) != numComps*2+6 || numComps > domain.MaxCompsInScan ||
 		(numComps == 0 && !d.ProgressiveMode) {
 		return ErrBadLength
 	}
@@ -363,23 +352,23 @@ func getDHT(d *Decompressor) error {
 
 		length -= uint16(count)
 
-		var htblptr **HuffTable
+		var htblptr **domain.HuffTable
 		if index&0x10 != 0 { // AC table
 			idx := int(index - 0x10)
-			if idx < 0 || idx >= NumHuffTbls {
+			if idx < 0 || idx >= domain.NumHuffTbls {
 				return ErrBadDHTIndex
 			}
 			htblptr = &d.ACHuffTbls[idx]
 		} else { // DC table
 			idx := int(index)
-			if idx < 0 || idx >= NumHuffTbls {
+			if idx < 0 || idx >= domain.NumHuffTbls {
 				return ErrBadDHTIndex
 			}
 			htblptr = &d.DCHuffTbls[idx]
 		}
 
 		if *htblptr == nil {
-			t := new(HuffTable)
+			t := new(domain.HuffTable)
 			*htblptr = t
 		}
 		(*htblptr).Bits = bits
@@ -414,52 +403,52 @@ func getDQT(d *Decompressor) error {
 		prec := int(nprec >> 4)
 		n := int(nprec & 0x0F)
 
-		if n >= NumQuantTbls {
+		if n >= domain.NumQuantTbls {
 			return ErrBadDQTIndex
 		}
 
 		if d.QuantTbls[n] == nil {
-			d.QuantTbls[n] = new(QuantTable)
+			d.QuantTbls[n] = new(domain.QuantTable)
 		}
 		qtptr := d.QuantTbls[n]
 
 		var count int
 		if prec != 0 {
-			if int(length) < DCTSize2*2 {
+			if int(length) < domain.DCTSize2*2 {
 				// Initialize full table for safety
-				for i := 0; i < DCTSize2; i++ {
+				for i := 0; i < domain.DCTSize2; i++ {
 					qtptr.QuantVal[i] = 1
 				}
 				count = int(length) / 2
 			} else {
-				count = DCTSize2
+				count = domain.DCTSize2
 			}
 		} else {
-			if int(length) < DCTSize2 {
-				for i := 0; i < DCTSize2; i++ {
+			if int(length) < domain.DCTSize2 {
+				for i := 0; i < domain.DCTSize2; i++ {
 					qtptr.QuantVal[i] = 1
 				}
 				count = int(length)
 			} else {
-				count = DCTSize2
+				count = domain.DCTSize2
 			}
 		}
 
 		// Choose the natural order table based on count
-		naturalOrder := NaturalOrder
+		naturalOrder := domain.NaturalOrder
 		switch count {
 		case 2 * 2:
-			naturalOrder = NaturalOrder2
+			naturalOrder = domain.NaturalOrder2
 		case 3 * 3:
-			naturalOrder = NaturalOrder3
+			naturalOrder = domain.NaturalOrder3
 		case 4 * 4:
-			naturalOrder = NaturalOrder4
+			naturalOrder = domain.NaturalOrder4
 		case 5 * 5:
-			naturalOrder = NaturalOrder5
+			naturalOrder = domain.NaturalOrder5
 		case 6 * 6:
-			naturalOrder = NaturalOrder6
+			naturalOrder = domain.NaturalOrder6
 		case 7 * 7:
-			naturalOrder = NaturalOrder7
+			naturalOrder = domain.NaturalOrder7
 		}
 
 		for i := 0; i < count; i++ {
@@ -533,12 +522,12 @@ func getDAC(d *Decompressor) error {
 		}
 		length -= 2
 
-		if int(index) >= 2*NumArithTbls {
+		if int(index) >= 2*domain.NumArithTbls {
 			return ErrDACIndex
 		}
 
-		if int(index) >= NumArithTbls { // AC table
-			d.ArithACK[int(index)-NumArithTbls] = val
+		if int(index) >= domain.NumArithTbls { // AC table
+			d.ArithACK[int(index)-domain.NumArithTbls] = val
 		} else { // DC table
 			d.ArithDCL[int(index)] = val & 0x0F
 			d.ArithDCU[int(index)] = val >> 4
@@ -653,7 +642,7 @@ func getLSE(d *Decompressor) error {
 		return ErrConversionNotImpl
 	}
 
-	d.ColorTransform = CTSubtractGreen
+	d.ColorTransform = domain.CTSubtractGreen
 	return nil
 }
 
@@ -1222,4 +1211,13 @@ func (d *Decompressor) SetMarkerProcessor(markerCode int, processor func(d *Deco
 // or APPn markers.
 func (d *Decompressor) SetMarkerDataProcessor(markerCode int, processor MarkerDataProcessor) {
 	d.SetMarkerProcessor(markerCode, processMarkerData(processor))
+}
+
+// readUint32 reads a big-endian uint32 from the source.
+func (mr *markerReader) readUint32(d *Decompressor) (uint32, error) {
+	_, err := io.ReadFull(d.Src, mr.scratch[:4])
+	if err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint32(mr.scratch[:4]), nil
 }

@@ -69,15 +69,15 @@ func TestPixelComparatorRGB(t *testing.T) {
 	// 2x2 RGB image
 	ref := []byte{
 		100, 150, 200, // pixel (0,0)
-		50, 60, 70,    // pixel (1,0)
-		10, 20, 30,    // pixel (0,1)
-		255, 0, 128,   // pixel (1,1)
+		50, 60, 70, // pixel (1,0)
+		10, 20, 30, // pixel (0,1)
+		255, 0, 128, // pixel (1,1)
 	}
 	ours := []byte{
 		100, 150, 205, // pixel (0,0): blue differs by 5
-		50, 60, 70,    // pixel (1,0): exact
-		12, 20, 30,    // pixel (0,1): red differs by 2
-		255, 0, 128,   // pixel (1,1): exact
+		50, 60, 70, // pixel (1,0): exact
+		12, 20, 30, // pixel (0,1): red differs by 2
+		255, 0, 128, // pixel (1,1): exact
 	}
 
 	c := NewPixelComparator(ref, ours, 2, 2, 3)

@@ -9,20 +9,20 @@ package testutil
 // components (channels) per pixel. Dimensions w x h must be the same for
 // both buffers.
 type PixelComparator struct {
-	ref    []byte
-	ours   []byte
-	w      int
-	h      int
-	nc     int
+	ref  []byte
+	ours []byte
+	w    int
+	h    int
+	nc   int
 
 	// cached results
-	computed   bool
-	maxDiff    int
-	avgDiff    float64
-	diffCount  int
-	histogram  map[int]int
-	exact      bool
-	diffPos    []DiffPosition
+	computed  bool
+	maxDiff   int
+	avgDiff   float64
+	diffCount int
+	histogram map[int]int
+	exact     bool
+	diffPos   []DiffPosition
 }
 
 // DiffPosition records the coordinates of a single sample difference.

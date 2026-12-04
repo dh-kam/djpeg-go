@@ -181,7 +181,7 @@ func TestEdgeCaseLargeDimensions(t *testing.T) {
 	d := NewDecompressor()
 	d.SetSource(bytes.NewReader(buf.Bytes()))
 	_, err := d.ReadHeader(true)
-	// Should parse the header (65500x65500 is within JPEGMaxDimension=65500)
+	// Should parse the header (65500x65500 is within domain.JPEGMaxDimension=65500)
 	if err != nil {
 		t.Logf("ReadHeader with large dimensions: %v", err)
 	}
@@ -191,7 +191,7 @@ func TestEdgeCaseLargeDimensions(t *testing.T) {
 func TestEdgeCaseTooManyComponents(t *testing.T) {
 	var buf bytes.Buffer
 	buf.Write([]byte{0xFF, 0xD8}) // SOI
-	// SOF0 with 5 components (> MaxCompsInScan=4 for SOS)
+	// SOF0 with 5 components (> domain.MaxCompsInScan=4 for SOS)
 	buf.Write([]byte{0xFF, 0xC0})
 	// length = 8 + 5*3 = 23
 	buf.Write([]byte{0x00, 0x17})
@@ -219,7 +219,7 @@ func TestEdgeCaseTooManyComponents(t *testing.T) {
 func TestEdgeCaseBadQuantTableIndex(t *testing.T) {
 	var buf bytes.Buffer
 	buf.Write([]byte{0xFF, 0xD8}) // SOI
-	// DQT with bad index (4, which >= NumQuantTbls=4)
+	// DQT with bad index (4, which >= domain.NumQuantTbls=4)
 	buf.Write([]byte{0xFF, 0xDB})
 	buf.Write([]byte{0x00, 0x43})
 	buf.WriteByte(0x04) // 8-bit precision, table index 4 (invalid)
@@ -525,7 +525,7 @@ func TestEdgeCaseDACBadIndex(t *testing.T) {
 	// DAC marker with bad index
 	buf.Write([]byte{0xFF, 0xCC})
 	buf.Write([]byte{0x00, 0x04}) // length
-	buf.WriteByte(0x20)           // index = 32, >= 2*NumArithTbls=32, invalid
+	buf.WriteByte(0x20)           // index = 32, >= 2*domain.NumArithTbls=32, invalid
 	buf.WriteByte(0x01)
 	buf.Write([]byte{0xFF, 0xD9})
 
@@ -1183,7 +1183,7 @@ func TestValidateHeaderBadQuantTableIndex(t *testing.T) {
 	d.ImageHeight = 8
 	d.DataPrecision = 8
 	d.CompInfo = []ComponentInfo{
-		{QuantTblNo: 5}, // invalid: >= NumQuantTbls
+		{QuantTblNo: 5}, // invalid: >= domain.NumQuantTbls
 	}
 
 	err := d.ValidateHeader()

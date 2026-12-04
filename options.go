@@ -121,6 +121,16 @@ const (
 	// CompatibilityPopplerPDF selects the PDF DCT stream profile used to match
 	// Poppler/ImageMagick style output.
 	CompatibilityPopplerPDF
+	// CompatibilityLibjpegTurbo reproduces libjpeg-turbo 2.x decoder output:
+	// unscaled 8x8 chroma IDCT, libjpeg-turbo fancy upsampling and its color
+	// conversion coefficients. It is pixel-exact with libjpeg-turbo for every
+	// sampling layout, progressive, arithmetic and restart-interval stream
+	// (BG-YCC excepted, which libjpeg-turbo does not support).
+	//
+	// CompatibilityPopplerPDF currently behaves identically; it names the use
+	// case (PDF DCT streams) and may gain PDF-specific handling later, while
+	// this mode stays a pure libjpeg-turbo emulation.
+	CompatibilityLibjpegTurbo
 )
 
 // ChromaIDCTScalingMode controls libjpeg's chroma IDCT scaling behavior.
@@ -465,7 +475,9 @@ func ParseCompatibilityMode(s string) (CompatibilityMode, error) {
 		return CompatibilityDefault, nil
 	case "ijg", "ijg9", "ijg-9", "ijg-9f", "libjpeg", "libjpeg9", "libjpeg-9", "libjpeg-9f":
 		return CompatibilityIJG9, nil
-	case "poppler", "poppler-pdf", "pdf", "imagemagick", "magick", "libjpeg-turbo", "turbo", "turbo-fancy":
+	case "libjpeg-turbo", "libjpegturbo", "turbo", "turbo2", "libjpeg-turbo-2":
+		return CompatibilityLibjpegTurbo, nil
+	case "poppler", "poppler-pdf", "pdf", "imagemagick", "magick", "turbo-fancy":
 		return CompatibilityPopplerPDF, nil
 	default:
 		return CompatibilityDefault, fmt.Errorf("%w: unknown compatibility mode %q", ErrInvalidOption, s)
@@ -714,6 +726,8 @@ func (m CompatibilityMode) String() string {
 		return "turbo-fancy"
 	case CompatibilityPopplerPDF:
 		return "poppler-pdf"
+	case CompatibilityLibjpegTurbo:
+		return "libjpeg-turbo"
 	default:
 		return fmt.Sprintf("unknown(%d)", m)
 	}
@@ -773,7 +787,7 @@ func (m CompatibilityMode) chromaIDCTScaling() (bool, error) {
 	switch m {
 	case CompatibilityDefault, CompatibilityIJG9:
 		return true, nil
-	case CompatibilityTurboFancy, CompatibilityPopplerPDF:
+	case CompatibilityTurboFancy, CompatibilityPopplerPDF, CompatibilityLibjpegTurbo:
 		return false, nil
 	default:
 		return false, fmt.Errorf("%w: unknown compatibility mode %d", ErrInvalidOption, m)

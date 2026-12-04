@@ -12,16 +12,20 @@ performance testing.
 
 ## Status
 
-- Baseline and extended sequential non-progressive JPEG decoding are the
-  primary supported paths, including Huffman and arithmetic entropy coding.
-- Progressive JPEG scanline, raw component, Huffman coefficient, and arithmetic
-  coefficient output are supported.
+- All JPEG coding processes are supported and covered by tests: baseline,
+  extended sequential and progressive, each with Huffman or arithmetic entropy
+  coding (scanlines, raw components and coefficients).
 - PPM/PGM output is the most thoroughly verified CLI output path.
 - BMP, Targa, RLE, and limited GIF writer code exists, but exact parity is
   currently measured against PPM/PGM output.
+- `CompatibilityLibjpegTurbo` (alias-in-behavior: `CompatibilityPopplerPDF`) is pixel-exact with libjpeg-turbo 2.1 (ImageMagick 7) on
+  the random100 corpus and the fixture corpus (all sampling layouts, progressive,
+  arithmetic, restart intervals); see [docs/known-issues.md](docs/known-issues.md).
 - Exact-100 parity against IJG 9f `djpeg -dct int` is currently achieved for
   the `tests/testdata/random100` corpus in both default smooth and `--nosmooth`
   modes.
+
+API tiers, versioning and compatibility promises: [docs/stability.md](docs/stability.md).
 
 See [docs/exact-100-result.md](docs/exact-100-result.md) and
 [docs/performance.md](docs/performance.md) for the latest measured results.
@@ -38,8 +42,10 @@ Important upstream references:
 - `jpeg-9f/README`: upstream IJG license and documentation
 - `jpeg-9f/jd*.c`, `jpeg-9f/jidct*.c`, `jpeg-9f/jdsample.c`,
   `jpeg-9f/jdcolor.c`: decoder behavior used as the reference
-- `jpeg-9f/.libs/djpeg`: local C reference binary used by parity/performance
-  scripts when available
+- `jpeg-9f/.libs/djpeg`: not shipped. The bundled `jpeg-9f/` tree is a trimmed
+  copy (some files removed, debug prints, no build output) and does not build
+  as-is; `scripts/exact100_compare.py` / `scripts/perf_compare.py` need a
+  pristine IJG 9f `djpeg` build or an installed `djpeg`.
 
 This project is not affiliated with the Independent JPEG Group.
 
@@ -144,7 +150,7 @@ Disable fancy upsampling:
 Match Poppler/ImageMagick-style output for PDF 4:2:0 DCT streams:
 
 ```bash
-./dist/djpeg-linux-amd64-debug --compatibility poppler-pdf --ppm input.jpg > output.ppm
+./dist/djpeg-linux-amd64-debug --compatibility libjpeg-turbo --ppm input.jpg > output.ppm
 ```
 
 The older `--turbo-fancy` flag remains as a deprecated alias for that
@@ -159,6 +165,48 @@ Write to a file:
 More examples are in [docs/examples.md](docs/examples.md). The public Go
 library facade is documented in [docs/library-api.md](docs/library-api.md).
 
+## Backend Factory (`codec`) — recommended SDK entry point
+
+The `codec` subpackage puts the pure-Go decoder and Go's `image/jpeg` behind
+one `codec.Decoder` interface. A single backend returns that implementation;
+several backends form an ordered fallback chain (the input is buffered once and
+replayed to each backend). Everything in the public API is pure Go and never
+spawns a process.
+
+```go
+dec, err := codec.NewDecoder(codec.Config{
+	Backends:      []codec.Backend{codec.BackendDjpeg, codec.BackendStdlib},
+	Options:       []djpeg.Option{djpeg.WithCompatibility(djpeg.CompatibilityPopplerPDF)},
+	MaxInputBytes: 64 << 20, // optional input size cap
+})
+if err != nil {
+	panic(err)
+}
+res, err := dec.DecodeRasterContext(ctx, input)
+// res.Raster holds the pixels, res.Backend the backend that decoded them.
+```
+
+Both backends return Gray8, RGB24 or CMYK32 rasters. CMYK32 samples keep the
+libjpeg raw polarity (Adobe files store inverted CMYK, 0 = full ink), and
+`DecodeConfig` reports consistent Adobe/component metadata. `BackendStdlib`
+returns `djpeg.ErrUnsupported` for options it cannot honor (scaling,
+quantization, raw output, ...), so a fallback chain moves on to the next backend.
+
+### ImageMagick (internal, parity checks only)
+
+`internal/magick` wraps the ImageMagick CLI (`convert`/`magick`) as a reference
+decoder. It is used only by this repository's tests to judge rendering parity
+with the Go decoder. It is an `internal` package, so other modules cannot import
+it, and `codec` neither imports it nor offers a backend or `Config` field for it.
+
+```bash
+go test ./internal/magick -run 'TestRenderingParity|TestRealMagick' -v
+```
+
+The tests skip when ImageMagick is missing (`DJPEG_MAGICK_BINARY` overrides the
+binary). Parity is measured against `CompatibilityLibjpegTurbo`, the profile meant
+to match ImageMagick/Poppler output.
+
 ## Verification
 
 Run the Go test suite:
@@ -168,7 +216,20 @@ make test
 make vet
 ```
 
-Run exact parity against the IJG 9f C reference:
+`go test ./...` includes the behavior-golden suite
+(`tests/behavior_golden_test.go`, ~3,500 pinned cases), cross-encoding
+correctness tests and architecture-rule tests (`internal/archtest`). After an
+intentional behavior change, re-record with
+`go test ./tests -run 'TestBehaviorGolden$' -update-golden` and review the diff.
+
+Run the ImageMagick parity tests (skipped when ImageMagick is missing):
+
+```bash
+go test ./internal/magick -run 'TestRenderingParity|TestRealMagick'
+```
+
+Run exact parity against an IJG 9f C reference (requires a pristine local
+build or installed `djpeg`; see Upstream):
 
 ```bash
 go build -o /tmp/djpeg_go_exact100 ./cmd/djpeg
@@ -178,7 +239,9 @@ scripts/exact100_compare.py \
   --quiet-ok
 ```
 
-Run the C-vs-Go performance comparison:
+Run the C-vs-Go performance comparison (same C reference requirement;
+[docs/performance.md](docs/performance.md) holds Go-only numbers measured with
+`go test -bench`):
 
 ```bash
 go build -o /tmp/djpeg_go_perf ./cmd/djpeg
@@ -192,16 +255,22 @@ scripts/perf_compare.py \
 ## Repository Layout
 
 - package root (`github.com/dh-kam/djpeg-go`): public Go library API
+- `codec`: SDK facade (backend factory, fallback chain, context and size limits)
 - `cmd/djpeg`: command-line interface compatible with the `djpeg` workflow
 - `internal/djpegcli`: Cobra/Viper command orchestration for the CLI
-- `internal/decoder`: high-level JPEG decompression pipeline
+- `internal/decoder`: decompression session (use-case layer)
+- `internal/domain`: shared vocabulary (color spaces, tables, constants, zigzag)
 - `internal/marker`: marker parsing and decompressor metadata
-- `internal/huff`: Huffman entropy decode and IDCT implementations
-- `internal/color`: IJG-inspired color conversion and upsampling support code
+- `internal/entropy`: Huffman (sequential and progressive) and arithmetic decoding
+- `internal/idct`: inverse DCT implementations and the per-block dispatcher
+- `internal/colorconv`: color conversion lookup tables
+- `internal/render`: upsampling and color conversion to output rows
 - `internal/output`: PPM/PGM, BMP, GIF, Targa, and RLE output writers
-- `tests`: integration, CLI, parity, benchmark tests and shared fixtures
-- `scripts`: parity and performance harnesses
-- `docs`: accuracy, performance, and usage documentation
+- `internal/archtest`: enforces the dependency rule between layers
+- `internal/magick`: ImageMagick reference decoder for parity tests only
+- `tests`: integration, CLI, parity, golden behavior, benchmark tests and shared fixtures
+- `scripts`: parity and performance harnesses, fixture generator
+- `docs`: [architecture](docs/architecture.md), [stability](docs/stability.md), [known-issues](docs/known-issues.md), [library-api](docs/library-api.md), [examples](docs/examples.md), [performance](docs/performance.md), [exact-100-result](docs/exact-100-result.md) (historical)
 - `jpeg-9f`: upstream IJG reference source and local C reference build
 
 ## CI and Release

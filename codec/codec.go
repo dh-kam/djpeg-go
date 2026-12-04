@@ -1,0 +1,355 @@
+// Package codec provides a single polymorphic JPEG Decoder interface on top of
+// several interchangeable backends and a config-driven factory that can chain
+// them into an ordered fallback list.
+//
+// Backends:
+//
+//   - BackendDjpeg: the pure-Go libjpeg port in the parent package. It supports
+//     every djpeg.Option.
+//   - BackendStdlib: Go's image/jpeg, normalized into *djpeg.Raster.
+//
+// Everything here is pure Go: neither this package nor the root djpeg package
+// spawns external processes. (An ImageMagick based reference decoder exists
+// only as an internal test helper for rendering-parity checks and is
+// deliberately not reachable through this API.)
+//
+// All backends return the same normalized data:
+//
+//   - Gray8 for one-component images, RGB24 for three-component images and
+//     CMYK32 for four-component images (unless an output color space option
+//     selects another supported layout).
+//   - CMYK32 samples follow the libjpeg convention, i.e. the samples exactly as
+//     the JPEG encoder stored them. Adobe APP14 files store inverted CMYK
+//     (0 means full ink), and that polarity is preserved by every backend.
+//     image/jpeg normalizes Adobe polarity, so the stdlib backend converts it
+//     back; callers see identical sample semantics regardless of which backend
+//     produced the raster.
+//   - DecodeConfig metadata (SawAdobeMarker, AdobeTransform, InputComponents,
+//     ...) is consistent across backends.
+//
+// PDF specific post-processing (DeviceCMYK to RGB conversion, /Decode arrays,
+// ICC tone curves) is intentionally out of scope; it belongs to the caller.
+// Package codec is the recommended entry point for using djpeg-go as an SDK.
+//
+// It puts the pure-Go libjpeg port and Go's image/jpeg behind one Decoder
+// interface and a config-driven factory that can chain backends into an ordered
+// fallback list. Decoding is context aware, input size can be capped, and every
+// result reports which backend produced it.
+//
+//	dec, err := codec.NewDecoder(codec.Config{
+//		Backends:      []codec.Backend{codec.BackendDjpeg, codec.BackendStdlib},
+//		MaxInputBytes: 64 << 20,
+//	})
+//	if err != nil { ... }
+//	res, err := dec.DecodeRasterContext(ctx, r)
+//	// res.Raster is the pixel data, res.Backend the backend that decoded it.
+//
+// Backends:
+//
+//   - BackendDjpeg: the pure-Go libjpeg port in the parent package. It supports
+//     every djpeg.Option.
+//   - BackendStdlib: Go's image/jpeg, normalized into *djpeg.Raster.
+//
+// Everything here is pure Go: neither this package nor the root djpeg package
+// spawns external processes. (An ImageMagick based reference decoder exists
+// only as an internal test helper for rendering-parity checks and is
+// deliberately not reachable through this API.)
+//
+// All backends return the same normalized data:
+//
+//   - Gray8 for one-component images, RGB24 for three-component images and
+//     CMYK32 for four-component images (unless an output color space option
+//     selects another supported layout).
+//   - CMYK32 samples follow the libjpeg convention, i.e. the samples exactly as
+//     the JPEG encoder stored them. Adobe APP14 files store inverted CMYK
+//     (0 means full ink), and that polarity is preserved by every backend.
+//     image/jpeg normalizes Adobe polarity, so the stdlib backend converts it
+//     back; callers see identical sample semantics regardless of which backend
+//     produced the raster.
+//   - DecodeConfig metadata (SawAdobeMarker, AdobeTransform, InputComponents,
+//     ...) is consistent across backends.
+//
+// Cancellation: the decoders themselves are not interruptible. When the
+// context can be cancelled, the input is buffered (reads stop as soon as the
+// context is done), the decode runs on a separate goroutine, and a cancelled
+// call returns ctx.Err() immediately; the abandoned decode finishes in the
+// background and its result is discarded. The caller's reader is never touched
+// after the call returns.
+//
+// PDF specific post-processing (DeviceCMYK to RGB conversion, /Decode arrays,
+// ICC tone curves) is intentionally out of scope; it belongs to the caller.
+package codec
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+
+	djpeg "github.com/dh-kam/djpeg-go"
+)
+
+// Backend names a JPEG decoding implementation.
+type Backend string
+
+const (
+	// BackendDjpeg is the pure-Go libjpeg port (the djpeg-go root package).
+	BackendDjpeg Backend = "djpeg"
+	// BackendStdlib wraps Go's image/jpeg.
+	BackendStdlib Backend = "stdlib"
+)
+
+var (
+	// ErrInvalidConfig is wrapped by errors NewDecoder returns for a bad Config.
+	ErrInvalidConfig = errors.New("codec: invalid config")
+	// ErrInputTooLarge is returned when the input exceeds Config.MaxInputBytes.
+	// It also matches djpeg.ErrMemoryLimit.
+	ErrInputTooLarge = fmt.Errorf("codec: input too large: %w", djpeg.ErrMemoryLimit)
+)
+
+// Result is a decoded raster together with the backend that produced it.
+type Result struct {
+	Raster  *djpeg.Raster
+	Backend Backend
+}
+
+// ConfigResult is decoded metadata together with the backend that produced it.
+type ConfigResult struct {
+	Config  djpeg.Config
+	Backend Backend
+}
+
+// Decoder decodes JPEG data into normalized rasters.
+//
+// Per-call opts are appended after Config.Options, so they override the
+// configured defaults. Implementations are safe for concurrent use.
+//
+// DecodeRaster and DecodeConfig are shorthands for the Context variants with
+// context.Background().
+type Decoder interface {
+	DecodeRaster(r io.Reader, opts ...djpeg.Option) (*djpeg.Raster, error)
+	DecodeConfig(r io.Reader, opts ...djpeg.Option) (djpeg.Config, error)
+
+	DecodeRasterContext(ctx context.Context, r io.Reader, opts ...djpeg.Option) (*Result, error)
+	DecodeConfigContext(ctx context.Context, r io.Reader, opts ...djpeg.Option) (*ConfigResult, error)
+}
+
+// Config selects and configures the decoding strategy.
+type Config struct {
+	// Backends is the ordered list of backends to try. One entry decodes with
+	// that backend only; several entries form a fallback chain that tries each
+	// backend in order and returns the first success. It must not be empty,
+	// contain unknown backends or duplicates.
+	Backends []Backend
+
+	// Options are default djpeg options applied to every call; per-call
+	// options override them. BackendStdlib ignores pure quality options (IDCT,
+	// upsampling, ...) and reports djpeg.ErrUnsupported for options it cannot
+	// honor (scaling, quantization, raw output, ...), which makes a fallback
+	// chain move on to the next backend.
+	Options []djpeg.Option
+
+	// MaxInputBytes caps the number of input bytes a call will read. Zero means
+	// no limit. A larger input fails with ErrInputTooLarge. Setting a limit (or
+	// using a fallback chain or a cancellable context) makes the decoder buffer
+	// the input in memory.
+	MaxInputBytes int64
+}
+
+// Validate reports whether the configuration is usable.
+func (c Config) Validate() error {
+	if len(c.Backends) == 0 {
+		return fmt.Errorf("%w: no backends configured", ErrInvalidConfig)
+	}
+	seen := make(map[Backend]bool, len(c.Backends))
+	for _, b := range c.Backends {
+		if _, ok := backendFactories[b]; !ok {
+			return fmt.Errorf("%w: unknown backend %q", ErrInvalidConfig, string(b))
+		}
+		if seen[b] {
+			return fmt.Errorf("%w: duplicate backend %q", ErrInvalidConfig, string(b))
+		}
+		seen[b] = true
+	}
+	if c.MaxInputBytes < 0 {
+		return fmt.Errorf("%w: negative MaxInputBytes %d", ErrInvalidConfig, c.MaxInputBytes)
+	}
+	return nil
+}
+
+// backendImpl is the minimal contract of one concrete backend.
+type backendImpl interface {
+	DecodeRaster(r io.Reader, opts ...djpeg.Option) (*djpeg.Raster, error)
+	DecodeConfig(r io.Reader, opts ...djpeg.Option) (djpeg.Config, error)
+}
+
+// backendFactories maps each known backend to its constructor. Supporting a
+// new backend means adding an entry here and implementing backendImpl; neither
+// Validate nor NewDecoder changes. The table is deliberately unexported so
+// callers cannot attach backends the package does not vouch for.
+var backendFactories = map[Backend]func(defaults []djpeg.Option) backendImpl{
+	BackendDjpeg:  func(defaults []djpeg.Option) backendImpl { return &djpegDecoder{defaults: defaults} },
+	BackendStdlib: func(defaults []djpeg.Option) backendImpl { return &stdlibDecoder{defaults: defaults} },
+}
+
+// NewDecoder builds a Decoder from cfg.
+func NewDecoder(cfg Config) (Decoder, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	opts := append([]djpeg.Option(nil), cfg.Options...)
+	d := &decoder{maxInput: cfg.MaxInputBytes}
+	for _, b := range cfg.Backends {
+		d.names = append(d.names, b)
+		d.impls = append(d.impls, backendFactories[b](opts))
+	}
+	return d, nil
+}
+
+// decoder is the Decoder implementation: a (possibly single entry) fallback
+// chain plus context and input-limit handling.
+type decoder struct {
+	names    []Backend
+	impls    []backendImpl
+	maxInput int64
+}
+
+var errNoImage = errors.New("codec: decoder returned no image")
+
+func (d *decoder) DecodeRaster(r io.Reader, opts ...djpeg.Option) (*djpeg.Raster, error) {
+	res, err := d.DecodeRasterContext(context.Background(), r, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return res.Raster, nil
+}
+
+func (d *decoder) DecodeConfig(r io.Reader, opts ...djpeg.Option) (djpeg.Config, error) {
+	res, err := d.DecodeConfigContext(context.Background(), r, opts...)
+	if err != nil {
+		return djpeg.Config{}, err
+	}
+	return res.Config, nil
+}
+
+func (d *decoder) DecodeRasterContext(ctx context.Context, r io.Reader, opts ...djpeg.Option) (*Result, error) {
+	var res Result
+	err := d.run(ctx, r, func(src func() io.Reader) error {
+		return d.try(ctx, func(i int) error {
+			raster, err := d.impls[i].DecodeRaster(src(), opts...)
+			if err == nil && raster == nil {
+				err = errNoImage
+			}
+			if err == nil {
+				res = Result{Raster: raster, Backend: d.names[i]}
+			}
+			return err
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (d *decoder) DecodeConfigContext(ctx context.Context, r io.Reader, opts ...djpeg.Option) (*ConfigResult, error) {
+	var res ConfigResult
+	err := d.run(ctx, r, func(src func() io.Reader) error {
+		return d.try(ctx, func(i int) error {
+			cfg, err := d.impls[i].DecodeConfig(src(), opts...)
+			if err == nil {
+				res = ConfigResult{Config: cfg, Backend: d.names[i]}
+			}
+			return err
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// try runs attempt for each backend in order until one succeeds. With a single
+// backend its error is returned unchanged.
+func (d *decoder) try(ctx context.Context, attempt func(i int) error) error {
+	var errs []error
+	for i := range d.impls {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("codec: %w", err)
+		}
+		err := attempt(i)
+		if err == nil {
+			return nil
+		}
+		if len(d.impls) == 1 {
+			return err
+		}
+		errs = append(errs, fmt.Errorf("backend %s: %w", d.names[i], err))
+	}
+	return fmt.Errorf("codec: all backends failed: %w", errors.Join(errs...))
+}
+
+// run prepares the input and executes fn. fn receives a factory returning a
+// fresh reader over the full input for each backend attempt.
+func (d *decoder) run(ctx context.Context, r io.Reader, fn func(src func() io.Reader) error) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("codec: %w", err)
+	}
+	if r == nil {
+		return fmt.Errorf("%w: nil reader", djpeg.ErrInvalidJPEG)
+	}
+	cancellable := ctx.Done() != nil
+	if len(d.impls) == 1 && d.maxInput == 0 && !cancellable {
+		// Nothing needs the input twice: let the backend read it directly.
+		return fn(func() io.Reader { return r })
+	}
+
+	data, err := readInput(ctx, r, d.maxInput)
+	if err != nil {
+		return err
+	}
+	src := func() io.Reader { return bytes.NewReader(data) }
+	if !cancellable {
+		return fn(src)
+	}
+	done := make(chan error, 1)
+	go func() { done <- fn(src) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("codec: %w", ctx.Err())
+	}
+}
+
+// readInput buffers r, stopping when ctx is done or the limit is exceeded.
+func readInput(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
+	var src io.Reader = ctxReader{ctx: ctx, r: r}
+	if limit > 0 {
+		src = io.LimitReader(src, limit+1)
+	}
+	data, err := io.ReadAll(src)
+	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, fmt.Errorf("codec: %w", cerr)
+		}
+		return nil, fmt.Errorf("%w: read JPEG input: %v", djpeg.ErrInvalidJPEG, err)
+	}
+	if limit > 0 && int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w (limit %d bytes)", ErrInputTooLarge, limit)
+	}
+	return data, nil
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}

@@ -6,9 +6,9 @@
 package output
 
 import (
-	"errors"
 	"fmt"
 	"io"
+	"sync"
 )
 
 // ColorSpace represents the color space of the output image.
@@ -78,30 +78,35 @@ const (
 	FormatRLE    Format = "rle"
 )
 
-// NewWriter creates a Writer for the requested output format.
-func NewWriter(f Format) (Writer, error) {
-	switch f {
-	case FormatPPM:
-		return &ppmWriter{}, nil
-	case FormatBMP:
-		return &bmpWriter{}, nil
-	case FormatBMPOS2:
-		return &bmpWriter{os2: true}, nil
-	case FormatGIF:
-		return &gifWriter{}, nil
-	case FormatGIF0:
-		return &gifWriter{uncompressed: true}, nil
-	case FormatTarga:
-		return &targaWriter{}, nil
-	case FormatRLE:
-		return &rleWriter{}, nil
-	default:
-		return nil, fmt.Errorf("unsupported output format: %s", f)
+var (
+	registryMu sync.RWMutex
+	registry   = map[Format]func() Writer{
+		FormatPPM:    func() Writer { return &ppmWriter{} },
+		FormatBMP:    func() Writer { return &bmpWriter{} },
+		FormatBMPOS2: func() Writer { return &bmpWriter{os2: true} },
+		FormatGIF:    func() Writer { return &gifWriter{} },
+		FormatGIF0:   func() Writer { return &gifWriter{uncompressed: true} },
+		FormatTarga:  func() Writer { return &targaWriter{} },
+		FormatRLE:    func() Writer { return &rleWriter{} },
 	}
+)
+
+// Register makes a Writer implementation available under format f, so new
+// output formats are added without touching NewWriter. It replaces any
+// previous registration of f.
+func Register(f Format, newWriter func() Writer) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	registry[f] = newWriter
 }
 
-// errUnsupported is returned when a feature is not yet implemented.
-var errUnsupported = errors.New("unsupported feature")
-
-// errWrite is a sentinel for I/O failures during output.
-var errWrite = errors.New("write error")
+// NewWriter creates a Writer for the requested output format.
+func NewWriter(f Format) (Writer, error) {
+	registryMu.RLock()
+	newWriter, ok := registry[f]
+	registryMu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("unsupported output format: %s", f)
+	}
+	return newWriter(), nil
+}

@@ -449,6 +449,40 @@ func TestDecodeRasterPopplerCompatibilityMatchesPopplerFixture(t *testing.T) {
 	}
 }
 
+// TestLibjpegTurboCompatibilityMatchesPopplerFixture checks the geotopo
+// fixture (359x372, 4:2:0 RGB-component stream) that the default IJG 9f profile
+// intentionally renders differently from libjpeg-turbo.
+func TestLibjpegTurboCompatibilityMatchesPopplerFixture(t *testing.T) {
+	dir := "tests/testdata/pdf-reader-geotopo-p76-rgb-mismatch/"
+	jpegData, err := os.ReadFile(dir + "input-geotopo-p76-rgb.jpg")
+	if err != nil {
+		t.Skipf("fixture missing: %v", err)
+	}
+	refPixels, w, h := loadPNGRGB(t, dir+"reference-poppler-pdfimages.png")
+
+	decode := func(mode djpeg.CompatibilityMode) *djpeg.Raster {
+		t.Helper()
+		r, err := djpeg.DecodeRaster(bytes.NewReader(jpegData), djpeg.WithCompatibility(mode))
+		if err != nil {
+			t.Fatalf("DecodeRaster(%s): %v", mode, err)
+		}
+		return r
+	}
+	turbo := decode(djpeg.CompatibilityLibjpegTurbo)
+	if turbo.Rect.Dx() != w || turbo.Rect.Dy() != h {
+		t.Fatalf("dimensions = %dx%d, want %dx%d", turbo.Rect.Dx(), turbo.Rect.Dy(), w, h)
+	}
+	if !bytes.Equal(turbo.Pix, refPixels) {
+		t.Fatal("libjpeg-turbo profile differs from Poppler reference")
+	}
+	if !bytes.Equal(turbo.Pix, decode(djpeg.CompatibilityPopplerPDF).Pix) {
+		t.Fatal("libjpeg-turbo and poppler-pdf profiles diverged")
+	}
+	if bytes.Equal(decode(djpeg.CompatibilityIJG9).Pix, refPixels) {
+		t.Fatal("IJG 9f profile unexpectedly equals libjpeg-turbo output; its chroma IDCT scaling should differ")
+	}
+}
+
 func TestTurboFancyAliasMatchesPopplerCompatibility(t *testing.T) {
 	jpegData, err := os.ReadFile("tests/testdata/pdf-reader-geotopo-p76-rgb-mismatch/input-geotopo-p76-rgb.jpg")
 	if err != nil {
@@ -3279,6 +3313,8 @@ func TestParseCompatibilityMode(t *testing.T) {
 		{input: "poppler-pdf", want: djpeg.CompatibilityPopplerPDF},
 		{input: "imagemagick", want: djpeg.CompatibilityPopplerPDF},
 		{input: "turbo-fancy", want: djpeg.CompatibilityPopplerPDF},
+		{input: "libjpeg-turbo", want: djpeg.CompatibilityLibjpegTurbo},
+		{input: "turbo", want: djpeg.CompatibilityLibjpegTurbo},
 	}
 	for _, tt := range tests {
 		got, err := djpeg.ParseCompatibilityMode(tt.input)

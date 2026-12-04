@@ -21,9 +21,9 @@ func TestReadColorMapGIF(t *testing.T) {
 	buf.WriteByte(0x00) // background color index
 	buf.WriteByte(0x00) // pixel aspect ratio
 	// Global Color Table: 4 entries * 3 bytes
-	buf.Write([]byte{255, 0, 0})   // red
-	buf.Write([]byte{0, 255, 0})   // green
-	buf.Write([]byte{0, 0, 255})   // blue
+	buf.Write([]byte{255, 0, 0})     // red
+	buf.Write([]byte{0, 255, 0})     // green
+	buf.Write([]byte{0, 0, 255})     // blue
 	buf.Write([]byte{128, 128, 128}) // gray
 
 	cm, err := ReadColorMap(&buf)
@@ -68,10 +68,10 @@ func TestReadColorMapPPMRaw(t *testing.T) {
 	var buf bytes.Buffer
 	buf.WriteString("P6\n2 2\n255\n")
 	// 4 pixels, 3 unique colors
-	buf.Write([]byte{255, 0, 0})     // red
-	buf.Write([]byte{0, 255, 0})     // green
-	buf.Write([]byte{0, 255, 0})     // green (duplicate)
-	buf.Write([]byte{0, 0, 255})     // blue
+	buf.Write([]byte{255, 0, 0}) // red
+	buf.Write([]byte{0, 255, 0}) // green
+	buf.Write([]byte{0, 255, 0}) // green (duplicate)
+	buf.Write([]byte{0, 0, 255}) // blue
 
 	cm, err := ReadColorMap(&buf)
 	if err != nil {

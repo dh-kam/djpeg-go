@@ -8,14 +8,13 @@ import (
 // It generates proper SOI, DQT, SOF0, DHT, SOS markers with standard Huffman
 // tables, supporting configurable dimensions, color mode, and subsampling.
 type MinimalJPEGBuilder struct {
-	width       int
-	height      int
-	numComp     int // 1 = grayscale, 3 = color
-	hSamp       [3]int // horizontal sampling factor per component
-	vSamp       [3]int // vertical sampling factor per component
-	quantVals   [3][64]uint16 // quantization table per component
-	dcCoeffs    [][64]int16    // DCT coefficients per block (in zigzag order)
-	pattern     string         // pixel pattern to generate
+	width     int
+	height    int
+	numComp   int           // 1 = grayscale, 3 = color
+	hSamp     [3]int        // horizontal sampling factor per component
+	vSamp     [3]int        // vertical sampling factor per component
+	quantVals [3][64]uint16 // quantization table per component
+	pattern   string        // pixel pattern to generate
 }
 
 // NewMinimalJPEGBuilder creates a builder with default settings (8x8 grayscale).
@@ -239,7 +238,7 @@ var stdACChrominanceVals = []byte{
 func appendDHT(buf []byte, b *MinimalJPEGBuilder) []byte {
 	// Always include DC and AC luminance tables (table class 0 = DC, 1 = AC; table id 0)
 	buf = appendSingleDHT(buf, 0x00, stdDCLuminanceBits, stdDCLuminanceVals) // DC table 0
-	buf = appendSingleDHT(buf, 0x10, stdACLuminanceBits, stdACLuminanceVals)  // AC table 0
+	buf = appendSingleDHT(buf, 0x10, stdACLuminanceBits, stdACLuminanceVals) // AC table 0
 
 	if b.numComp == 3 {
 		// Include DC and AC chrominance tables (table id 1)
@@ -284,9 +283,9 @@ func appendSOS(buf []byte, b *MinimalJPEGBuilder) []byte {
 		}
 		offset++
 	}
-	sosMarker[offset] = 0   // Ss = 0
+	sosMarker[offset] = 0    // Ss = 0
 	sosMarker[offset+1] = 63 // Se = 63
-	sosMarker[offset+2] = 0   // Ah = 0, Al = 0
+	sosMarker[offset+2] = 0  // Ah = 0, Al = 0
 
 	buf = append(buf, sosMarker...)
 
@@ -301,18 +300,6 @@ func appendSOS(buf []byte, b *MinimalJPEGBuilder) []byte {
 	buf = append(buf, scanData...)
 
 	return buf
-}
-
-// zigzagOrder maps natural (row, col) to zigzag index.
-var zigzagOrder = [8][8]int{
-	{0, 1, 5, 6, 14, 15, 27, 28},
-	{2, 4, 7, 13, 16, 26, 29, 42},
-	{3, 8, 12, 17, 25, 30, 41, 43},
-	{9, 11, 18, 24, 31, 40, 44, 53},
-	{10, 19, 23, 32, 39, 45, 52, 54},
-	{20, 22, 33, 38, 46, 51, 55, 60},
-	{21, 34, 37, 47, 50, 56, 59, 61},
-	{35, 36, 48, 49, 57, 58, 62, 63},
 }
 
 // generateScanData creates the compressed scan data using standard Huffman tables.
@@ -501,9 +488,9 @@ func encodeDCStd(bitBuf uint32, bitsLeft int, out *[]byte, diff int, luminance b
 // Standard DC luminance Huffman codes (from spec Annex K, Table K.3).
 func stdDCLuminanceEncode(category int) (code uint32, length int) {
 	codes := []struct {
-		cat   int
-		code  uint32
-		len   int
+		cat  int
+		code uint32
+		len  int
 	}{
 		{0, 0b00, 2},
 		{1, 0b010, 3},
@@ -529,9 +516,9 @@ func stdDCLuminanceEncode(category int) (code uint32, length int) {
 // Standard DC chrominance Huffman codes (from spec Annex K, Table K.4).
 func stdDCChrominanceEncode(category int) (code uint32, length int) {
 	codes := []struct {
-		cat   int
-		code  uint32
-		len   int
+		cat  int
+		code uint32
+		len  int
 	}{
 		{0, 0b00, 2},
 		{1, 0b01, 2},

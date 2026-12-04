@@ -208,14 +208,16 @@ Use upstream-compatible uncompressed GIF output:
 ./dist/djpeg-linux-amd64-debug --gif0 --outfile output.gif input.jpg
 ```
 
-## Poppler/ImageMagick-Compatible 4:2:0 Output
+## Poppler/ImageMagick-Compatible Output
 
-Some PDF image streams match Poppler/ImageMagick output when libjpeg-turbo-style
-8x8 chroma IDCT plus fancy upsampling is used instead of IJG 9f chroma IDCT
-scaling:
+PDF renderers (Poppler, ImageMagick) use libjpeg-turbo, which differs from IJG
+9f in chroma IDCT scaling, fancy upsampling and a few color constants. The
+`libjpeg-turbo` profile (alias in behavior: `poppler-pdf`) reproduces libjpeg-turbo 2.1 output pixel-for-pixel for
+all sampling layouts, progressive, arithmetic and restart-interval streams
+(except BG-YCC, which libjpeg-turbo does not support):
 
 ```bash
-./dist/djpeg-linux-amd64-debug --compatibility poppler-pdf --ppm input.jpg > output.ppm
+./dist/djpeg-linux-amd64-debug --compatibility libjpeg-turbo --ppm input.jpg > output.ppm
 ```
 
 `--turbo-fancy` is retained as a deprecated alias for this profile.
@@ -285,13 +287,15 @@ go test ./tests \
   -benchmem \
   -benchtime=5x \
   -count=1 \
-  -cpuprofile docs/djpeg-go-cpu.pprof \
-  -memprofile docs/djpeg-go-mem.pprof
+  -cpuprofile /tmp/cpu.pprof \
+  -memprofile /tmp/mem.pprof
 ```
 
 ## Exact Parity Check
 
-Build the Go CLI and compare it with the local IJG 9f C reference:
+Build the Go CLI and compare it with a local pristine IJG 9f C reference
+(`jpeg-9f/.libs/djpeg` or an installed `djpeg`; the bundled `jpeg-9f/` tree is
+trimmed and does not build as-is):
 
 ```bash
 go build -o /tmp/djpeg_go_exact100 ./cmd/djpeg

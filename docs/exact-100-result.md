@@ -4,6 +4,12 @@ Generated: 2026-05-08 KST
 
 Metric: pixel-exact match. A pixel is counted as matched only when every output component for that pixel is byte-identical. Percentages are not rounded; `Exact 100` is based on `matched_pixels == total_pixels`.
 
+> [!NOTE]
+> Historical record. Generated on 2026-05-08 against a local C build that is not
+> reproducible from this repository (`jpeg-9f/.libs/djpeg` is absent and the
+> bundled tree is trimmed). Default-mode behavior is now pinned by
+> `tests/behavior_golden_test.go`; see [known-issues.md](known-issues.md).
+
 Reference C decoder: `/workspace/djpeg-go/jpeg-9f/.libs/djpeg` with `LD_LIBRARY_PATH=/workspace/djpeg-go/jpeg-9f/.libs`.
 Go decoder: `/tmp/djpeg_go_exact100`.
 

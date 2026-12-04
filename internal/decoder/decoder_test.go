@@ -67,11 +67,11 @@ func TestFinishDecompressReleasesDecodeScratch(t *testing.T) {
 	if dec.scanData != nil {
 		t.Fatal("scanData was not released")
 	}
-	if dec.colorConv != nil {
-		t.Fatal("colorConv was not released")
+	if dec.renderer != nil || dec.mcu != nil || dec.idct != nil {
+		t.Fatal("stage objects were not released")
 	}
-	if dec.memoryUsed != 0 {
-		t.Fatalf("memoryUsed = %d, want 0", dec.memoryUsed)
+	if dec.mem.used != 0 {
+		t.Fatalf("memoryUsed = %d, want 0", dec.mem.used)
 	}
 	if _, _, ok := dec.QuantizationTable(0); !ok {
 		t.Fatal("QuantizationTable(0) should remain available after scratch release")

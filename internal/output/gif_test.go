@@ -12,10 +12,10 @@ func TestGIFWriterGrayscale(t *testing.T) {
 	w := &gifWriter{}
 
 	info := &ImageInfo{
-		Width:        4,
-		Height:       2,
+		Width:         4,
+		Height:        2,
 		NumComponents: 1,
-		ColorSpace:   ColorSpaceGrayscale,
+		ColorSpace:    ColorSpaceGrayscale,
 	}
 
 	if err := w.Start(&buf, info); err != nil {
@@ -73,10 +73,10 @@ func TestGIFWriterRGBRequiresQuantization(t *testing.T) {
 	w := &gifWriter{}
 
 	info := &ImageInfo{
-		Width:        2,
-		Height:       2,
+		Width:         2,
+		Height:        2,
 		NumComponents: 3,
-		ColorSpace:   ColorSpaceRGB,
+		ColorSpace:    ColorSpaceRGB,
 		// No QuantizeColors set
 	}
 
@@ -93,10 +93,10 @@ func TestGIFWriterTooManyScanlines(t *testing.T) {
 	w := &gifWriter{}
 
 	info := &ImageInfo{
-		Width:        2,
-		Height:       1,
+		Width:         2,
+		Height:        1,
 		NumComponents: 1,
-		ColorSpace:   ColorSpaceGrayscale,
+		ColorSpace:    ColorSpaceGrayscale,
 	}
 
 	if err := w.Start(&buf, info); err != nil {

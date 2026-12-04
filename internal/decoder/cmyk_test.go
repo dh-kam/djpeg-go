@@ -2,14 +2,14 @@ package decoder
 
 import (
 	"bytes"
+	"github.com/dh-kam/djpeg-go/internal/domain"
 	"testing"
 
-	"github.com/dh-kam/djpeg-go/internal/color"
 	"github.com/dh-kam/djpeg-go/internal/marker"
 )
 
 func TestUpsampleAndConvertCMYKPassthrough(t *testing.T) {
-	dec := newFourComponentDecoder(marker.CSCMYK, marker.CSCMYK)
+	dec := newFourComponentDecoder(domain.CSCMYK, domain.CSCMYK)
 	dec.componentBuf = [][][]byte{
 		{{10, 20}},
 		{{30, 40}},
@@ -18,7 +18,8 @@ func TestUpsampleAndConvertCMYKPassthrough(t *testing.T) {
 	}
 
 	out := make([]byte, 8)
-	dec.upsampleAndConvert(out)
+	dec.renderer = dec.stages.NewRenderer(dec.d, rendererOptions{fancyUpsampling: dec.DoFancyUpsampling, disableChromaIDCTScaling: dec.DisableChromaIDCTScaling})
+	dec.renderer.Row(dec.componentBuf, dec.rowGroupCtr, out)
 
 	want := []byte{10, 30, 50, 70, 20, 40, 60, 80}
 	if !bytes.Equal(out, want) {
@@ -27,7 +28,7 @@ func TestUpsampleAndConvertCMYKPassthrough(t *testing.T) {
 }
 
 func TestUpsampleAndConvertYCCKToCMYK(t *testing.T) {
-	dec := newFourComponentDecoder(marker.CSYCCK, marker.CSCMYK)
+	dec := newFourComponentDecoder(domain.CSYCCK, domain.CSCMYK)
 	dec.componentBuf = [][][]byte{
 		{{128, 128}},
 		{{128, 128}},
@@ -36,7 +37,8 @@ func TestUpsampleAndConvertYCCKToCMYK(t *testing.T) {
 	}
 
 	out := make([]byte, 8)
-	dec.upsampleAndConvert(out)
+	dec.renderer = dec.stages.NewRenderer(dec.d, rendererOptions{fancyUpsampling: dec.DoFancyUpsampling, disableChromaIDCTScaling: dec.DisableChromaIDCTScaling})
+	dec.renderer.Row(dec.componentBuf, dec.rowGroupCtr, out)
 
 	want := []byte{127, 127, 127, 17, 127, 127, 127, 18}
 	if !bytes.Equal(out, want) {
@@ -45,7 +47,7 @@ func TestUpsampleAndConvertYCCKToCMYK(t *testing.T) {
 }
 
 func TestUpsampleAndConvertYCCKToRGB(t *testing.T) {
-	dec := newFourComponentDecoder(marker.CSYCCK, marker.CSRGB)
+	dec := newFourComponentDecoder(domain.CSYCCK, domain.CSRGB)
 	dec.componentBuf = [][][]byte{
 		{{128, 128}},
 		{{128, 128}},
@@ -54,7 +56,8 @@ func TestUpsampleAndConvertYCCKToRGB(t *testing.T) {
 	}
 
 	out := make([]byte, 6)
-	dec.upsampleAndConvert(out)
+	dec.renderer = dec.stages.NewRenderer(dec.d, rendererOptions{fancyUpsampling: dec.DoFancyUpsampling, disableChromaIDCTScaling: dec.DisableChromaIDCTScaling})
+	dec.renderer.Row(dec.componentBuf, dec.rowGroupCtr, out)
 
 	want := []byte{128, 128, 128, 63, 63, 63}
 	if !bytes.Equal(out, want) {
@@ -63,7 +66,7 @@ func TestUpsampleAndConvertYCCKToRGB(t *testing.T) {
 }
 
 func TestUpsampleAndConvertCMYKToGray(t *testing.T) {
-	dec := newFourComponentDecoder(marker.CSCMYK, marker.CSGrayScale)
+	dec := newFourComponentDecoder(domain.CSCMYK, domain.CSGrayScale)
 	dec.componentBuf = [][][]byte{
 		{{0, 255}},
 		{{255, 0}},
@@ -72,7 +75,8 @@ func TestUpsampleAndConvertCMYKToGray(t *testing.T) {
 	}
 
 	out := make([]byte, 2)
-	dec.upsampleAndConvert(out)
+	dec.renderer = dec.stages.NewRenderer(dec.d, rendererOptions{fancyUpsampling: dec.DoFancyUpsampling, disableChromaIDCTScaling: dec.DisableChromaIDCTScaling})
+	dec.renderer.Row(dec.componentBuf, dec.rowGroupCtr, out)
 
 	want := []byte{76, 150}
 	if !bytes.Equal(out, want) {
@@ -81,14 +85,14 @@ func TestUpsampleAndConvertCMYKToGray(t *testing.T) {
 }
 
 func TestValidateUnsupportedFourComponentConversion(t *testing.T) {
-	dec := newFourComponentDecoder(marker.CSCMYK, marker.CSRGB)
-	dec.d.OutColorSpace = marker.CSYCCK
+	dec := newFourComponentDecoder(domain.CSCMYK, domain.CSRGB)
+	dec.d.OutColorSpace = domain.CSYCCK
 	if err := dec.validateColorConversion(); err == nil {
 		t.Fatal("expected unsupported conversion error")
 	}
 }
 
-func newFourComponentDecoder(jpegCS, outCS marker.ColorSpace) *Decoder {
+func newFourComponentDecoder(jpegCS, outCS domain.ColorSpace) *Decoder {
 	d := &marker.Decompressor{
 		ImageWidth:               2,
 		ImageHeight:              1,
@@ -117,39 +121,9 @@ func newFourComponentDecoder(jpegCS, outCS marker.ColorSpace) *Decoder {
 			ComponentNeeded: true,
 		}
 	}
-	info := &color.DecompressInfo{
-		JpegColorSpace:     color.JCS_CMYK,
-		OutColorSpace:      color.JCS_CMYK,
-		NumComponents:      4,
-		OutColorComponents: 4,
-		OutputComponents:   4,
-		CompInfo: []color.ComponentInfo{
-			{ComponentNeeded: true},
-			{ComponentNeeded: true},
-			{ComponentNeeded: true},
-			{ComponentNeeded: true},
-		},
-	}
-	if jpegCS == marker.CSYCCK {
-		info.JpegColorSpace = color.JCS_YCCK
-	}
-	if outCS == marker.CSYCCK {
-		info.OutColorSpace = color.JCS_YCCK
-	}
 	dec := &Decoder{
-		d:           d,
-		colorConv:   color.NewColorConverter(info),
-		rlColorConv: make([]byte, 1024+2*rlColorOffset),
-	}
-	for i := range dec.rlColorConv {
-		v := i - rlColorOffset
-		if v < 0 {
-			dec.rlColorConv[i] = 0
-		} else if v > 255 {
-			dec.rlColorConv[i] = 255
-		} else {
-			dec.rlColorConv[i] = byte(v)
-		}
+		d:      d,
+		stages: defaultStages{},
 	}
 	return dec
 }

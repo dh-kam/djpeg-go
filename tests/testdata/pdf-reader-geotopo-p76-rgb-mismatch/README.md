@@ -17,6 +17,12 @@ Measured with go-pdf cmd/splash_pixel_diff:
 - actual-djpeg-go-nosmooth.png vs reference-poppler-pdfimages.png: 81453/133548 exact, 60.9916%; mismatched 52095.
 - actual-djpeg-go-turbo-fancy.png vs reference-poppler-pdfimages.png: 133548/133548 exact, 100%.
 
+Note: the default profile is IJG 9f (scaled chroma IDCT), so it differs from libjpeg-turbo
+based decoders by design. Use `--compatibility libjpeg-turbo` (`djpeg.CompatibilityLibjpegTurbo`)
+to get the 100% result; `--turbo-fancy` is its deprecated alias. Guarded by
+`TestLibjpegTurboCompatibilityMatchesPopplerFixture` and
+`TestPDFRGBFixtureMatchesPopplerWithTurboFancy`.
+
 Repro commands from /workspace/djpeg-go:
 
 ```bash

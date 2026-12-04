@@ -1,5 +1,7 @@
 package marker
 
+import "github.com/dh-kam/djpeg-go/internal/domain"
+
 // decompMaster holds private state for the master decompression controller.
 // Ported from jdmaster.c my_decomp_master.
 type decompMaster struct {
@@ -50,10 +52,10 @@ func CalcOutputDimensions(d *Decompressor) {
 
 	// Report number of components in selected colorspace
 	switch d.OutColorSpace {
-	case CSGrayScale:
+	case domain.CSGrayScale:
 		d.OutColorComponents = 1
-	case CSRGB, CSBGRGB:
-		d.OutColorComponents = RGBPixelSize
+	case domain.CSRGB, domain.CSBGRGB:
+		d.OutColorComponents = domain.RGBPixelSize
 	default:
 		i := 0
 		for ci := 0; ci < d.NumComponents; ci++ {
@@ -136,8 +138,8 @@ func FinishOutputPass(d *Decompressor) {
 func defaultDecompressParms(d *Decompressor) {
 	switch d.NumComponents {
 	case 1:
-		d.JPEGColorSpace = CSGrayScale
-		d.OutColorSpace = CSGrayScale
+		d.JPEGColorSpace = domain.CSGrayScale
+		d.OutColorSpace = domain.CSGrayScale
 
 	case 3:
 		cid0 := d.CompInfo[0].ComponentID
@@ -145,28 +147,28 @@ func defaultDecompressParms(d *Decompressor) {
 		cid2 := d.CompInfo[2].ComponentID
 
 		if cid0 == 0x01 && cid1 == 0x02 && cid2 == 0x03 {
-			d.JPEGColorSpace = CSYCbCr
+			d.JPEGColorSpace = domain.CSYCbCr
 		} else if cid0 == 0x01 && cid1 == 0x22 && cid2 == 0x23 {
-			d.JPEGColorSpace = CSBGYCC
+			d.JPEGColorSpace = domain.CSBGYCC
 		} else if cid0 == 0x52 && cid1 == 0x47 && cid2 == 0x42 {
-			d.JPEGColorSpace = CSRGB // ASCII 'R', 'G', 'B'
+			d.JPEGColorSpace = domain.CSRGB // ASCII 'R', 'G', 'B'
 		} else if cid0 == 0x72 && cid1 == 0x67 && cid2 == 0x62 {
-			d.JPEGColorSpace = CSBGRGB // ASCII 'r', 'g', 'b'
+			d.JPEGColorSpace = domain.CSBGRGB // ASCII 'r', 'g', 'b'
 		} else if d.SawJFIFMarker {
-			d.JPEGColorSpace = CSYCbCr
+			d.JPEGColorSpace = domain.CSYCbCr
 		} else if d.SawAdobeMarker {
 			switch d.AdobeTransform {
 			case 0:
-				d.JPEGColorSpace = CSRGB
+				d.JPEGColorSpace = domain.CSRGB
 			case 1:
-				d.JPEGColorSpace = CSYCbCr
+				d.JPEGColorSpace = domain.CSYCbCr
 			default:
-				d.JPEGColorSpace = CSYCbCr
+				d.JPEGColorSpace = domain.CSYCbCr
 			}
 		} else {
-			d.JPEGColorSpace = CSYCbCr
+			d.JPEGColorSpace = domain.CSYCbCr
 		}
-		d.OutColorSpace = CSRGB
+		d.OutColorSpace = domain.CSRGB
 
 	case 4:
 		cid0 := d.CompInfo[0].ComponentID
@@ -175,43 +177,43 @@ func defaultDecompressParms(d *Decompressor) {
 		cid3 := d.CompInfo[3].ComponentID
 
 		if cid0 == 0x01 && cid1 == 0x02 && cid2 == 0x03 && cid3 == 0x04 {
-			d.JPEGColorSpace = CSYCCK
+			d.JPEGColorSpace = domain.CSYCCK
 		} else if cid0 == 0x43 && cid1 == 0x4D && cid2 == 0x59 && cid3 == 0x4B {
-			d.JPEGColorSpace = CSCMYK // ASCII 'C', 'M', 'Y', 'K'
+			d.JPEGColorSpace = domain.CSCMYK // ASCII 'C', 'M', 'Y', 'K'
 		} else if d.SawAdobeMarker {
 			switch d.AdobeTransform {
 			case 0:
-				d.JPEGColorSpace = CSCMYK
+				d.JPEGColorSpace = domain.CSCMYK
 			case 2:
-				d.JPEGColorSpace = CSYCCK
+				d.JPEGColorSpace = domain.CSYCCK
 			default:
-				d.JPEGColorSpace = CSYCCK
+				d.JPEGColorSpace = domain.CSYCCK
 			}
 		} else {
-			d.JPEGColorSpace = CSCMYK
+			d.JPEGColorSpace = domain.CSCMYK
 		}
-		d.OutColorSpace = CSCMYK
+		d.OutColorSpace = domain.CSCMYK
 
 	default:
-		d.JPEGColorSpace = CSUnknown
-		d.OutColorSpace = CSUnknown
+		d.JPEGColorSpace = domain.CSUnknown
+		d.OutColorSpace = domain.CSUnknown
 	}
 
 	// Set defaults for other decompression parameters
 	blockSize := d.BlockSize
 	if blockSize == 0 {
-		blockSize = DCTSize
+		blockSize = domain.DCTSize
 	}
 	d.ScaleNum = uint(blockSize)
 	d.ScaleDenom = uint(blockSize)
 	d.OutputGamma = 1.0
 	d.BufferedImage = false
 	d.RawDataOut = false
-	d.DCTMethod = DCTISlow
+	d.DCTMethod = domain.IDCTISlow
 	d.DoFancyUpsampling = true
 	d.DoBlockSmoothing = true
 	d.QuantizeColors = false
-	d.DitherMode = DitherFS
+	d.DitherMode = domain.DitherFS
 	d.TwoPassQuantize = true
 	d.DesiredNumColors = 256
 	d.Enable1PassQuant = false

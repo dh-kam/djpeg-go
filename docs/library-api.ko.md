@@ -11,6 +11,50 @@ import libjpeg "github.com/dh-kam/djpeg-go"
 제공합니다. `cmd/djpeg` 명령은 frontend와 parity 도구이며 주 라이브러리 계약은
 아닙니다.
 
+## 권장 진입점: `codec`
+
+대부분의 애플리케이션은 `codec` 패키지를 사용하면 됩니다. SDK facade로서 하나의 `Decoder`
+인터페이스, 설정 기반 팩토리, context 지원, 입력 크기 상한, 어떤 백엔드가 디코딩했는지 보고
+기능을 제공합니다.
+
+```go
+import "github.com/dh-kam/djpeg-go/codec"
+
+dec, err := codec.NewDecoder(codec.Config{
+	// 순서가 있는 백엔드 목록: 하나면 그 백엔드만, 여러 개면 폴백 체인입니다.
+	Backends:      []codec.Backend{codec.BackendDjpeg, codec.BackendStdlib},
+	Options:       []libjpeg.Option{libjpeg.WithCompatibility(libjpeg.CompatibilityPopplerPDF)},
+	MaxInputBytes: 64 << 20, // 0 = 제한 없음
+})
+if err != nil {
+	return err // errors.Is(err, codec.ErrInvalidConfig)
+}
+
+res, err := dec.DecodeRasterContext(ctx, r)
+if err != nil {
+	return err
+}
+raster := res.Raster // *libjpeg.Raster: Gray8, RGB24 또는 CMYK32
+used := res.Backend  // codec.BackendDjpeg 또는 codec.BackendStdlib
+```
+
+| 항목 | 동작 |
+|---|---|
+| 메서드 | `DecodeRaster`/`DecodeConfig`(`context.Background()` 축약형), `DecodeRasterContext`/`DecodeConfigContext`(사용된 `Backend`가 담긴 `*Result`/`*ConfigResult` 반환). |
+| 옵션 | `Config.Options`가 기본값이고, 호출별 옵션은 뒤에 추가되어 덮어씁니다. |
+| 폴백 | 백엔드를 순서대로 시도하고 첫 성공을 반환합니다. 모두 실패하면 각 백엔드 에러를 감싼 하나의 에러를 반환하며 `errors.Is`가 각각에 대해 동작합니다. 백엔드가 하나면 그 에러를 그대로 반환합니다. |
+| 미지원 옵션 | `BackendStdlib`은 스케일링, 양자화, raw 출력 등에 `libjpeg.ErrUnsupported`를 반환하므로 체인은 다음 백엔드로 넘어갑니다. 품질 옵션(IDCT, 업샘플링, 호환 프로파일)은 무시합니다. |
+| 입력 제한 | `MaxInputBytes`는 읽는 바이트 수를 제한하며 초과 시 `codec.ErrInputTooLarge`(`libjpeg.ErrMemoryLimit`과도 일치)를 반환합니다. 제한, 폴백 체인, 취소 가능한 context 중 하나라도 있으면 입력을 메모리에 버퍼링하고, 그렇지 않은 단일 백엔드는 reader를 직접 읽습니다. |
+| 취소 | 디코더는 중간에 중단할 수 없습니다. 취소 가능한 context에서는 입력을 버퍼링하고(context가 끝나면 읽기를 멈춤) 디코딩을 별도 goroutine에서 실행하며, 취소되면 `ctx.Err()`를 즉시 반환하고 버려진 디코딩은 백그라운드에서 끝납니다. 호출이 반환된 뒤에는 호출자의 reader를 건드리지 않습니다. |
+| 동시성 | `Decoder`는 동시 사용이 안전합니다. |
+| 출력 형식 | 백엔드와 무관하게 1컴포넌트는 Gray8, 3컴포넌트는 RGB24, 4컴포넌트는 CMYK32입니다. CMYK 샘플은 libjpeg 원본 극성을 유지합니다(Adobe 파일은 반전된 CMYK, 0 = 잉크 최대). |
+| 메타데이터 | `DecodeConfig`는 모든 백엔드에서 `SawAdobeMarker`, `AdobeTransform`, `InputComponents`, `InputColorSpace` 등을 일관되게 보고합니다. |
+
+이 문서의 나머지는 `codec`이 기반으로 삼는 root `libjpeg` 패키지를 설명합니다. 더 낮은 수준의
+API(root 패키지의 `NewDecoder`, scanline 읽기, coefficient와 raw component 출력, 변경 가능한
+decoder 파라미터, marker processor, table)는 고급 libjpeg 호환 기능으로 취급하세요. 호환성
+약속의 범위는 [stability.md](stability.md)를 참고하세요.
+
 ## 어떤 API를 쓸지 선택하기
 
 Go 표준 image 생태계와 함께 쓰려면 `Decode`를 사용합니다.
@@ -506,7 +550,7 @@ raster, err := libjpeg.DecodeRaster(
 CLI/debug 도구 기준의 동등한 표현:
 
 ```bash
-djpeg --compatibility poppler-pdf --ppm input.jpg > output.ppm
+djpeg --compatibility libjpeg-turbo --ppm input.jpg > output.ppm
 ```
 
 `WithTurboFancy()`와 `--turbo-fancy`는 deprecated alias로 유지합니다.
@@ -983,6 +1027,7 @@ API와 low-level decoder input에서 사용할 수 있습니다. Coefficient 접
 | `--colors 64` | `libjpeg.WithQuantizeColors(64)` |
 | `--dither fs` | `libjpeg.WithDitherMode(libjpeg.DitherFloydSteinberg)` |
 | `--onepass` | `libjpeg.WithQuantizationMode(libjpeg.QuantizationOnePass)` |
+| `--compatibility libjpeg-turbo` | `libjpeg.WithCompatibility(libjpeg.CompatibilityLibjpegTurbo)` |
 | `--compatibility poppler-pdf` | `libjpeg.WithCompatibility(libjpeg.CompatibilityPopplerPDF)` |
 | `--turbo-fancy` | `libjpeg.WithTurboFancy()` deprecated alias |
 | `--input-colorspace rgb` | `libjpeg.WithInputColorSpace(libjpeg.InputRGB)` |
@@ -1021,10 +1066,10 @@ import libjpeg "github.com/dh-kam/djpeg-go"
 
 ## Compatibility Notes
 
-- baseline 및 extended sequential non-progressive JPEG가 지원 경로이며,
-  Huffman과 arithmetic entropy coding을 지원합니다.
-- progressive JPEG scanline, raw component output, coefficient는 one-shot API와
-  low-level decoder input에서 decode할 수 있으며 non-seekable reader도 포함합니다.
+- 모든 coding process(baseline, extended sequential, progressive)를 Huffman 및
+  arithmetic entropy coding으로 지원합니다. scanline, raw component output,
+  coefficient는 one-shot API와 low-level decoder input에서 decode할 수 있으며
+  non-seekable reader도 포함합니다.
 - `Decode`는 `image.Image` interface 뒤에 `*Raster`를 반환합니다. RGBA allocation을
   강제하지 않으면서 raw byte 접근을 유지하기 위한 선택입니다.
 - package는 `image.RegisterFormat`를 자동 호출하지 않습니다. 이 decoder의 parity

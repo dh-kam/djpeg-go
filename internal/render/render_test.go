@@ -1,0 +1,174 @@
+package render
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/dh-kam/djpeg-go/internal/colorconv"
+	"github.com/dh-kam/djpeg-go/internal/domain"
+)
+
+func plane(rows ...[]byte) [][]byte { return rows }
+
+func ycc420Config(width int, fancy bool) Config {
+	return Config{
+		JPEGColorSpace: domain.CSYCbCr, OutColorSpace: domain.CSRGB,
+		NumComponents: 3, OutputComponents: 3, OutputWidth: width,
+		MaxHSampFactor: 2, MaxVSampFactor: 2, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8,
+		CompInfo: []Component{
+			{HSampFactor: 2, VSampFactor: 2, DCHScaledSize: 8, DCVScaledSize: 8},
+			{HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8},
+			{HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8},
+		},
+		FancyUpsampling: fancy,
+	}
+}
+
+func TestGrayscaleCopiesLuma(t *testing.T) {
+	cfg := Config{
+		JPEGColorSpace: domain.CSGrayScale, OutColorSpace: domain.CSGrayScale,
+		NumComponents: 1, OutputComponents: 1, OutputWidth: 4,
+		MaxHSampFactor: 1, MaxVSampFactor: 1, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8,
+		CompInfo: []Component{{HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8}},
+	}
+	rd := New(cfg, colorconv.NewTables(cfg.JPEGColorSpace, cfg.OutColorSpace))
+	out := make([]byte, 4)
+	rd.Row([][][]byte{plane([]byte{10, 20, 30, 40})}, 0, out)
+	if !bytes.Equal(out, []byte{10, 20, 30, 40}) {
+		t.Fatalf("out = %v", out)
+	}
+}
+
+func TestGrayToRGBReplicates(t *testing.T) {
+	cfg := Config{
+		JPEGColorSpace: domain.CSGrayScale, OutColorSpace: domain.CSRGB,
+		NumComponents: 1, OutputComponents: 3, OutputWidth: 2,
+		MaxHSampFactor: 1, MaxVSampFactor: 1, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8,
+		CompInfo: []Component{{HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8}},
+	}
+	rd := New(cfg, colorconv.NewTables(cfg.JPEGColorSpace, cfg.OutColorSpace))
+	out := make([]byte, 6)
+	rd.Row([][][]byte{plane([]byte{7, 200})}, 0, out)
+	if !bytes.Equal(out, []byte{7, 7, 7, 200, 200, 200}) {
+		t.Fatalf("out = %v", out)
+	}
+}
+
+func TestNeutralChromaGivesGrayRGB(t *testing.T) {
+	cfg := ycc420Config(4, false)
+	rd := New(cfg, colorconv.NewTables(cfg.JPEGColorSpace, cfg.OutColorSpace))
+	y := plane([]byte{0, 64, 128, 255}, []byte{0, 64, 128, 255})
+	c := plane([]byte{128, 128}, []byte{128, 128})
+	out := make([]byte, 12)
+	rd.Row([][][]byte{y, c, c}, 0, out)
+	want := []byte{0, 0, 0, 64, 64, 64, 128, 128, 128, 255, 255, 255}
+	if !bytes.Equal(out, want) {
+		t.Fatalf("out = %v, want %v", out, want)
+	}
+}
+
+func TestNearestUpsamplingReplicatesChroma(t *testing.T) {
+	cfg := ycc420Config(4, false)
+	rd := New(cfg, colorconv.NewTables(cfg.JPEGColorSpace, cfg.OutColorSpace))
+	y := plane([]byte{100, 100, 100, 100}, []byte{100, 100, 100, 100})
+	cb := plane([]byte{128, 255}, []byte{128, 255})
+	cr := plane([]byte{128, 128}, []byte{128, 128})
+	out := make([]byte, 12)
+	rd.Row([][][]byte{y, cb, cr}, 0, out)
+	// Pixels 0,1 share chroma column 0 and pixels 2,3 share column 1.
+	if !bytes.Equal(out[0:3], out[3:6]) || !bytes.Equal(out[6:9], out[9:12]) {
+		t.Fatalf("chroma not replicated pairwise: %v", out)
+	}
+	if bytes.Equal(out[0:3], out[6:9]) {
+		t.Fatalf("different chroma columns gave identical pixels: %v", out)
+	}
+}
+
+func TestFancyUpsamplingBlendsNeighbours(t *testing.T) {
+	cfg := ycc420Config(8, true)
+	for i := 1; i <= 2; i++ {
+		cfg.CompInfo[i].DownsampledWidth, cfg.CompInfo[i].DownsampledHeight = 4, 2
+	}
+	rd := New(cfg, colorconv.NewTables(cfg.JPEGColorSpace, cfg.OutColorSpace))
+	y := plane(bytes.Repeat([]byte{100}, 8), bytes.Repeat([]byte{100}, 8))
+	cb := plane([]byte{128, 128, 255, 255}, []byte{128, 128, 255, 255})
+	cr := plane([]byte{128, 128, 128, 128}, []byte{128, 128, 128, 128})
+	fancyRow := make([]byte, 24)
+	rd.Row([][][]byte{y, cb, cr}, 0, fancyRow)
+	nearest := make([]byte, 24)
+	ncfg := cfg
+	ncfg.FancyUpsampling = false
+	New(ncfg, rd.tables).Row([][][]byte{y, cb, cr}, 0, nearest)
+	if bytes.Equal(nearest, fancyRow) {
+		t.Fatal("fancy upsampling must differ from replication at a chroma edge")
+	}
+	// Blue (Cb driven) steps up between chroma columns 1 and 2; the fancy filter
+	// blends the neighbours, so a strictly intermediate value appears.
+	lo, mid, hi := fancyRow[2], fancyRow[3*3+2], fancyRow[3*4+2]
+	if !(lo < mid && mid < hi) {
+		t.Fatalf("expected a blended blue value between %d and %d, got %d (row %v)", lo, hi, mid, fancyRow)
+	}
+}
+
+func TestFourToOneChromaReplication(t *testing.T) {
+	cfg := Config{
+		JPEGColorSpace: domain.CSYCbCr, OutColorSpace: domain.CSRGB,
+		NumComponents: 3, OutputComponents: 3, OutputWidth: 8,
+		MaxHSampFactor: 4, MaxVSampFactor: 1, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8,
+		CompInfo: []Component{
+			{HSampFactor: 4, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8},
+			{HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8},
+			{HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8},
+		},
+	}
+	rd := New(cfg, colorconv.NewTables(cfg.JPEGColorSpace, cfg.OutColorSpace))
+	y := plane(bytes.Repeat([]byte{100}, 8))
+	cb := plane([]byte{128, 255})
+	cr := plane([]byte{128, 128})
+	out := make([]byte, 24)
+	rd.Row([][][]byte{y, cb, cr}, 0, out) // must not read past the 2-sample chroma row
+	for p := 1; p < 4; p++ {
+		if !bytes.Equal(out[0:3], out[3*p:3*p+3]) {
+			t.Fatalf("pixels 0..3 must share chroma: %v", out)
+		}
+		if !bytes.Equal(out[12:15], out[12+3*p:15+3*p]) {
+			t.Fatalf("pixels 4..7 must share chroma: %v", out)
+		}
+	}
+}
+
+func TestBigGamutYCCUsesWideTables(t *testing.T) {
+	std := Config{
+		JPEGColorSpace: domain.CSYCbCr, OutColorSpace: domain.CSRGB,
+		NumComponents: 3, OutputComponents: 3, OutputWidth: 1,
+		MaxHSampFactor: 1, MaxVSampFactor: 1, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8,
+		CompInfo: []Component{{HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8}, {HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8}, {HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8}},
+	}
+	bg := std
+	bg.JPEGColorSpace = domain.CSBGYCC
+	in := [][][]byte{plane([]byte{100}), plane([]byte{128}), plane([]byte{160})}
+	a, b := make([]byte, 3), make([]byte, 3)
+	New(std, colorconv.NewTables(std.JPEGColorSpace, std.OutColorSpace)).Row(in, 0, a)
+	New(bg, colorconv.NewTables(bg.JPEGColorSpace, bg.OutColorSpace)).Row(in, 0, b)
+	if b[0] <= a[0] {
+		t.Fatalf("big gamut red %d should exceed standard red %d for Cr > 128", b[0], a[0])
+	}
+}
+
+func TestRowGroupSelectsRows(t *testing.T) {
+	cfg := Config{
+		JPEGColorSpace: domain.CSGrayScale, OutColorSpace: domain.CSGrayScale,
+		NumComponents: 1, OutputComponents: 1, OutputWidth: 2,
+		MaxHSampFactor: 1, MaxVSampFactor: 1, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8,
+		CompInfo: []Component{{HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8}},
+	}
+	rd := New(cfg, colorconv.NewTables(cfg.JPEGColorSpace, cfg.OutColorSpace))
+	planes := [][][]byte{plane([]byte{1, 2}, []byte{3, 4}, []byte{5, 6})}
+	for row, want := range [][]byte{{1, 2}, {3, 4}, {5, 6}} {
+		out := make([]byte, 2)
+		rd.Row(planes, row, out)
+		if !bytes.Equal(out, want) {
+			t.Fatalf("row %d = %v, want %v", row, out, want)
+		}
+	}
+}

@@ -13,7 +13,7 @@ COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 VERSION_PKG ?= github.com/dh-kam/djpeg-go/internal/djpegcli
 
-LD_VERSION_FLAGS := -X '$(VERSION_PKG).Version=$(VERSION)' -X '$(VERSION_PKG).Commit=$(COMMIT)' -X '$(VERSION_PKG).Date=$(DATE)' -X '$(VERSION_PKG).UpstreamVersion=$(UPSTREAM_VERSION)'
+LD_VERSION_FLAGS := -X 'github.com/dh-kam/djpeg-go.version=$(VERSION)' -X '$(VERSION_PKG).Version=$(VERSION)' -X '$(VERSION_PKG).Commit=$(COMMIT)' -X '$(VERSION_PKG).Date=$(DATE)' -X '$(VERSION_PKG).UpstreamVersion=$(UPSTREAM_VERSION)'
 GO_DEBUG_FLAGS ?= -trimpath -gcflags="all=-N -l" -ldflags="$(LD_VERSION_FLAGS)"
 GO_RELEASE_FLAGS ?= -trimpath -ldflags="-s -w $(LD_VERSION_FLAGS)"
 
