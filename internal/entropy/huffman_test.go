@@ -687,3 +687,13 @@ func TestPeekBits(t *testing.T) {
 		t.Errorf("PeekBits should not consume bits; BitsLeft = %d, want 32", state.BitsLeft)
 	}
 }
+
+func TestHuffExtendBranchlessMatchesHuffExtend(t *testing.T) {
+	for s := 1; s <= 15; s++ {
+		for x := 0; x < 1<<uint(s); x++ {
+			if got, want := huffExtendBranchless(x, s), HuffExtend(x, s); got != want {
+				t.Fatalf("huffExtendBranchless(%d, %d) = %d, want %d", x, s, got, want)
+			}
+		}
+	}
+}

@@ -19,13 +19,32 @@ One operation decodes the whole corpus to rasters.
 
 | Benchmark | Time/op | Bytes/op | Allocs/op |
 |---|---:|---:|---:|
-| `BenchmarkDecompressRandom100Default` | 488 ms | 95.4 MB | 51,465 |
-| `BenchmarkDecompressRandom100NoSmooth` | 466 ms | 69.7 MB | 51,561 |
+| `BenchmarkDecompressRandom100Default` | 374 ms | 95.4 MB | 51,467 |
+| `BenchmarkDecompressRandom100NoSmooth` | 336 ms | 69.7 MB | 51,559 |
 
-The same benchmarks on the code base before the architecture refactoring
-(snapshot taken before the bug fixes) gave 472 ms / 96.0 MB / 51,766 allocs and
-445 ms / 70.3 MB / 51,857 allocs, so the restructuring is performance neutral
-within run-to-run noise (about 3 to 5 percent).
+History on the same machine: the code base before the architecture refactoring
+gave 472 ms / 445 ms, so the restructuring itself was performance neutral
+(488 ms / 466 ms). The profile-driven pass below then brought it to 374 ms /
+336 ms (-23% / -28%) with no output change (golden, ImageMagick parity and the
+differential tests pass unchanged).
+
+### Profile-driven optimizations
+
+- **Branch-free sign extension for AC coefficients** (`huffExtendBranchless`):
+  the sign of an AC coefficient is close to random, so the `if x < 1<<(s-1)`
+  of `HuffExtend` mispredicted about half the time. This alone is ~20%.
+- **Bit buffer kept in locals** in `entropy.DecodeMCUSequential` (written back
+  only around slow paths) with the lookahead fast path inlined: ~4%.
+- **Chroma terms hoisted per chroma sample** in the renderer
+  (`replicateRow`, `emitUpsampled`): the R/G/B chroma contributions do not
+  depend on luma, so they are looked up once per chroma sample, and the
+  per-pixel division is gone: ~1-2%.
+
+Safety net: `TestDecodeMCUSequentialMatchesReference` compares the optimized
+decoder with the original straightforward port (`huffman_ref_test.go`) on
+random tables and random, marker-laden, truncated data, including all mutated
+state; `TestReplicateRowMatchesPerPixelConversion` and
+`TestHuffExtendBranchlessMatchesHuffExtend` do the same for the other two.
 
 Sequence of work that matters for speed, in order of expected payoff:
 
@@ -35,8 +54,9 @@ Sequence of work that matters for speed, in order of expected payoff:
   restart markers need care, so it must be done against the golden test.
 - The entropy-coded segment is read into memory before decoding
   (`readAllScanData`).
-- Huffman decoding (`entropy.DecodeMCUSequential`) and the integer IDCT are the
-  CPU hot spots; profile with the command below before optimizing.
+- Remaining CPU split on random100 (default profile): Huffman decoding ~45%,
+  YCC to RGB ~20%, integer IDCT ~20%. Per-image parallelism was deliberately
+  not added: callers such as pdf-go already decode many images concurrently.
 
 ## Profiling
 

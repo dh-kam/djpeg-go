@@ -229,12 +229,42 @@ func (rd *Renderer) yccReplicateToRGB(out []byte) {
 	hRatio, vRatio := rd.hRatio, rd.vRatio
 	cbRow := clampedRow(rd.planes[1], yRow/vRatio)
 	crRow := clampedRow(rd.planes[2], yRow/vRatio)
-	for col := 0; col < rd.cfg.OutputWidth; col++ {
-		cCol := col / hRatio
-		if cCol >= len(cbRow) {
-			cCol = len(cbRow) - 1
+	rd.replicateRow(out, yData, cbRow, crRow, hRatio)
+}
+
+// replicateRow is the inner loop of yccReplicateToRGB. The chroma terms of the
+// conversion do not depend on luma, so they are looked up once per chroma
+// sample and reused for the hRatio luma samples it covers; the result is
+// identical to calling putRGB for every pixel.
+func (rd *Renderer) replicateRow(out, yData, cbRow, crRow []byte, hRatio int) {
+	width := rd.cfg.OutputWidth
+	t := rd.tables
+	crR, cbB, cbG, crG := t.CrR, t.CbB, t.CbG, t.CrG
+	clamp := rd.clamp
+	last := len(cbRow) - 1
+	yData = yData[:width]
+	out = out[:width*3]
+	px := 0
+	for c := 0; px < width; c++ {
+		cc := c
+		if cc > last {
+			cc = last
 		}
-		rd.putRGB(out, col, int(yData[col]), int(cbRow[cCol]), int(crRow[cCol]))
+		cb, cr := int(cbRow[cc]), int(crRow[cc])
+		rOff := crR[cr] + rlColorOffset
+		gOff := ((cbG[cb] + crG[cr]) >> 16) + rlColorOffset
+		bOff := cbB[cb] + rlColorOffset
+		end := px + hRatio
+		if end > width {
+			end = width
+		}
+		for ; px < end; px++ {
+			y := int(yData[px])
+			o := out[px*3 : px*3+3 : px*3+3]
+			o[0] = clamp[y+rOff]
+			o[1] = clamp[y+gOff]
+			o[2] = clamp[y+bOff]
+		}
 	}
 }
 
@@ -263,12 +293,24 @@ func (rd *Renderer) scratchChroma(n int) (cb, cr []int) {
 
 // emitUpsampled converts the luma row and the upsampled chroma rows to RGB.
 func (rd *Renderer) emitUpsampled(out []byte, yData []byte, cbUp, crUp []int) {
-	for col := 0; col < rd.cfg.OutputWidth; col++ {
+	width := rd.cfg.OutputWidth
+	t := rd.tables
+	crR, cbB, cbG, crG := t.CrR, t.CbB, t.CbG, t.CrG
+	clamp := rd.clamp
+	last := len(cbUp) - 1
+	yData = yData[:width]
+	out = out[:width*3]
+	for col := 0; col < width; col++ {
 		u := col
-		if u >= len(cbUp) {
-			u = len(cbUp) - 1
+		if u > last {
+			u = last
 		}
-		rd.putRGB(out, col, int(yData[col]), cbUp[u], crUp[u])
+		cb, cr := cbUp[u], crUp[u]
+		y := int(yData[col])
+		o := out[col*3 : col*3+3 : col*3+3]
+		o[0] = clamp[y+crR[cr]+rlColorOffset]
+		o[1] = clamp[y+((cbG[cb]+crG[cr])>>16)+rlColorOffset]
+		o[2] = clamp[y+cbB[cb]+rlColorOffset]
 	}
 }
 

@@ -19,6 +19,7 @@ fixed with oracles that do not depend on the golden file.
 | 6 | Scaled 16x16 chroma IDCT with `--dct fast/float` | Different pixels than the progressive path and than ISLOW mode. | The baseline path used the generic scaled IDCT instead of `IDCT16x16Impl`; scaled sizes always use the ISLOW family (jddctmgr.c). |
 
 | 7 | `CompatibilityPopplerPDF` vs libjpeg-turbo/ImageMagick | Only 9 of 100 random100 images were pixel-exact (up to 120 levels off at the right and bottom edges, ±1 elsewhere); 4:2:2 and 4:4:0 images differed throughout. | The fancy 2x2 filter read the block padding beyond the real chroma plane (and replicated the padded, not the last real, row); the 4:2:2 and 4:4:0 filters (`h2v1`, `h1v2`) were missing; the green channel used a float formula instead of libjpeg-turbo's fixed-point 0.34414/0.71414 tables. |
+| 8 | Huffman decoder on input that ends without a marker, mid-code | `panic: index out of range` from `huffDecode` when called directly on truncated data (the decoder pipeline always terminates scan data, so it was not reachable through the public API). | `fillBitBuffer` reports success with fewer bits than requested at end of data; `huffDecode` then shifted by a negative count. It now returns `ErrSuspension`. |
 
 Item 7 is now exact: all 100 random100 images and every fixture (4:4:4, 4:2:2,
 4:4:0, 4:2:0, 4:1:1, grayscale, progressive, arithmetic, restart, odd sizes,

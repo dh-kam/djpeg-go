@@ -2,6 +2,7 @@ package render
 
 import (
 	"bytes"
+	"math/rand"
 	"testing"
 
 	"github.com/dh-kam/djpeg-go/internal/colorconv"
@@ -169,6 +170,44 @@ func TestRowGroupSelectsRows(t *testing.T) {
 		rd.Row(planes, row, out)
 		if !bytes.Equal(out, want) {
 			t.Fatalf("row %d = %v, want %v", row, out, want)
+		}
+	}
+}
+
+// TestReplicateRowMatchesPerPixelConversion checks the chroma-reusing inner
+// loop against converting every pixel through putRGB, including rows whose
+// chroma plane is shorter than the luma width (the last sample is repeated).
+func TestReplicateRowMatchesPerPixelConversion(t *testing.T) {
+	rnd := rand.New(rand.NewSource(7))
+	for _, hRatio := range []int{1, 2, 3, 4} {
+		for _, width := range []int{1, 2, 3, 7, 8, 9, 16, 31, 64, 101} {
+			for _, chromaLen := range []int{1, (width + hRatio - 1) / hRatio, (width+hRatio-1)/hRatio + 5} {
+				cfg := fancyConfig(width, 1, 1, 1)
+				tb := colorconv.NewTables(cfg.JPEGColorSpace, cfg.OutColorSpace)
+				rd := New(cfg, tb)
+				y := make([]byte, width+3)
+				cb := make([]byte, chromaLen)
+				cr := make([]byte, chromaLen)
+				for i := range y {
+					y[i] = byte(rnd.Intn(256))
+				}
+				for i := range cb {
+					cb[i], cr[i] = byte(rnd.Intn(256)), byte(rnd.Intn(256))
+				}
+				got := make([]byte, width*3)
+				rd.replicateRow(got, y, cb, cr, hRatio)
+				want := make([]byte, width*3)
+				for col := 0; col < width; col++ {
+					c := col / hRatio
+					if c >= len(cb) {
+						c = len(cb) - 1
+					}
+					rd.putRGB(want, col, int(y[col]), int(cb[c]), int(cr[c]))
+				}
+				if !bytes.Equal(got, want) {
+					t.Fatalf("hRatio=%d width=%d chromaLen=%d: replicateRow differs from putRGB", hRatio, width, chromaLen)
+				}
+			}
 		}
 	}
 }
