@@ -275,10 +275,13 @@ scripts/perf_compare.py \
 
 ## CI and Release
 
-GitHub Actions runs `make vet`, `make test`, and command builds on each push
-and pull request. The manual Release workflow computes the next bump-up tag,
-builds static release binaries for Linux, macOS, and Windows on amd64/arm64,
-creates the git tag, and uploads the binaries to the GitHub release.
+GitHub Actions runs a gofmt check, `make vet`, `make test`, command builds and
+a `-race` job on each push and pull request. The manual Release workflow (run
+from `main` via *Actions > Release*) re-runs vet, tests and the race detector,
+computes the next bump-up tag, builds static release binaries for Linux, macOS,
+and Windows on amd64/arm64, writes `SHA256SUMS`, creates the git tag, publishes
+the GitHub release with generated notes, and warms the Go module proxy so
+`go get github.com/dh-kam/djpeg-go@<tag>` works immediately.
 
 ## License
 

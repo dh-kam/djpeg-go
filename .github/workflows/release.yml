@@ -24,6 +24,7 @@ jobs:
   release:
     name: Bump tag and publish binaries
     runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -55,6 +56,9 @@ jobs:
       - name: Test
         run: make test
 
+      - name: Race detector
+        run: go test -race -count=1 . ./codec ./internal/decoder ./internal/entropy ./internal/render
+
       - name: Build release binaries
         shell: bash
         run: |
@@ -64,6 +68,13 @@ jobs:
             COMMIT="${GITHUB_SHA}" \
             DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             UPSTREAM_VERSION="${{ inputs.upstream_version }}"
+
+      - name: Write checksums
+        shell: bash
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Create and push tag
         shell: bash
@@ -84,5 +95,19 @@ jobs:
           fi
           gh release create "${{ steps.bump.outputs.tag }}" dist/* \
             --title "${{ steps.bump.outputs.tag }}" \
-            --notes "djpeg-go ${{ steps.bump.outputs.tag }} based on IJG libjpeg ${{ inputs.upstream_version }}." \
+            --generate-notes \
+            --notes "djpeg-go ${{ steps.bump.outputs.tag }} based on IJG libjpeg ${{ inputs.upstream_version }}. Go module: \`go get github.com/dh-kam/djpeg-go@${{ steps.bump.outputs.tag }}\`. Verify downloads with SHA256SUMS." \
             "${args[@]}"
+
+      - name: Warm the Go module proxy
+        shell: bash
+        run: |
+          # Makes the new version resolvable for `go get` right away.
+          for i in 1 2 3; do
+            if GOPROXY=https://proxy.golang.org GOFLAGS=-mod=mod \
+              go list -m "github.com/dh-kam/djpeg-go@${{ steps.bump.outputs.tag }}"; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "proxy warm-up failed (non-fatal)" >&2

@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Go build and test
@@ -24,6 +28,15 @@ jobs:
       - name: Download modules
         run: go mod download
 
+      - name: Format check
+        run: |
+          unformatted="$(gofmt -l $(git ls-files '*.go' | grep -v '^jpeg-9f/'))"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed for:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+
       - name: Vet
         run: make vet
 
@@ -35,3 +48,19 @@ jobs:
 
       - name: Build linux release binary
         run: make linux-amd64-release VERSION=ci
+
+  race:
+    name: Race detector
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test with -race
+        run: go test -race -count=1 . ./codec ./internal/decoder ./internal/entropy ./internal/render

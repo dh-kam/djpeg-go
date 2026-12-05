@@ -268,10 +268,13 @@ scripts/perf_compare.py \
 
 ## CI와 Release
 
-GitHub Actions는 push와 pull request마다 `make vet`, `make test`, command
-build를 실행합니다. 수동 Release workflow는 다음 bump-up 태그를 계산하고,
-Linux/macOS/Windows amd64/arm64 정적 release 바이너리를 빌드한 뒤 git tag를
-생성하고 GitHub Release에 바이너리를 업로드합니다.
+GitHub Actions는 push와 pull request마다 gofmt 검사, `make vet`, `make test`,
+command build, `-race` job을 실행합니다. 수동 Release workflow(*Actions >
+Release*, `main`에서 실행)는 vet/test/race를 다시 돌리고, 다음 bump-up 태그를
+계산하고, Linux/macOS/Windows amd64/arm64 정적 release 바이너리를 빌드하고,
+`SHA256SUMS`를 만들고, git tag를 생성한 뒤 자동 생성 노트와 함께 GitHub
+Release를 게시하며 Go module proxy를 미리 데워 `go get ...@<tag>`가 바로
+동작하게 합니다.
 
 ## 라이선스
 
