@@ -1,8 +1,10 @@
 package djpeg
 
 import (
+	"fmt"
 	"image"
 	"image/color"
+	"math"
 )
 
 // PixelFormat describes the byte layout of Raster.Pix.
@@ -109,13 +111,39 @@ func NewRaster(width, height int, format PixelFormat) *Raster {
 	if width < 0 || height < 0 || channels == 0 {
 		return &Raster{Format: PixelFormatUnknown}
 	}
+	maxInt := int(^uint(0) >> 1)
+	if width > maxInt/channels {
+		return &Raster{Format: PixelFormatUnknown}
+	}
 	stride := width * channels
+	if height > 0 && stride > maxInt/height {
+		return &Raster{Format: PixelFormatUnknown}
+	}
 	return &Raster{
 		Pix:    make([]byte, height*stride),
 		Stride: stride,
 		Rect:   image.Rect(0, 0, width, height),
 		Format: format,
 	}
+}
+
+func checkRasterMemoryBudget(limit int64, width, height int, format PixelFormat, purpose string) error {
+	if limit <= 0 {
+		return nil
+	}
+	ch := format.Channels()
+	if width <= 0 || height <= 0 || ch <= 0 {
+		return nil
+	}
+	stride := int64(width) * int64(ch)
+	if int64(height) > math.MaxInt64/stride {
+		return fmt.Errorf("%w: %s dimensions %dx%d overflow memory limit %d", ErrMemoryLimit, purpose, width, height, limit)
+	}
+	need := int64(height) * stride
+	if need > limit {
+		return fmt.Errorf("%w: %s needs %d bytes, limit is %d", ErrMemoryLimit, purpose, need, limit)
+	}
+	return nil
 }
 
 // Bounds implements image.Image.
@@ -151,14 +179,24 @@ func (r *Raster) At(x, y int) color.Color {
 	if r == nil || !image.Pt(x, y).In(r.Rect) {
 		return color.RGBA{}
 	}
-	i := (y-r.Rect.Min.Y)*r.Stride + (x-r.Rect.Min.X)*r.Format.Channels()
+	ch := r.Format.Channels()
+	if ch == 0 || r.Stride < 0 {
+		return color.RGBA{}
+	}
+	i := (y-r.Rect.Min.Y)*r.Stride + (x-r.Rect.Min.X)*ch
+	if i < 0 || i+ch > len(r.Pix) {
+		return color.RGBA{}
+	}
 	switch r.Format {
 	case PixelFormatIndexed8:
 		if len(r.Palette) == 0 {
 			v := r.Pix[i]
 			return color.RGBA{R: v, G: v, B: v, A: 0xff}
 		}
-		return r.Palette[int(r.Pix[i])%len(r.Palette)]
+		if c := r.Palette[int(r.Pix[i])%len(r.Palette)]; c != nil {
+			return c
+		}
+		return color.RGBA{}
 	case PixelFormatGray8:
 		return color.Gray{Y: r.Pix[i]}
 	case PixelFormatRGB24:
@@ -179,7 +217,9 @@ func (r *Raster) At(x, y int) color.Color {
 	}
 }
 
-// RGBA converts the raster to a standard *image.RGBA.
+// RGBA converts the raster to a standard *image.RGBA. For PixelFormatCMYK32 and
+// PixelFormatYCCK32, samples keep libjpeg raw polarity (Adobe APP14 files store
+// inverted ink values).
 func (r *Raster) RGBA() *image.RGBA {
 	if r == nil {
 		return image.NewRGBA(image.Rectangle{})
@@ -187,6 +227,13 @@ func (r *Raster) RGBA() *image.RGBA {
 	out := image.NewRGBA(r.Rect)
 	width := r.Rect.Dx()
 	height := r.Rect.Dy()
+	ch := r.Format.Channels()
+	if width <= 0 || height <= 0 || ch == 0 || r.Stride < width*ch {
+		return out
+	}
+	if len(r.Pix) < (height-1)*r.Stride+width*ch {
+		return out
+	}
 	switch r.Format {
 	case PixelFormatIndexed8:
 		for y := 0; y < height; y++ {
@@ -195,7 +242,11 @@ func (r *Raster) RGBA() *image.RGBA {
 			for x, idx := range src {
 				red, green, blue, alpha := uint32(idx)<<8, uint32(idx)<<8, uint32(idx)<<8, uint32(0xffff)
 				if len(r.Palette) > 0 {
-					red, green, blue, alpha = r.Palette[int(idx)%len(r.Palette)].RGBA()
+					if c := r.Palette[int(idx)%len(r.Palette)]; c != nil {
+						red, green, blue, alpha = c.RGBA()
+					} else {
+						red, green, blue, alpha = 0, 0, 0, 0
+					}
 				}
 				d := x * 4
 				dst[d] = byte(red >> 8)
@@ -326,11 +377,11 @@ func scaleRasterNearest(src *Raster, width, height int) (*Raster, error) {
 	srcHeight := src.Rect.Dy()
 	channels := src.Format.Channels()
 	for y := 0; y < height; y++ {
-		srcY := y * srcHeight / height
+		srcY := int(int64(y) * int64(srcHeight) / int64(height))
 		srcRow := src.Pix[srcY*src.Stride : srcY*src.Stride+srcWidth*channels]
 		dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+width*channels]
 		for x := 0; x < width; x++ {
-			srcX := x * srcWidth / width
+			srcX := int(int64(x) * int64(srcWidth) / int64(width))
 			copy(dstRow[x*channels:(x+1)*channels], srcRow[srcX*channels:(srcX+1)*channels])
 		}
 	}

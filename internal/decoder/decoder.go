@@ -18,6 +18,7 @@
 package decoder
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -30,7 +31,8 @@ import (
 type Decoder struct {
 	d *marker.Decompressor
 
-	scanData []byte
+	scanData         []byte
+	scanDataReserved int64
 
 	mcu    mcuDecoder // entropy decoder of the current scan
 	stages stageFactory
@@ -57,6 +59,13 @@ type Decoder struct {
 	DoFancyUpsampling        bool
 	DisableChromaIDCTScaling bool
 
+	// Header-inferred defaults saved right after ReadHeader so resetting an
+	// override to "auto" restores the stream's original color metadata.
+	headerParsed          bool
+	defaultJPEGColorSpace domain.ColorSpace
+	defaultOutColorSpace  domain.ColorSpace
+	defaultColorTransform domain.ColorTransform
+
 	// Caller overrides of the color handling inferred from the stream.
 	inputColorSpace  override[domain.ColorSpace]
 	outputColorSpace override[domain.ColorSpace]
@@ -73,6 +82,11 @@ var (
 
 func New(r io.Reader) *Decoder {
 	d := marker.NewDecompressor()
+	if r != nil {
+		if _, ok := r.(*bufio.Reader); !ok {
+			r = bufio.NewReaderSize(r, 8192)
+		}
+	}
 	d.SetSource(r)
 	d.DoFancyUpsampling = true
 	dec := &Decoder{d: d, idctMethod: domain.IDCTISlow, DoFancyUpsampling: true, stages: defaultStages{}}
@@ -83,20 +97,11 @@ func New(r io.Reader) *Decoder {
 // Abort resets decompression state without destroying the decoder.
 func (dec *Decoder) Abort() {
 	dec.d.Abort()
-	dec.scanData = nil
-	dec.mcu = nil
-	dec.idct = nil
-	dec.outputBuf = [16]domain.BlockRow{}
-	dec.blocks = nil
-	dec.quantTables = nil
-	dec.renderer = nil
-	dec.componentBuf = nil
-	dec.rowGroupCtr = 0
-	dec.rowGroupsAvail = 0
-	dec.currentIMCURow = 0
-	dec.totalIMCURows = 0
-	dec.allDecoded = false
-	dec.mem.reset()
+	dec.releaseDecodeBuffers()
+	dec.headerParsed = false
+	dec.defaultJPEGColorSpace = domain.CSUnknown
+	dec.defaultOutColorSpace = domain.CSUnknown
+	dec.defaultColorTransform = domain.CTNone
 }
 
 func checkedBufferLen(rows, rowWidth int) (int, error) {
@@ -128,8 +133,15 @@ func DecodeToRGB(r io.Reader) (pixels []byte, width, height, components int, err
 		return nil, 0, 0, 0, err
 	}
 	components = dec.OutputComponents()
-	rowStride := width * components
-	pixels = make([]byte, height*rowStride)
+	rowStride, err := checkedBufferLen(width, components)
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+	totalBytes, err := checkedBufferLen(height, rowStride)
+	if err != nil {
+		return nil, 0, 0, 0, err
+	}
+	pixels = make([]byte, totalBytes)
 	scanline := make([]byte, rowStride)
 	for y := 0; y < height; y++ {
 		n, err := dec.ReadScanlines([][]byte{scanline})
@@ -141,6 +153,8 @@ func DecodeToRGB(r io.Reader) (pixels []byte, width, height, components int, err
 		}
 		copy(pixels[y*rowStride:], scanline)
 	}
-	dec.FinishDecompress()
+	if err := dec.FinishDecompress(); err != nil {
+		return nil, 0, 0, 0, err
+	}
 	return pixels, width, height, components, nil
 }

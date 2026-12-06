@@ -2,6 +2,7 @@ package decoder
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/dh-kam/djpeg-go/internal/domain"
 	"github.com/dh-kam/djpeg-go/internal/entropy"
@@ -18,20 +19,29 @@ type scanCursor struct {
 	work       entropy.BitReadWorkingState
 	membership []int
 
-	restartsToGo int
-	insufficient bool
-	unreadMarker byte
+	restartsToGo   int
+	nextRestartNum int
+	insufficient   bool
+	unreadMarker   byte
 }
 
 func newScanCursor(d *marker.Decompressor) scanCursor {
-	c := scanCursor{d: d, membership: make([]int, d.BlocksInMCU)}
-	copy(c.membership, d.MCUMembership[:d.BlocksInMCU])
+	blocksInMCU := d.BlocksInMCU
+	if blocksInMCU < 0 {
+		blocksInMCU = 0
+	}
+	if blocksInMCU > len(d.MCUMembership) {
+		blocksInMCU = len(d.MCUMembership)
+	}
+	c := scanCursor{d: d, membership: make([]int, blocksInMCU)}
+	copy(c.membership, d.MCUMembership[:blocksInMCU])
 	return c
 }
 
 func (c *scanCursor) resetState(segment []byte) {
 	c.segment = segment
 	c.restartsToGo = int(c.d.RestartInterval)
+	c.nextRestartNum = 0
 	c.insufficient = false
 	c.unreadMarker = 0
 	c.perm = entropy.BitReadState{}
@@ -64,13 +74,40 @@ func (c *scanCursor) processRestart(onRestart func()) {
 	}
 }
 
-func (c *scanCursor) consumeRestartMarker() {
-	if c.unreadMarker >= marker.M_RST0 && c.unreadMarker <= marker.M_RST7 {
-		c.unreadMarker = 0
-		return
+// matchRestartAction classifies a found marker against the expected modulo-8
+// restart sequence (mirroring jpeg_resync_to_restart in jdmarker.c):
+//
+//	0: exact match — consume marker and stop scanning
+//	1: future restart (dist 1..2) or non-restart marker — keep unread and stop
+//	2: stale/past restart (dist 3..7) — discard marker and keep scanning
+func matchRestartAction(found byte, nextRestartNum int) int {
+	if found < marker.M_RST0 || found > marker.M_RST7 {
+		return 1
 	}
+	dist := (int(found-marker.M_RST0) - nextRestartNum) & 7
+	if dist == 0 {
+		return 0
+	}
+	if dist <= 2 {
+		return 1
+	}
+	return 2
+}
+
+func (c *scanCursor) consumeRestartMarker() {
+	desired := c.nextRestartNum
+	c.nextRestartNum = (c.nextRestartNum + 1) & 7
+
 	if c.unreadMarker != 0 {
-		return
+		switch matchRestartAction(c.unreadMarker, desired) {
+		case 0:
+			c.unreadMarker = 0
+			return
+		case 1:
+			return
+		default:
+			c.unreadMarker = 0
+		}
 	}
 
 	data := c.work.NextInputByte
@@ -95,13 +132,41 @@ func (c *scanCursor) consumeRestartMarker() {
 		if next == 0x00 {
 			continue
 		}
-		if next < marker.M_RST0 || next > marker.M_RST7 {
+		switch matchRestartAction(next, desired) {
+		case 0:
+			c.work.NextInputByte = data
+			c.work.BytesInBuffer = bytesInBuffer
+			return
+		case 1:
 			c.unreadMarker = next
+			c.work.NextInputByte = data
+			c.work.BytesInBuffer = bytesInBuffer
+			return
+		default:
+			// Past/out-of-sequence restart marker: discard and keep scanning.
 		}
-		break
 	}
 	c.work.NextInputByte = data
 	c.work.BytesInBuffer = bytesInBuffer
+}
+
+func validateProgressiveParams(d *marker.Decompressor) error {
+	if !d.ProgressiveMode {
+		return nil
+	}
+	if d.Ss < 0 || d.Ss >= domain.DCTSize2 || d.Se < d.Ss || d.Se >= domain.DCTSize2 {
+		return marker.ErrBadProgression
+	}
+	if d.Ah < 0 || d.Ah > 13 || d.Al < 0 || d.Al > 13 {
+		return marker.ErrBadProgression
+	}
+	if d.Ss == 0 && d.Se != 0 {
+		return marker.ErrBadProgression
+	}
+	if d.Ss != 0 && d.BlocksInMCU != 1 {
+		return marker.ErrBadProgression
+	}
+	return nil
 }
 
 // newEntropyDecoder creates the decoder for the scan the parser has reached:
@@ -124,6 +189,12 @@ type huffmanDecoder struct {
 var _ mcuDecoder = (*huffmanDecoder)(nil)
 
 func newHuffmanDecoder(d *marker.Decompressor) (*huffmanDecoder, error) {
+	if err := validateProgressiveParams(d); err != nil {
+		return nil, err
+	}
+	if d.BlocksInMCU <= 0 || d.BlocksInMCU > domain.MaxBlocksInMCU {
+		return nil, marker.ErrBadMCUSize
+	}
 	h := &huffmanDecoder{scanCursor: newScanCursor(d)}
 	if err := h.buildTables(); err != nil {
 		return nil, err
@@ -143,25 +214,35 @@ func (h *huffmanDecoder) buildTables() error {
 	h.acTables = make([]*entropy.DerivedHuffTable, blocksInMCU)
 	dcCache := make(map[int]*entropy.DerivedHuffTable)
 	acCache := make(map[int]*entropy.DerivedHuffTable)
-	needDCTables := !d.ProgressiveMode || d.Ss == 0
+	// DC refinement scans (Ss==0 && Ah>0) read raw bits and need no DC Huffman table.
+	needDCTables := !d.ProgressiveMode || (d.Ss == 0 && d.Ah == 0)
 	needACTables := !d.ProgressiveMode || d.Se != 0
 
 	for blkn := 0; blkn < blocksInMCU; blkn++ {
 		ci := d.MCUMembership[blkn]
+		if ci < 0 || ci >= d.CompsInScan || ci >= len(d.CurCompInfo) {
+			return marker.ErrBadMCUSize
+		}
 		comp := d.CurCompInfo[ci]
+		if comp == nil {
+			return marker.ErrBadMCUSize
+		}
 
 		if needDCTables {
 			dcTblNo := comp.DCTblNo
+			if dcTblNo < 0 || dcTblNo >= domain.NumHuffTbls {
+				return marker.ErrBadDHTIndex
+			}
 			if derived, ok := dcCache[dcTblNo]; ok {
 				h.dcTables[blkn] = derived
 			} else {
 				tbl := d.DCHuffTbls[dcTblNo]
 				if tbl == nil {
-					return errors.New("jpeg: missing DC Huffman table")
+					return fmt.Errorf("%w: missing DC Huffman table %d", marker.ErrBadHuffTable, dcTblNo)
 				}
-				derived, err := entropy.MakeDerivedHuffTable(copyHuffTable(tbl))
+				derived, err := entropy.MakeDerivedHuffTableForClass(copyHuffTable(tbl), true)
 				if err != nil {
-					return err
+					return fmt.Errorf("%w: %w", marker.ErrBadHuffTable, err)
 				}
 				dcCache[dcTblNo] = derived
 				h.dcTables[blkn] = derived
@@ -170,16 +251,19 @@ func (h *huffmanDecoder) buildTables() error {
 
 		if needACTables {
 			acTblNo := comp.ACTblNo
+			if acTblNo < 0 || acTblNo >= domain.NumHuffTbls {
+				return marker.ErrBadDHTIndex
+			}
 			if derived, ok := acCache[acTblNo]; ok {
 				h.acTables[blkn] = derived
 			} else {
 				tbl := d.ACHuffTbls[acTblNo]
 				if tbl == nil {
-					return errors.New("jpeg: missing AC Huffman table")
+					return fmt.Errorf("%w: missing AC Huffman table %d", marker.ErrBadHuffTable, acTblNo)
 				}
-				derived, err := entropy.MakeDerivedHuffTable(copyHuffTable(tbl))
+				derived, err := entropy.MakeDerivedHuffTableForClass(copyHuffTable(tbl), false)
 				if err != nil {
-					return err
+					return fmt.Errorf("%w: %w", marker.ErrBadHuffTable, err)
 				}
 				acCache[acTblNo] = derived
 				h.acTables[blkn] = derived
@@ -206,11 +290,13 @@ func (h *huffmanDecoder) DecodeMCU(blocks []domain.Block) error {
 }
 
 func (h *huffmanDecoder) sequential(blocks []domain.Block) error {
-	_ = entropy.DecodeMCUSequential(
+	if !entropy.DecodeMCUSequential(
 		&h.work, &h.perm, &h.saved, blocks,
 		h.dcTables, h.acTables, h.d.BlocksInMCU, h.membership,
 		0, &h.restartsToGo, &h.insufficient, &h.unreadMarker,
-	)
+	) {
+		h.insufficient = true
+	}
 	return nil
 }
 
@@ -221,43 +307,54 @@ func (h *huffmanDecoder) progressiveScan() func([]domain.Block) error {
 	switch {
 	case d.Ss == 0 && d.Ah == 0:
 		return func(blocks []domain.Block) error {
-			_ = entropy.DecodeMCUDCFirst(
+			if !entropy.DecodeMCUDCFirst(
 				&h.work, &h.perm, &h.saved, blocks, h.dcTables,
 				d.BlocksInMCU, h.membership, d.Al,
 				0, &h.restartsToGo, &h.insufficient, &h.unreadMarker,
-			)
+			) {
+				h.insufficient = true
+			}
 			return nil
 		}
 	case d.Ss == 0:
 		return func(blocks []domain.Block) error {
-			_ = entropy.DecodeMCUDCRefine(
+			if h.insufficient {
+				return nil
+			}
+			if !entropy.DecodeMCUDCRefine(
 				&h.work, &h.perm, blocks, d.BlocksInMCU, d.Al,
 				0, &h.restartsToGo, &h.unreadMarker,
-			)
+			) {
+				h.insufficient = true
+			}
 			return nil
 		}
 	case d.Ah == 0:
 		return func(blocks []domain.Block) error {
-			if d.BlocksInMCU != 1 {
+			if d.BlocksInMCU != 1 || len(blocks) == 0 {
 				return errors.New("jpeg: progressive AC scan must contain one block per MCU")
 			}
-			_ = entropy.DecodeMCUACFirst(
+			if !entropy.DecodeMCUACFirst(
 				&h.work, &h.perm, &h.saved, &blocks[0], h.acTables[0],
 				d.Ss, d.Se, d.Al,
 				0, &h.restartsToGo, &h.insufficient, &h.unreadMarker,
-			)
+			) {
+				h.insufficient = true
+			}
 			return nil
 		}
 	default:
 		return func(blocks []domain.Block) error {
-			if d.BlocksInMCU != 1 {
+			if d.BlocksInMCU != 1 || len(blocks) == 0 {
 				return errors.New("jpeg: progressive AC refinement scan must contain one block per MCU")
 			}
-			_ = entropy.DecodeMCUACRefine(
+			if !entropy.DecodeMCUACRefine(
 				&h.work, &h.perm, &h.saved, &blocks[0], h.acTables[0],
 				d.Ss, d.Se, d.Al,
 				0, &h.restartsToGo, &h.insufficient, &h.unreadMarker,
-			)
+			) {
+				h.insufficient = true
+			}
 			return nil
 		}
 	}
@@ -278,14 +375,23 @@ type arithmeticDecoder struct {
 var _ mcuDecoder = (*arithmeticDecoder)(nil)
 
 func newArithmeticDecoder(d *marker.Decompressor) (*arithmeticDecoder, error) {
+	if err := validateProgressiveParams(d); err != nil {
+		return nil, err
+	}
+	if d.BlocksInMCU <= 0 || d.BlocksInMCU > domain.MaxBlocksInMCU {
+		return nil, marker.ErrBadMCUSize
+	}
+	if d.CompsInScan <= 0 || d.CompsInScan > len(d.CurCompInfo) {
+		return nil, fmt.Errorf("%w: missing arithmetic component", marker.ErrBadComponentID)
+	}
 	for ci := 0; ci < d.CompsInScan; ci++ {
 		comp := d.CurCompInfo[ci]
 		if comp == nil {
-			return nil, errors.New("jpeg: missing arithmetic component")
+			return nil, fmt.Errorf("%w: missing arithmetic component", marker.ErrBadComponentID)
 		}
 		if comp.DCTblNo < 0 || comp.DCTblNo >= domain.NumArithTbls ||
 			comp.ACTblNo < 0 || comp.ACTblNo >= domain.NumArithTbls {
-			return nil, errors.New("jpeg: unsupported arithmetic table selector")
+			return nil, fmt.Errorf("%w: arithmetic table selector out of range", marker.ErrDACIndex)
 		}
 	}
 	a := &arithmeticDecoder{scanCursor: newScanCursor(d), arith: entropy.NewArithDecoder()}
@@ -309,7 +415,7 @@ func (a *arithmeticDecoder) Start(segment []byte) {
 }
 
 func (a *arithmeticDecoder) DecodeMCU(blocks []domain.Block) error {
-	a.beginMCU(a.resetStats)
+	a.beginArithMCU()
 	d := a.d
 	if d.ProgressiveMode {
 		a.arith.DecodeMCUProgressive(blocks, d.BlocksInMCU, a.membership, a.comps,
@@ -321,6 +427,65 @@ func (a *arithmeticDecoder) DecodeMCU(blocks []domain.Block) error {
 	return nil
 }
 
+func (a *arithmeticDecoder) beginArithMCU() {
+	if a.d.RestartInterval == 0 {
+		return
+	}
+	if a.restartsToGo == 0 {
+		a.consumeArithRestartMarker()
+		a.saved = entropy.SavableState{}
+		a.insufficient = false
+		a.restartsToGo = int(a.d.RestartInterval)
+		a.resetStats()
+	}
+	a.restartsToGo--
+}
+
+func (a *arithmeticDecoder) consumeArithRestartMarker() {
+	desired := a.nextRestartNum
+	a.nextRestartNum = (a.nextRestartNum + 1) & 7
+
+	if a.unreadMarker != 0 {
+		switch matchRestartAction(a.unreadMarker, desired) {
+		case 0:
+			a.unreadMarker = 0
+			return
+		case 1:
+			return
+		default:
+			a.unreadMarker = 0
+		}
+	}
+
+	for a.srcPos < len(a.segment) {
+		b := a.segment[a.srcPos]
+		a.srcPos++
+		if b != 0xFF {
+			continue
+		}
+		for a.srcPos < len(a.segment) && a.segment[a.srcPos] == 0xFF {
+			a.srcPos++
+		}
+		if a.srcPos >= len(a.segment) {
+			break
+		}
+		next := a.segment[a.srcPos]
+		a.srcPos++
+		if next == 0x00 {
+			continue
+		}
+		switch matchRestartAction(next, desired) {
+		case 0:
+			return
+		case 1:
+			a.unreadMarker = next
+			return
+		default:
+			// Past/out-of-sequence restart marker: discard and keep scanning.
+		}
+	}
+}
+
 func (a *arithmeticDecoder) resetStats() {
 	d := a.d
 	a.arith.ResetStats(d.CompsInScan, a.comps, d.ProgressiveMode, d.Ss, d.Ah, d.LimSe)
@@ -328,6 +493,9 @@ func (a *arithmeticDecoder) resetStats() {
 
 func (a *arithmeticDecoder) nextByte() byte {
 	if a.srcPos >= len(a.segment) {
+		if a.unreadMarker == 0 {
+			a.unreadMarker = marker.M_EOI
+		}
 		return 0
 	}
 	b := a.segment[a.srcPos]

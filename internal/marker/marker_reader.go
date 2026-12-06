@@ -45,6 +45,9 @@ func (mr *markerReader) readBytes(d *Decompressor, n int) ([]byte, error) {
 	if n <= 0 {
 		return nil, nil
 	}
+	if d.Src == nil {
+		return nil, ErrBadState
+	}
 	result := make([]byte, n)
 	read, err := io.ReadFull(d.Src, result)
 	if err != nil {
@@ -55,12 +58,18 @@ func (mr *markerReader) readBytes(d *Decompressor, n int) ([]byte, error) {
 
 // readByte reads one byte from the source.
 func (mr *markerReader) readByte(d *Decompressor) (byte, error) {
+	if d.Src == nil {
+		return 0, ErrBadState
+	}
 	_, err := io.ReadFull(d.Src, mr.scratch[:1])
 	return mr.scratch[0], err
 }
 
 // readUint16 reads a big-endian uint16 from the source.
 func (mr *markerReader) readUint16(d *Decompressor) (uint16, error) {
+	if d.Src == nil {
+		return 0, ErrBadState
+	}
 	_, err := io.ReadFull(d.Src, mr.scratch[:2])
 	if err != nil {
 		return 0, err
@@ -72,6 +81,9 @@ func (mr *markerReader) readUint16(d *Decompressor) (uint16, error) {
 func (mr *markerReader) skipBytes(d *Decompressor, n int64) error {
 	if n <= 0 {
 		return nil
+	}
+	if d.Src == nil {
+		return ErrBadState
 	}
 	_, err := io.CopyN(io.Discard, d.Src, n)
 	return err
@@ -113,59 +125,55 @@ func getSOI(d *Decompressor) error {
 // getSOF processes a SOFn marker.
 func getSOF(d *Decompressor, isBaseline, isProg, isArith bool) error {
 	mr := d.marker
+	if mr.SawSOF {
+		return ErrSOFDuplicate
+	}
 
-	d.IsBaselineFlag = isBaseline
-	d.ProgressiveMode = isProg
-	d.ArithCodeFlag = isArith
-
-	length, err := mr.readUint16(d)
+	l, err := mr.readUint16(d)
 	if err != nil {
 		return err
+	}
+	length := int(l) - 8
+	if length < 0 {
+		return ErrBadLength
 	}
 
 	prec, err := mr.readByte(d)
 	if err != nil {
 		return err
 	}
-	d.DataPrecision = int(prec)
 
 	height, err := mr.readUint16(d)
 	if err != nil {
 		return err
 	}
-	d.ImageHeight = int(height)
 
 	width, err := mr.readUint16(d)
 	if err != nil {
 		return err
 	}
-	d.ImageWidth = int(width)
 
-	numComp, err := mr.readByte(d)
+	numCompByte, err := mr.readByte(d)
 	if err != nil {
 		return err
 	}
-	d.NumComponents = int(numComp)
+	numComp := int(numCompByte)
 
-	length -= 8
-
-	if mr.SawSOF {
-		return ErrSOFDuplicate
-	}
-
-	if d.ImageHeight <= 0 || d.ImageWidth <= 0 || d.NumComponents <= 0 {
+	if height == 0 || width == 0 || numComp <= 0 {
 		return ErrEmptyImage
 	}
 
-	if int(length) != d.NumComponents*3 {
+	if length != numComp*3 {
 		return ErrBadLength
 	}
 
-	if d.CompInfo == nil {
-		d.CompInfo = make([]ComponentInfo, d.NumComponents)
+	if numComp > domain.MaxComponents {
+		return ErrComponentCount
 	}
 
-	for ci := 0; ci < d.NumComponents; ci++ {
+	compInfo := make([]ComponentInfo, numComp)
+
+	for ci := 0; ci < numComp; ci++ {
 		c, err := mr.readByte(d)
 		if err != nil {
 			return err
@@ -174,35 +182,46 @@ func getSOF(d *Decompressor, isBaseline, isProg, isArith bool) error {
 		// Check for duplicate component IDs; create fake ID if needed
 		id := int(c)
 		for i := 0; i < ci; i++ {
-			if id == d.CompInfo[i].ComponentID {
+			if id == compInfo[i].ComponentID {
 				// Find max ID so far and add 1
-				maxID := d.CompInfo[0].ComponentID
+				maxID := compInfo[0].ComponentID
 				for j := 1; j < ci; j++ {
-					if d.CompInfo[j].ComponentID > maxID {
-						maxID = d.CompInfo[j].ComponentID
+					if compInfo[j].ComponentID > maxID {
+						maxID = compInfo[j].ComponentID
 					}
 				}
 				id = maxID + 1
 				break
 			}
 		}
-		d.CompInfo[ci].ComponentID = id
-		d.CompInfo[ci].ComponentIndex = ci
+		compInfo[ci].ComponentID = id
+		compInfo[ci].ComponentIndex = ci
 
 		sampling, err := mr.readByte(d)
 		if err != nil {
 			return err
 		}
-		d.CompInfo[ci].HSampFactor = int(sampling >> 4)
-		d.CompInfo[ci].VSampFactor = int(sampling & 0x0F)
+		compInfo[ci].HSampFactor = int(sampling >> 4)
+		compInfo[ci].VSampFactor = int(sampling & 0x0F)
 
 		qtbl, err := mr.readByte(d)
 		if err != nil {
 			return err
 		}
-		d.CompInfo[ci].QuantTblNo = int(qtbl)
+		if int(qtbl) >= domain.NumQuantTbls {
+			return ErrBadDQTIndex
+		}
+		compInfo[ci].QuantTblNo = int(qtbl)
 	}
 
+	d.IsBaselineFlag = isBaseline
+	d.ProgressiveMode = isProg
+	d.ArithCodeFlag = isArith
+	d.DataPrecision = int(prec)
+	d.ImageHeight = int(height)
+	d.ImageWidth = int(width)
+	d.NumComponents = numComp
+	d.CompInfo = compInfo
 	mr.SawSOF = true
 	return nil
 }
@@ -215,7 +234,7 @@ func getSOS(d *Decompressor) error {
 		return ErrSOFBeforeSOS
 	}
 
-	length, err := mr.readUint16(d)
+	l, err := mr.readUint16(d)
 	if err != nil {
 		return err
 	}
@@ -226,12 +245,14 @@ func getSOS(d *Decompressor) error {
 	}
 	numComps := int(n)
 
-	if int(length) != numComps*2+6 || numComps > domain.MaxCompsInScan ||
+	if int(l) != numComps*2+6 || numComps > domain.MaxCompsInScan ||
 		(numComps == 0 && !d.ProgressiveMode) {
 		return ErrBadLength
 	}
 
-	d.CompsInScan = numComps
+	var curComps [domain.MaxCompsInScan]*ComponentInfo
+	var dcTbls [domain.MaxCompsInScan]int
+	var acTbls [domain.MaxCompsInScan]int
 
 	for i := 0; i < numComps; i++ {
 		c, err := mr.readByte(d)
@@ -242,11 +263,11 @@ func getSOS(d *Decompressor) error {
 
 		// Detect duplicate component IDs in this scan
 		for ci := 0; ci < i; ci++ {
-			if cid == d.CurCompInfo[ci].ComponentID {
-				maxID := d.CurCompInfo[0].ComponentID
+			if cid == curComps[ci].ComponentID {
+				maxID := curComps[0].ComponentID
 				for j := 1; j < i; j++ {
-					if d.CurCompInfo[j].ComponentID > maxID {
-						maxID = d.CurCompInfo[j].ComponentID
+					if curComps[j].ComponentID > maxID {
+						maxID = curComps[j].ComponentID
 					}
 				}
 				cid = maxID + 1
@@ -256,7 +277,7 @@ func getSOS(d *Decompressor) error {
 
 		// Find the matching component from SOF
 		var found *ComponentInfo
-		for ci := 0; ci < d.NumComponents; ci++ {
+		for ci := 0; ci < d.NumComponents && ci < len(d.CompInfo); ci++ {
 			if cid == d.CompInfo[ci].ComponentID {
 				found = &d.CompInfo[ci]
 				break
@@ -266,14 +287,24 @@ func getSOS(d *Decompressor) error {
 			return ErrBadComponentID
 		}
 
-		d.CurCompInfo[i] = found
-
 		tdta, err := mr.readByte(d)
 		if err != nil {
 			return err
 		}
-		found.DCTblNo = int(tdta >> 4)
-		found.ACTblNo = int(tdta & 0x0F)
+		dcTbl := int(tdta >> 4)
+		acTbl := int(tdta & 0x0F)
+		if d.ArithCodeFlag {
+			if dcTbl >= domain.NumArithTbls || acTbl >= domain.NumArithTbls {
+				return ErrDACIndex
+			}
+		} else {
+			if dcTbl >= domain.NumHuffTbls || acTbl >= domain.NumHuffTbls {
+				return ErrBadDHTIndex
+			}
+		}
+		curComps[i] = found
+		dcTbls[i] = dcTbl
+		acTbls[i] = acTbl
 	}
 
 	// Collect the additional scan parameters Ss, Se, Ah/Al
@@ -281,18 +312,25 @@ func getSOS(d *Decompressor) error {
 	if err != nil {
 		return err
 	}
-	d.Ss = int(ss)
 
 	se, err := mr.readByte(d)
 	if err != nil {
 		return err
 	}
-	d.Se = int(se)
 
 	ahal, err := mr.readByte(d)
 	if err != nil {
 		return err
 	}
+
+	d.CompsInScan = numComps
+	d.CurCompInfo = curComps
+	for i := 0; i < numComps; i++ {
+		curComps[i].DCTblNo = dcTbls[i]
+		curComps[i].ACTblNo = acTbls[i]
+	}
+	d.Ss = int(ss)
+	d.Se = int(se)
 	d.Ah = int(ahal >> 4)
 	d.Al = int(ahal & 0x0F)
 
@@ -311,11 +349,14 @@ func getSOS(d *Decompressor) error {
 func getDHT(d *Decompressor) error {
 	mr := d.marker
 
-	length, err := mr.readUint16(d)
+	l, err := mr.readUint16(d)
 	if err != nil {
 		return err
 	}
-	length -= 2
+	length := int(l) - 2
+	if length < 0 {
+		return ErrBadLength
+	}
 
 	for length > 16 {
 		index, err := mr.readByte(d)
@@ -337,7 +378,7 @@ func getDHT(d *Decompressor) error {
 
 		length -= 1 + 16
 
-		if count > 256 || int32(count) > int32(length) {
+		if count > 256 || count > length {
 			return ErrBadHuffTable
 		}
 
@@ -350,7 +391,7 @@ func getDHT(d *Decompressor) error {
 			huffval[i] = v
 		}
 
-		length -= uint16(count)
+		length -= count
 
 		var htblptr **domain.HuffTable
 		if index&0x10 != 0 { // AC table
@@ -372,9 +413,7 @@ func getDHT(d *Decompressor) error {
 			*htblptr = t
 		}
 		(*htblptr).Bits = bits
-		for i := 0; i < count; i++ {
-			(*htblptr).HuffVal[i] = huffval[i]
-		}
+		(*htblptr).HuffVal = huffval
 	}
 
 	if length != 0 {
@@ -388,11 +427,14 @@ func getDHT(d *Decompressor) error {
 func getDQT(d *Decompressor) error {
 	mr := d.marker
 
-	length, err := mr.readUint16(d)
+	l, err := mr.readUint16(d)
 	if err != nil {
 		return err
 	}
-	length -= 2
+	length := int(l) - 2
+	if length < 0 {
+		return ErrBadLength
+	}
 
 	for length > 0 {
 		length--
@@ -407,30 +449,35 @@ func getDQT(d *Decompressor) error {
 			return ErrBadDQTIndex
 		}
 
-		if d.QuantTbls[n] == nil {
-			d.QuantTbls[n] = new(domain.QuantTable)
-		}
-		qtptr := d.QuantTbls[n]
-
 		var count int
 		if prec != 0 {
-			if int(length) < domain.DCTSize2*2 {
-				// Initialize full table for safety
-				for i := 0; i < domain.DCTSize2; i++ {
-					qtptr.QuantVal[i] = 1
+			if length < domain.DCTSize2*2 {
+				if length <= 0 || length%2 != 0 {
+					return ErrBadLength
 				}
-				count = int(length) / 2
+				count = length / 2
 			} else {
 				count = domain.DCTSize2
 			}
 		} else {
-			if int(length) < domain.DCTSize2 {
-				for i := 0; i < domain.DCTSize2; i++ {
-					qtptr.QuantVal[i] = 1
+			if length < domain.DCTSize2 {
+				if length <= 0 {
+					return ErrBadLength
 				}
-				count = int(length)
+				count = length
 			} else {
 				count = domain.DCTSize2
+			}
+		}
+
+		if d.QuantTbls[n] == nil {
+			d.QuantTbls[n] = new(domain.QuantTable)
+		}
+		qtptr := d.QuantTbls[n]
+		if count < domain.DCTSize2 {
+			// Initialize full table for safety on short tables
+			for i := 0; i < domain.DCTSize2; i++ {
+				qtptr.QuantVal[i] = 1
 			}
 		}
 
@@ -467,9 +514,9 @@ func getDQT(d *Decompressor) error {
 			}
 		}
 		if prec != 0 {
-			length -= uint16(count * 2)
+			length -= count * 2
 		} else {
-			length -= uint16(count)
+			length -= count
 		}
 	}
 
@@ -505,11 +552,14 @@ func getDRI(d *Decompressor) error {
 func getDAC(d *Decompressor) error {
 	mr := d.marker
 
-	length, err := mr.readUint16(d)
+	l, err := mr.readUint16(d)
 	if err != nil {
 		return err
 	}
-	length -= 2
+	length := int(l) - 2
+	if length < 0 || length%2 != 0 {
+		return ErrBadLength
+	}
 
 	for length > 0 {
 		index, err := mr.readByte(d)
@@ -535,10 +585,6 @@ func getDAC(d *Decompressor) error {
 				return ErrDACValue
 			}
 		}
-	}
-
-	if length != 0 {
-		return ErrBadLength
 	}
 
 	return nil
@@ -692,14 +738,17 @@ func getInterestingAppn(d *Decompressor) error {
 	mr := d.marker
 	const appNDataLen = 14
 
-	length, err := mr.readUint16(d)
+	l, err := mr.readUint16(d)
 	if err != nil {
 		return err
 	}
-	length -= 2
+	length := int(l) - 2
+	if length < 0 {
+		return ErrBadLength
+	}
 
 	var numToRead uint
-	if int(length) >= appNDataLen {
+	if length >= appNDataLen {
 		numToRead = appNDataLen
 	} else if length > 0 {
 		numToRead = uint(length)
@@ -715,7 +764,7 @@ func getInterestingAppn(d *Decompressor) error {
 		}
 		copy(b[:numToRead], data)
 	}
-	remaining := int32(int(length) - int(numToRead))
+	remaining := int32(length - int(numToRead))
 
 	switch d.UnreadMarker {
 	case M_APP0:
@@ -747,70 +796,79 @@ func saveMarker(d *Decompressor) error {
 
 	if curMarker == nil {
 		// Begin reading a marker
-		var l uint16
 		l, err := mr.readUint16(d)
 		if err != nil {
 			return err
 		}
 		length = int32(l) - 2
-		if length >= 0 {
-			var limit uint
-			if d.UnreadMarker == M_COM {
-				limit = mr.lengthLimitCOM
-			} else {
-				limit = mr.lengthLimitAPPn[d.UnreadMarker-M_APP0]
-			}
-			if uint(length) < limit {
-				limit = uint(length)
-			}
-
-			curMarker = &SavedMarker{
-				Marker:         uint8(d.UnreadMarker),
-				OriginalLength: uint(length),
-				DataLength:     limit,
-			}
-			curMarker.Data = make([]byte, limit)
-
-			mr.curMarker = curMarker
-			mr.bytesRead = 0
-			dataLength = limit
-			data = curMarker.Data
-		} else {
-			dataLength = 0
-			data = nil
+		if length < 0 {
+			return ErrBadLength
 		}
+
+		var limit uint
+		if d.UnreadMarker == M_COM {
+			limit = mr.lengthLimitCOM
+		} else {
+			limit = mr.lengthLimitAPPn[d.UnreadMarker-M_APP0]
+		}
+		if uint(length) < limit {
+			limit = uint(length)
+		}
+
+		maxBytes := int64(MaxSavedMarkerBytes)
+		if d.MaxMarkerBytes > 0 && d.MaxMarkerBytes < maxBytes {
+			maxBytes = d.MaxMarkerBytes
+		}
+		const markerStructOverhead = 64
+		needBytes := int64(limit) + markerStructOverhead
+		if d.savedMarkers >= MaxSavedMarkers || needBytes > maxBytes-d.savedBytes {
+			return ErrMarkerLimit
+		}
+
+		curMarker = &SavedMarker{
+			Marker:         uint8(d.UnreadMarker),
+			OriginalLength: uint(length),
+			DataLength:     limit,
+		}
+		if limit > 0 {
+			curMarker.Data = make([]byte, limit)
+		}
+		d.savedMarkers++
+		d.savedBytes += needBytes
+
+		mr.curMarker = curMarker
+		mr.bytesRead = 0
+		dataLength = limit
+		data = curMarker.Data
 	} else {
 		// Resume reading a marker
 		dataLength = curMarker.DataLength
-		data = curMarker.Data[mr.bytesRead:]
+		data = curMarker.Data
 	}
 
 	if dataLength > 0 && data != nil {
 		bytesRead := mr.bytesRead
-		remaining := dataLength - bytesRead
-		if remaining > 0 {
-			n, err := d.Src.Read(data[bytesRead:])
-			if err != nil && n == 0 {
-				return err
+		if bytesRead < dataLength {
+			if d.Src == nil {
+				return ErrBadState
 			}
-			mr.bytesRead = uint(n) + bytesRead
-			if mr.bytesRead < dataLength {
-				return ErrSuspension
+			n, err := io.ReadFull(d.Src, data[bytesRead:dataLength])
+			mr.bytesRead = bytesRead + uint(n)
+			if err != nil {
+				return err
 			}
 		}
 	}
 
 	// Done reading what we want to read
 	if curMarker != nil {
-		// Add new marker to end of list
+		// Append new marker in O(1) via tail pointer
 		if d.MarkerList == nil {
 			d.MarkerList = curMarker
+			d.markerTail = curMarker
 		} else {
-			prev := d.MarkerList
-			for prev.Next != nil {
-				prev = prev.Next
-			}
-			prev.Next = curMarker
+			d.markerTail.Next = curMarker
+			d.markerTail = curMarker
 		}
 		data = curMarker.Data
 		length = int32(curMarker.OriginalLength - curMarker.DataLength)
@@ -820,11 +878,13 @@ func saveMarker(d *Decompressor) error {
 	mr.curMarker = nil
 
 	// Process the marker if interesting
-	switch d.UnreadMarker {
-	case M_APP0:
-		examineApp0(d, data, curMarker.DataLength, length)
-	case M_APP14:
-		examineApp14(d, data, curMarker.DataLength, length)
+	if curMarker != nil {
+		switch d.UnreadMarker {
+		case M_APP0:
+			examineApp0(d, data, curMarker.DataLength, length)
+		case M_APP14:
+			examineApp14(d, data, curMarker.DataLength, length)
+		}
 	}
 
 	// Skip any remaining data
@@ -841,11 +901,14 @@ func saveMarker(d *Decompressor) error {
 func skipVariable(d *Decompressor) error {
 	mr := d.marker
 
-	length, err := mr.readUint16(d)
+	l, err := mr.readUint16(d)
 	if err != nil {
 		return err
 	}
-	length -= 2
+	length := int(l) - 2
+	if length < 0 {
+		return ErrBadLength
+	}
 
 	if length > 0 {
 		if err := mr.skipBytes(d, int64(length)); err != nil {
@@ -1053,7 +1116,14 @@ func readMarkers(d *Decompressor) (int, error) {
 				return JPEGSuspended, err
 			}
 
+		case M_DHP, M_EXP:
+			return JPEGSuspended, ErrSOFUnsupported
+
 		default:
+			// Reserved markers below M_SOF0 have no length field.
+			if d.UnreadMarker < M_SOF0 {
+				return JPEGSuspended, ErrUnknownMarker
+			}
 			// Unknown marker, try to skip it
 			if err := skipVariable(d); err != nil {
 				return JPEGSuspended, err
@@ -1137,12 +1207,20 @@ func resyncToRestart(d *Decompressor, desired int) error {
 func resetMarkerReader(d *Decompressor) {
 	mr := d.marker
 	d.CompInfo = nil
+	d.NumComponents = 0
+	d.CompsInScan = 0
+	d.CurCompInfo = [domain.MaxCompsInScan]*ComponentInfo{}
+	d.MarkerList = nil
+	d.markerTail = nil
+	d.savedMarkers = 0
+	d.savedBytes = 0
 	d.InputScanNumber = 0
 	d.UnreadMarker = 0
 	mr.SawSOI = false
 	mr.SawSOF = false
 	mr.DiscardedBytes = 0
 	mr.curMarker = nil
+	mr.bytesRead = 0
 }
 
 // initMarkerReader initializes the marker reader module.
@@ -1198,8 +1276,16 @@ func (d *Decompressor) SaveMarkers(markerCode int, lengthLimit uint) {
 }
 
 // SetMarkerProcessor installs a special processing method for COM or APPn markers.
+// Passing nil restores the default handler for that marker.
 func (d *Decompressor) SetMarkerProcessor(markerCode int, processor func(d *Decompressor) error) {
 	mr := d.marker
+	if processor == nil {
+		if markerCode == M_APP0 || markerCode == M_APP14 {
+			processor = getInterestingAppn
+		} else {
+			processor = skipVariable
+		}
+	}
 	if markerCode == M_COM {
 		mr.processCOM = processor
 	} else if markerCode >= M_APP0 && markerCode <= M_APP15 {
@@ -1208,13 +1294,20 @@ func (d *Decompressor) SetMarkerProcessor(markerCode int, processor func(d *Deco
 }
 
 // SetMarkerDataProcessor installs a payload-oriented processing method for COM
-// or APPn markers.
+// or APPn markers. Passing nil restores the default handler for that marker.
 func (d *Decompressor) SetMarkerDataProcessor(markerCode int, processor MarkerDataProcessor) {
+	if processor == nil {
+		d.SetMarkerProcessor(markerCode, nil)
+		return
+	}
 	d.SetMarkerProcessor(markerCode, processMarkerData(processor))
 }
 
 // readUint32 reads a big-endian uint32 from the source.
 func (mr *markerReader) readUint32(d *Decompressor) (uint32, error) {
+	if d.Src == nil {
+		return 0, ErrBadState
+	}
 	_, err := io.ReadFull(d.Src, mr.scratch[:4])
 	if err != nil {
 		return 0, err

@@ -101,3 +101,50 @@ func TestConvertRasterGrayRGB(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestHardeningPortableChecks(t *testing.T) {
+	// SOF without SOS before EOI must fail with ErrInvalidJPEG.
+	sofNoSOS := []byte{
+		0xFF, 0xD8,
+		0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+		0xFF, 0xD9,
+	}
+	if _, err := Scan(sofNoSOS); !errors.Is(err, djpeg.ErrInvalidJPEG) {
+		t.Fatalf("SOF without SOS err = %v, want ErrInvalidJPEG", err)
+	}
+
+	// Lossless SOF3 must be rejected with ErrUnsupported in PlanFormat.
+	sof3 := []byte{
+		0xFF, 0xD8,
+		0xFF, 0xC3, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+		0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+		0xFF, 0xD9,
+	}
+	info, err := Scan(sof3)
+	if err != nil {
+		t.Fatalf("Scan sof3: %v", err)
+	}
+	var o djpeg.Options
+	if _, err := info.PlanFormat(&o); !errors.Is(err, djpeg.ErrUnsupported) {
+		t.Fatalf("SOF3 PlanFormat err = %v, want ErrUnsupported", err)
+	}
+
+	// Invalid scale and negative max memory must return ErrInvalidOption.
+	validInfo, _ := Scan(testutil.ReadTestdata(t, "gray_8x8.jpg"))
+	oBadScale := ResolveOptions([]djpeg.Option{djpeg.WithScale(0, 8)})
+	if _, err := validInfo.PlanFormat(&oBadScale); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("bad scale err = %v, want ErrInvalidOption", err)
+	}
+	oNegMem := ResolveOptions([]djpeg.Option{djpeg.WithMaxMemory(-1)})
+	if _, err := validInfo.PlanFormat(&oNegMem); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("negative maxmem err = %v, want ErrInvalidOption", err)
+	}
+
+	// RawRasterFromBytes rejects invalid dimensions / unknown format without panic.
+	if _, err := RawRasterFromBytes(nil, -1, 4, djpeg.PixelFormatRGB24); err == nil {
+		t.Fatal("expected error for negative width")
+	}
+	if _, err := RawRasterFromBytes(nil, 4, 4, djpeg.PixelFormatUnknown); err == nil {
+		t.Fatal("expected error for unknown format")
+	}
+}

@@ -55,9 +55,40 @@ var (
 	fix0_071888074 int32 = 589  // FIX(0.071888074)
 )
 
-// rangeLimitGet is a helper to access the range limit table safely.
+// rangeLimitGet clamps val into [0, RangeMask] and maps it through the
+// post-IDCT range-limit table without modulo wraparound.
 func rangeLimitGet(rl *RangeLimitTable, val int) domain.JSAMPLE {
-	return rl[val&domain.RangeMask]
+	if val < 0 {
+		return 0
+	}
+	if val > domain.RangeMask {
+		return domain.MaxJSample
+	}
+	return rl[val]
+}
+
+// rangeLimitGet64 is the int64 counterpart of rangeLimitGet, preventing
+// truncation overflows on 32-bit targets with 16-bit quantization tables.
+func rangeLimitGet64(rl *RangeLimitTable, val int64) domain.JSAMPLE {
+	if val < 0 {
+		return 0
+	}
+	if val > domain.RangeMask {
+		return domain.MaxJSample
+	}
+	return rl[val]
+}
+
+// rangeLimitFloat clamps a floating-point range-limit index safely before
+// converting to an integer table index.
+func rangeLimitFloat(rl *RangeLimitTable, val float64) domain.JSAMPLE {
+	if val < 0 {
+		return 0
+	}
+	if val > domain.RangeMask {
+		return domain.MaxJSample
+	}
+	return rl[int(val)]
 }
 
 // IDCTISlowImpl performs dequantization and inverse DCT on one block of
@@ -156,7 +187,7 @@ func IDCTISlowImpl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable,
 			workspace[wsptr+3] == 0 && workspace[wsptr+4] == 0 &&
 			workspace[wsptr+5] == 0 && workspace[wsptr+6] == 0 &&
 			workspace[wsptr+7] == 0 {
-			dcval := rangeLimitGet(rangeLimit, int(z2>>5))
+			dcval := rangeLimitGet64(rangeLimit, z2>>5)
 			outptr[0] = dcval
 			outptr[1] = dcval
 			outptr[2] = dcval
@@ -202,13 +233,13 @@ func IDCTISlowImpl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable,
 		t1 = t1*int64(fix2_053119869) + z1 + z3
 		t2 = t2*int64(fix3_072711026) + z1 + z2
 
-		outptr[0] = rangeLimitGet(rangeLimit, int((tmp10+t3)>>shift3))
-		outptr[7] = rangeLimitGet(rangeLimit, int((tmp10-t3)>>shift3))
-		outptr[1] = rangeLimitGet(rangeLimit, int((tmp11+t2)>>shift3))
-		outptr[6] = rangeLimitGet(rangeLimit, int((tmp11-t2)>>shift3))
-		outptr[2] = rangeLimitGet(rangeLimit, int((tmp12+t1)>>shift3))
-		outptr[5] = rangeLimitGet(rangeLimit, int((tmp12-t1)>>shift3))
-		outptr[3] = rangeLimitGet(rangeLimit, int((tmp13+t0)>>shift3))
-		outptr[4] = rangeLimitGet(rangeLimit, int((tmp13-t0)>>shift3))
+		outptr[0] = rangeLimitGet64(rangeLimit, (tmp10+t3)>>shift3)
+		outptr[7] = rangeLimitGet64(rangeLimit, (tmp10-t3)>>shift3)
+		outptr[1] = rangeLimitGet64(rangeLimit, (tmp11+t2)>>shift3)
+		outptr[6] = rangeLimitGet64(rangeLimit, (tmp11-t2)>>shift3)
+		outptr[2] = rangeLimitGet64(rangeLimit, (tmp12+t1)>>shift3)
+		outptr[5] = rangeLimitGet64(rangeLimit, (tmp12-t1)>>shift3)
+		outptr[3] = rangeLimitGet64(rangeLimit, (tmp13+t0)>>shift3)
+		outptr[4] = rangeLimitGet64(rangeLimit, (tmp13-t0)>>shift3)
 	}
 }

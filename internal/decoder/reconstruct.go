@@ -58,7 +58,7 @@ func (dec *Decoder) renderCoefficientComponent(comp *marker.ComponentInfo, coeff
 				break
 			}
 			outputCol := blockX * dctCols
-			if outputCol >= len(outputBuf[0]) {
+			if outputCol < 0 || outputCol+dctCols > len(outputBuf[0]) {
 				continue
 			}
 			var block domain.Block
@@ -75,7 +75,14 @@ func (dec *Decoder) routeBlocks(blocks []domain.Block, mcuCol int) {
 
 	for ci := 0; ci < d.CompsInScan; ci++ {
 		comp := d.CurCompInfo[ci]
+		if comp == nil {
+			continue
+		}
 		if !comp.ComponentNeeded {
+			blkIdx += comp.MCUBlocks
+			continue
+		}
+		if comp.ComponentIndex < 0 || comp.ComponentIndex >= len(dec.componentBuf) {
 			blkIdx += comp.MCUBlocks
 			continue
 		}
@@ -86,9 +93,13 @@ func (dec *Decoder) routeBlocks(blocks []domain.Block, mcuCol int) {
 		startCol := mcuCol * comp.MCUSampleWidth
 		compBuf := dec.componentBuf[comp.ComponentIndex]
 		numRows := len(compBuf)
-		rowOffset := dec.currentIMCURow * comp.MCUHeight * comp.DCVScaledSize
 		dctSize := comp.DCVScaledSize
 		dctStep := comp.DCHScaledSize
+		if numRows == 0 || dctSize <= 0 || dctSize > len(dec.outputBuf) || dctStep <= 0 {
+			blkIdx += comp.MCUBlocks
+			continue
+		}
+		rowOffset := dec.currentIMCURow * comp.MCUHeight * comp.DCVScaledSize
 
 		for yIndex := 0; yIndex < comp.MCUHeight; yIndex++ {
 			outputBuf := dec.outputBuf[:dctSize]
@@ -103,6 +114,9 @@ func (dec *Decoder) routeBlocks(blocks []domain.Block, mcuCol int) {
 			}
 			outputCol := startCol
 			for xIndex := 0; xIndex < usefulWidth; xIndex++ {
+				if blkIdx+xIndex >= len(blocks) || outputCol < 0 || outputCol+dctStep > len(outputBuf[0]) {
+					break
+				}
 				dec.idct.Block(ci, blocks[blkIdx+xIndex][:], outputBuf, outputCol, dctSize, dctStep)
 				outputCol += dctStep
 			}

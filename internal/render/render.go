@@ -13,7 +13,9 @@ import (
 )
 
 // rlColorOffset is the offset of sample value 0 in the clamp table.
-const rlColorOffset = domain.RangeSubset
+// Big-gamut YCbCr produces chroma deltas down to -454, so 512 keeps every
+// intermediate Y + chroma index non-negative without per-pixel bounds checks.
+const rlColorOffset = 512
 
 // Component is the sampling geometry of one component.
 type Component struct {
@@ -48,6 +50,9 @@ type Config struct {
 	// DisableChromaIDCTScaling records that chroma was decoded without the
 	// scaled IDCT (libjpeg-turbo style pipeline).
 	DisableChromaIDCTScaling bool
+	// SawAdobeMarker records that the input JPEG carried an Adobe APP14 marker,
+	// meaning 4-component CMYK/YCCK samples use inverted polarity (255 = no ink).
+	SawAdobeMarker bool
 }
 
 // Renderer produces output rows from component planes. It reuses scratch
@@ -61,6 +66,7 @@ type Renderer struct {
 	rowGroup int
 
 	vCbRow, vCrRow, vRRow, vKRow []int
+	vScratch                     []int
 
 	convert        convertFunc // row conversion chosen once by selectConverter
 	hRatio, vRatio int         // chroma replication factors (1 without subsampling)
@@ -117,27 +123,78 @@ func selectConverter(cfg *Config) convertFunc {
 		cfg.JPEGColorSpace == domain.CSBGYCC && cfg.OutColorSpace == domain.CSBGYCC) && cfg.NumComponents >= 3
 
 	switch {
-	case cfg.OutputComponents == 1 && cfg.JPEGColorSpace == domain.CSRGB && cfg.NumComponents >= 3:
-		return (*Renderer).convertRGBToGray
-	case cfg.OutputComponents == 1:
-		return (*Renderer).copyLuma
 	case cfg.NumComponents == 4:
 		return (*Renderer).upsampleAndConvert4
+	case cfg.OutputComponents == 1 && (cfg.JPEGColorSpace == domain.CSRGB || cfg.JPEGColorSpace == domain.CSBGRGB) && cfg.NumComponents >= 3:
+		return (*Renderer).convertRGBToGray
+	case cfg.OutputComponents == 1:
+		if comp0FullScale(cfg) {
+			return (*Renderer).copyLuma
+		}
+		return (*Renderer).upsampleLuma
 	case rgbPassthrough:
 		return (*Renderer).upsampleRGB
 	case yccPassthrough:
 		return (*Renderer).upsampleThreeComponents
-	case cfg.NumComponents < 3:
+	case cfg.NumComponents == 1 && cfg.OutputComponents == 3:
 		return (*Renderer).grayToRGB
-	case cfg.FancyUpsampling && fancyChroma(cfg) == fancyH2V2:
-		return (*Renderer).yccFancyH2V2ToRGB
-	case cfg.FancyUpsampling && fancyChroma(cfg) == fancyH2V1:
-		return (*Renderer).yccFancyH2V1ToRGB
-	case cfg.FancyUpsampling && fancyChroma(cfg) == fancyH1V2:
-		return (*Renderer).yccFancyH1V2ToRGB
-	default:
+	case cfg.NumComponents >= 3 && yccSymmetricFastPath(cfg):
+		if cfg.FancyUpsampling {
+			switch fancyChroma(cfg) {
+			case fancyH2V2:
+				return (*Renderer).yccFancyH2V2ToRGB
+			case fancyH2V1:
+				return (*Renderer).yccFancyH2V1ToRGB
+			case fancyH1V2:
+				return (*Renderer).yccFancyH1V2ToRGB
+			}
+		}
 		return (*Renderer).yccReplicateToRGB
+	case cfg.NumComponents >= 3:
+		return (*Renderer).yccGeneralToRGB
+	default:
+		return (*Renderer).copyLuma
 	}
+}
+
+func comp0FullScale(cfg *Config) bool {
+	if len(cfg.CompInfo) == 0 {
+		return true
+	}
+	fullH := cfg.MaxHSampFactor * cfg.MinDCTHScaledSize
+	fullV := cfg.MaxVSampFactor * cfg.MinDCTVScaledSize
+	if fullH <= 0 || fullV <= 0 {
+		return true
+	}
+	c0 := &cfg.CompInfo[0]
+	return c0.HSampFactor*c0.DCHScaledSize == fullH && c0.VSampFactor*c0.DCVScaledSize == fullV
+}
+
+// yccSymmetricFastPath reports whether components 0, 1, 2 match the symmetric
+// unsubsampled-Y / equal-integral-chroma layout assumed by the fast YCC rows.
+func yccSymmetricFastPath(cfg *Config) bool {
+	if cfg.NumComponents < 3 || len(cfg.CompInfo) < 3 {
+		return false
+	}
+	fullH := cfg.MaxHSampFactor * cfg.MinDCTHScaledSize
+	fullV := cfg.MaxVSampFactor * cfg.MinDCTVScaledSize
+	if fullH <= 0 || fullV <= 0 {
+		return false
+	}
+	c0, c1, c2 := &cfg.CompInfo[0], &cfg.CompInfo[1], &cfg.CompInfo[2]
+	c0H, c0V := c0.HSampFactor*c0.DCHScaledSize, c0.VSampFactor*c0.DCVScaledSize
+	c1H, c1V := c1.HSampFactor*c1.DCHScaledSize, c1.VSampFactor*c1.DCVScaledSize
+	c2H, c2V := c2.HSampFactor*c2.DCHScaledSize, c2.VSampFactor*c2.DCVScaledSize
+	if c0H != fullH || c0V != fullV {
+		return false
+	}
+	if c1H <= 0 || c1V <= 0 || c1H != c2H || c1V != c2V {
+		return false
+	}
+	if c1.DownsampledWidth != c2.DownsampledWidth || c1.DownsampledHeight != c2.DownsampledHeight {
+		return false
+	}
+	return fullH%c1H == 0 && fullV%c1V == 0
 }
 
 // fancyKind identifies the libjpeg triangle-filter upsamplers.
@@ -161,7 +218,7 @@ func fancyChroma(cfg *Config) fancyKind {
 		return fancyH2V2
 	case h == 2 && v == 1 && wide:
 		return fancyH2V1
-	case h == 1 && v == 2:
+	case h == 1 && v == 2 && cfg.CompInfo[1].DownsampledWidth > 0:
 		return fancyH1V2
 	}
 	return fancyNone
@@ -179,6 +236,12 @@ func chromaRatio(cfg *Config, axis int) int {
 
 // clampedRow returns plane row r, clamped to the last available row.
 func clampedRow(plane [][]byte, r int) []byte {
+	if len(plane) == 0 {
+		return nil
+	}
+	if r < 0 {
+		r = 0
+	}
 	if r >= len(plane) {
 		r = len(plane) - 1
 	}
@@ -187,20 +250,86 @@ func clampedRow(plane [][]byte, r int) []byte {
 
 // copyLuma outputs the luma plane unchanged (grayscale output).
 func (rd *Renderer) copyLuma(out []byte) {
+	if len(rd.planes) == 0 {
+		return
+	}
 	src := clampedRow(rd.planes[0], rd.rowGroup)
 	n := rd.cfg.OutputWidth
 	if n > len(src) {
 		n = len(src)
 	}
+	if n > len(out) {
+		n = len(out)
+	}
 	copy(out[:n], src[:n])
+}
+
+// upsampleLuma outputs a subsampled component 0 upsampled to OutputWidth.
+func (rd *Renderer) upsampleLuma(out []byte) {
+	width := rd.cfg.OutputWidth
+	if width <= 0 || len(rd.planes) == 0 {
+		return
+	}
+	if width > len(out) {
+		width = len(out)
+	}
+	if cap(rd.vRRow) < width {
+		rd.vRRow = make([]int, width)
+	}
+	luma := rd.vRRow[:width]
+	rd.upsampleComponentToInt(0, rd.rowGroup, luma)
+	for col := 0; col < width; col++ {
+		out[col] = byte(luma[col])
+	}
 }
 
 // grayToRGB replicates the single component into R, G and B.
 func (rd *Renderer) grayToRGB(out []byte) {
+	if len(rd.planes) == 0 {
+		return
+	}
 	y := clampedRow(rd.planes[0], rd.rowGroup)
-	for col := 0; col < rd.cfg.OutputWidth; col++ {
-		v := y[col]
+	if len(y) == 0 {
+		return
+	}
+	width := rd.cfg.OutputWidth
+	if width*3 > len(out) {
+		width = len(out) / 3
+	}
+	for col := 0; col < width; col++ {
+		c := col
+		if c >= len(y) {
+			c = len(y) - 1
+		}
+		v := y[c]
 		out[col*3], out[col*3+1], out[col*3+2] = v, v, v
+	}
+}
+
+// yccGeneralToRGB converts 3-component YCbCr/BG-YCC with arbitrary per-component
+// sampling (asymmetric Cb/Cr, subsampled Y, or rational ratios like 3:2) to RGB.
+func (rd *Renderer) yccGeneralToRGB(out []byte) {
+	width := rd.cfg.OutputWidth
+	if width <= 0 || len(rd.planes) < 3 {
+		return
+	}
+	if cap(rd.vRRow) < width {
+		rd.vRRow = make([]int, width)
+	}
+	if cap(rd.vCbRow) < width {
+		rd.vCbRow = make([]int, width)
+	}
+	if cap(rd.vCrRow) < width {
+		rd.vCrRow = make([]int, width)
+	}
+	yRow := rd.vRRow[:width]
+	cbRow := rd.vCbRow[:width]
+	crRow := rd.vCrRow[:width]
+	rd.upsampleComponentToInt(0, rd.rowGroup, yRow)
+	rd.upsampleComponentToInt(1, rd.rowGroup, cbRow)
+	rd.upsampleComponentToInt(2, rd.rowGroup, crRow)
+	for col := 0; col < width; col++ {
+		rd.putRGB(out, col, yRow[col], cbRow[col], crRow[col])
 	}
 }
 
@@ -238,10 +367,16 @@ func (rd *Renderer) yccReplicateToRGB(out []byte) {
 // identical to calling putRGB for every pixel.
 func (rd *Renderer) replicateRow(out, yData, cbRow, crRow []byte, hRatio int) {
 	width := rd.cfg.OutputWidth
+	if width <= 0 || len(yData) < width || len(cbRow) == 0 || len(crRow) == 0 || len(out) < width*3 {
+		return
+	}
 	t := rd.tables
 	crR, cbB, cbG, crG := t.CrR, t.CbB, t.CbG, t.CrG
 	clamp := rd.clamp
 	last := len(cbRow) - 1
+	if len(crRow)-1 < last {
+		last = len(crRow) - 1
+	}
 	yData = yData[:width]
 	out = out[:width*3]
 	px := 0
@@ -294,10 +429,16 @@ func (rd *Renderer) scratchChroma(n int) (cb, cr []int) {
 // emitUpsampled converts the luma row and the upsampled chroma rows to RGB.
 func (rd *Renderer) emitUpsampled(out []byte, yData []byte, cbUp, crUp []int) {
 	width := rd.cfg.OutputWidth
+	if width <= 0 || len(yData) < width || len(cbUp) == 0 || len(crUp) == 0 || len(out) < width*3 {
+		return
+	}
 	t := rd.tables
 	crR, cbB, cbG, crG := t.CrR, t.CbB, t.CbG, t.CrG
 	clamp := rd.clamp
 	last := len(cbUp) - 1
+	if len(crUp)-1 < last {
+		last = len(crUp) - 1
+	}
 	yData = yData[:width]
 	out = out[:width*3]
 	for col := 0; col < width; col++ {
@@ -472,7 +613,7 @@ func (rd *Renderer) upsampleAndConvert4(outputRow []byte) {
 	case domain.CSRGB:
 		for col := 0; col < outputWidth; col++ {
 			c, m, y, k := rd.fourComponentCMYK(c0[col], c1[col], c2[col], c3[col])
-			r, g, b := cmykToRGB(c, m, y, k)
+			r, g, b := rd.cmykToRGB(c, m, y, k)
 			idx := col * 3
 			outputRow[idx] = byte(r)
 			outputRow[idx+1] = byte(g)
@@ -481,7 +622,7 @@ func (rd *Renderer) upsampleAndConvert4(outputRow []byte) {
 	case domain.CSGrayScale:
 		for col := 0; col < outputWidth; col++ {
 			c, m, y, k := rd.fourComponentCMYK(c0[col], c1[col], c2[col], c3[col])
-			r, g, b := cmykToRGB(c, m, y, k)
+			r, g, b := rd.cmykToRGB(c, m, y, k)
 			outputRow[col] = byte(rgbToGrayInt(r, g, b))
 		}
 	}
@@ -489,10 +630,37 @@ func (rd *Renderer) upsampleAndConvert4(outputRow []byte) {
 
 func (rd *Renderer) fourComponentCMYK(c0, c1, c2, c3 int) (int, int, int, int) {
 	if rd.cfg.JPEGColorSpace == domain.CSYCCK {
-		r, g, b := ycbcrToRGB(c0, c1, c2)
-		return 255 - r, 255 - g, 255 - b, c3
+		r, g, b := rd.yccToRGBSamples(c0, c1, c2)
+		return 255 - r, 255 - g, 255 - b, clampSample(c3)
 	}
 	return clampSample(c0), clampSample(c1), clampSample(c2), clampSample(c3)
+}
+
+func (rd *Renderer) yccToRGBSamples(y, cb, cr int) (int, int, int) {
+	y = clampSample(y)
+	cb = clampSample(cb)
+	cr = clampSample(cr)
+	if rd.tables != nil && len(rd.tables.CrR) == 256 && len(rd.tables.CbB) == 256 &&
+		len(rd.tables.CbG) == 256 && len(rd.tables.CrG) == 256 {
+		t := rd.tables
+		r := y + t.CrR[cr]
+		g := y + ((t.CbG[cb] + t.CrG[cr]) >> 16)
+		b := y + t.CbB[cb]
+		return int(rd.clamp[r+rlColorOffset]), int(rd.clamp[g+rlColorOffset]), int(rd.clamp[b+rlColorOffset])
+	}
+	return ycbcrToRGB(y, cb, cr)
+}
+
+func (rd *Renderer) cmykToRGB(c, m, y, k int) (int, int, int) {
+	c, m, y, k = clampSample(c), clampSample(m), clampSample(y), clampSample(k)
+	if rd.cfg.SawAdobeMarker {
+		// Adobe APP14 CMYK/YCCK stores inverted ink values (255 = no ink).
+		return (c * k) / 255, (m * k) / 255, (y * k) / 255
+	}
+	white := 255 - k
+	return (255 - c) * white / 255,
+		(255 - m) * white / 255,
+		(255 - y) * white / 255
 }
 
 func ycbcrToRGB(y, cb, cr int) (int, int, int) {
@@ -502,13 +670,6 @@ func ycbcrToRGB(y, cb, cr int) (int, int, int) {
 	g := y + ((-22554*cb - 46802*cr + 32768) >> 16)
 	b := y + ((116130*cb + 32768) >> 16)
 	return clampSample(r), clampSample(g), clampSample(b)
-}
-
-func cmykToRGB(c, m, y, k int) (int, int, int) {
-	white := 255 - clampSample(k)
-	return (255 - clampSample(c)) * white / 255,
-		(255 - clampSample(m)) * white / 255,
-		(255 - clampSample(y)) * white / 255
 }
 
 func rgbToGrayInt(r, g, b int) int {
@@ -570,7 +731,13 @@ func (rd *Renderer) greenContribution(cb, cr int, cbG, crG []int) int {
 func (rd *Renderer) upsampleRGB(outputRow []byte) {
 	d := &rd.cfg
 	outputWidth := d.OutputWidth
+	if outputWidth <= 0 || len(rd.planes) < 3 {
+		return
+	}
 
+	if cap(rd.vRRow) < outputWidth {
+		rd.vRRow = make([]int, outputWidth)
+	}
 	if cap(rd.vCbRow) < outputWidth {
 		rd.vCbRow = make([]int, outputWidth)
 	}
@@ -578,33 +745,26 @@ func (rd *Renderer) upsampleRGB(outputRow []byte) {
 		rd.vCrRow = make([]int, outputWidth)
 	}
 
+	red := rd.vRRow[:outputWidth]
 	green := rd.vCbRow[:outputWidth]
 	blue := rd.vCrRow[:outputWidth]
+	rd.upsampleComponentToInt(0, rd.rowGroup, red)
 	rd.upsampleComponentToInt(1, rd.rowGroup, green)
 	rd.upsampleComponentToInt(2, rd.rowGroup, blue)
 
-	redRow := rd.planes[0][clampIndex(rd.rowGroup, len(rd.planes[0]))]
 	if d.ColorTransform == domain.CTSubtractGreen {
 		for col := 0; col < outputWidth; col++ {
-			rCol := col
-			if rCol >= len(redRow) {
-				rCol = len(redRow) - 1
-			}
 			g := green[col]
 			idx := col * 3
-			outputRow[idx] = byte((int(redRow[rCol]) + g - 128) & 0xff)
+			outputRow[idx] = byte((red[col] + g - 128) & 0xff)
 			outputRow[idx+1] = byte(g)
 			outputRow[idx+2] = byte((blue[col] + g - 128) & 0xff)
 		}
 		return
 	}
 	for col := 0; col < outputWidth; col++ {
-		rCol := col
-		if rCol >= len(redRow) {
-			rCol = len(redRow) - 1
-		}
 		idx := col * 3
-		outputRow[idx] = redRow[rCol]
+		outputRow[idx] = byte(red[col])
 		outputRow[idx+1] = byte(green[col])
 		outputRow[idx+2] = byte(blue[col])
 	}
@@ -635,103 +795,147 @@ func (rd *Renderer) upsampleThreeComponents(outputRow []byte) {
 	}
 }
 
+func (rd *Renderer) scratchRow(n int) []int {
+	if cap(rd.vScratch) < n {
+		rd.vScratch = make([]int, n)
+	}
+	return rd.vScratch[:n]
+}
+
 func (rd *Renderer) upsampleComponentToInt(componentIndex, outputRow int, dst []int) {
 	d := &rd.cfg
+	outputWidth := len(dst)
+	if outputWidth == 0 || componentIndex < 0 || componentIndex >= len(d.CompInfo) || componentIndex >= len(rd.planes) {
+		return
+	}
 	comp := &d.CompInfo[componentIndex]
 	buf := rd.planes[componentIndex]
-	outputWidth := len(dst)
+	if len(buf) == 0 {
+		for i := range dst {
+			dst[i] = 0
+		}
+		return
+	}
 	fullH := d.MaxHSampFactor * d.MinDCTHScaledSize
 	fullV := d.MaxVSampFactor * d.MinDCTVScaledSize
 	compH := comp.HSampFactor * comp.DCHScaledSize
 	compV := comp.VSampFactor * comp.DCVScaledSize
-	hRatio := ratioOrOne(fullH, compH)
-	vRatio := ratioOrOne(fullV, compV)
-	hUpsample := hRatio > 1
-	vUpsample := vRatio > 1
 
-	if hRatio == 2 && vRatio == 2 && rd.cfg.FancyUpsampling {
-		rd.upsampleH2V2FancyComponentToInt(buf, outputRow, dst)
-		return
+	if rd.cfg.FancyUpsampling && compH > 0 && compV > 0 && fullH%compH == 0 && fullV%compV == 0 {
+		hRatio := ratioOrOne(fullH, compH)
+		vRatio := ratioOrOne(fullV, compV)
+		if rd.upsampleFancyComponentToInt(componentIndex, hRatio, vRatio, outputRow, dst) {
+			return
+		}
 	}
 
 	srcRowIndex := outputRow
-	if vUpsample {
-		srcRowIndex = outputRow / vRatio
+	if fullV > compV && compV > 0 {
+		srcRowIndex = (outputRow * compV) / fullV
 	}
-	srcRow := buf[clampIndex(srcRowIndex, len(buf))]
+	if comp.DownsampledHeight > 0 && srcRowIndex >= comp.DownsampledHeight {
+		srcRowIndex = comp.DownsampledHeight - 1
+	}
+	srcRow := clampedRow(buf, srcRowIndex)
+	if len(srcRow) == 0 {
+		for i := range dst {
+			dst[i] = 0
+		}
+		return
+	}
+	maxCol := len(srcRow) - 1
+	if comp.DownsampledWidth > 0 && comp.DownsampledWidth-1 < maxCol {
+		maxCol = comp.DownsampledWidth - 1
+	}
 	for col := 0; col < outputWidth; col++ {
 		srcCol := col
-		if hUpsample {
-			srcCol = col / hRatio
+		if fullH > compH && compH > 0 {
+			srcCol = (col * compH) / fullH
 		}
-		if srcCol >= len(srcRow) {
-			srcCol = len(srcRow) - 1
+		if srcCol > maxCol {
+			srcCol = maxCol
 		}
 		dst[col] = int(srcRow[srcCol])
 	}
 }
 
-func (rd *Renderer) upsampleH2V2FancyComponentToInt(buf [][]byte, outputRow int, dst []int) {
-	srcRowIndex := outputRow >> 1
-	if srcRowIndex >= len(buf) {
-		srcRowIndex = len(buf) - 1
-	}
-	nearRow := srcRowIndex
-	var farRow int
-	if (outputRow & 1) == 0 {
-		farRow = srcRowIndex - 1
-		if farRow < 0 {
-			farRow = 0
+func (rd *Renderer) upsampleFancyComponentToInt(componentIndex, hRatio, vRatio, outputRow int, dst []int) bool {
+	comp := &rd.cfg.CompInfo[componentIndex]
+	switch {
+	case hRatio == 2 && vRatio == 2:
+		c := outputRow / 2
+		far := c - 1
+		if outputRow&1 == 1 {
+			far = c + 1
 		}
-	} else {
-		farRow = srcRowIndex + 1
-		if farRow >= len(buf) {
-			farRow = len(buf) - 1
+		nearRow := rd.chromaRow(componentIndex, c)
+		farRow := rd.chromaRow(componentIndex, far)
+		srcLen := comp.DownsampledWidth
+		if srcLen <= 0 || srcLen > len(nearRow) {
+			srcLen = len(nearRow)
 		}
+		if srcLen > len(farRow) {
+			srcLen = len(farRow)
+		}
+		if srcLen <= 2 {
+			return false
+		}
+		scratch := rd.scratchRow(2 * srcLen)
+		h2v2Row(scratch, nearRow, farRow, srcLen)
+		copyClampedInt(dst, scratch)
+		return true
+	case hRatio == 2 && vRatio == 1:
+		srcRow := rd.chromaRow(componentIndex, outputRow)
+		srcLen := comp.DownsampledWidth
+		if srcLen <= 0 || srcLen > len(srcRow) {
+			srcLen = len(srcRow)
+		}
+		if srcLen <= 2 {
+			return false
+		}
+		scratch := rd.scratchRow(2 * srcLen)
+		h2v1Row(scratch, srcRow, srcLen)
+		copyClampedInt(dst, scratch)
+		return true
+	case hRatio == 1 && vRatio == 2:
+		c := outputRow / 2
+		far, bias := c-1, 1
+		if outputRow&1 == 1 {
+			far, bias = c+1, 2
+		}
+		nearRow := rd.chromaRow(componentIndex, c)
+		farRow := rd.chromaRow(componentIndex, far)
+		srcLen := comp.DownsampledWidth
+		if srcLen <= 0 || srcLen > len(nearRow) {
+			srcLen = len(nearRow)
+		}
+		if srcLen > len(farRow) {
+			srcLen = len(farRow)
+		}
+		if srcLen <= 0 {
+			return false
+		}
+		scratch := rd.scratchRow(srcLen)
+		h1v2Row(scratch, nearRow, farRow, srcLen, bias)
+		copyClampedInt(dst, scratch)
+		return true
+	default:
+		return false
 	}
+}
 
-	near := buf[nearRow]
-	far := buf[farRow]
-	srcLen := len(near)
-	dstLen := srcLen * 2
-	if dstLen > len(dst) {
-		dstLen = len(dst)
-	}
-	if srcLen == 0 || dstLen == 0 {
+func copyClampedInt(dst, src []int) {
+	if len(src) == 0 {
 		return
 	}
-
-	thisColsum := int(near[0])*3 + int(far[0])
-	var nextColsum int
-	if srcLen > 1 {
-		nextColsum = int(near[1])*3 + int(far[1])
+	n := len(dst)
+	if len(src) < n {
+		n = len(src)
 	}
-	dst[0] = (thisColsum*4 + 8) >> 4
-	if dstLen > 1 {
-		dst[1] = (thisColsum*3 + nextColsum + 7) >> 4
-	}
-	lastColsum := thisColsum
-	thisColsum = nextColsum
-
-	for srcCol := 1; srcCol < srcLen-1; srcCol++ {
-		if srcCol*2+1 >= dstLen {
-			break
-		}
-		nextColsum = int(near[srcCol+1])*3 + int(far[srcCol+1])
-		dst[srcCol*2] = (thisColsum*3 + lastColsum + 8) >> 4
-		dst[srcCol*2+1] = (thisColsum*3 + nextColsum + 7) >> 4
-		lastColsum = thisColsum
-		thisColsum = nextColsum
-	}
-
-	if srcLen > 1 && dstLen >= 2 {
-		lastIdx := dstLen - 1
-		dst[lastIdx-1] = (thisColsum*3 + lastColsum + 8) >> 4
-		dst[lastIdx] = (thisColsum*4 + 7) >> 4
-	}
-
-	for col := dstLen; col < len(dst); col++ {
-		dst[col] = dst[dstLen-1]
+	copy(dst[:n], src[:n])
+	last := src[len(src)-1]
+	for i := n; i < len(dst); i++ {
+		dst[i] = last
 	}
 }
 
@@ -744,14 +948,4 @@ func ratioOrOne(full, partial int) int {
 		return 1
 	}
 	return ratio
-}
-
-func clampIndex(idx, length int) int {
-	if idx < 0 {
-		return 0
-	}
-	if idx >= length {
-		return length - 1
-	}
-	return idx
 }

@@ -42,7 +42,7 @@ func TestConversionSupported(t *testing.T) {
 	}
 	for _, tc := range []c{
 		{3, CSYCbCr, CSRGB, true}, {3, CSBGYCC, CSRGB, true}, {3, CSRGB, CSRGB, true},
-		{3, CSYCbCr, CSGrayScale, true}, {3, CSRGB, CSGrayScale, true},
+		{3, CSYCbCr, CSGrayScale, true}, {3, CSRGB, CSGrayScale, true}, {3, CSBGRGB, CSGrayScale, true},
 		{3, CSYCbCr, CSYCbCr, true}, {3, CSRGB, CSYCbCr, false},
 		{3, CSBGRGB, CSBGRGB, true}, {3, CSRGB, CSBGRGB, false},
 		{3, CSBGYCC, CSBGYCC, true}, {3, CSYCbCr, CSBGYCC, false},
@@ -50,7 +50,8 @@ func TestConversionSupported(t *testing.T) {
 		{4, CSCMYK, CSCMYK, true}, {4, CSYCCK, CSCMYK, true}, {4, CSYCCK, CSYCCK, true},
 		{4, CSCMYK, CSYCCK, false}, {4, CSCMYK, CSRGB, true}, {4, CSYCCK, CSGrayScale, true},
 		{4, CSCMYK, CSYCbCr, false},
-		{1, CSGrayScale, CSRGB, true}, {2, CSUnknown, CSUnknown, true},
+		{1, CSGrayScale, CSGrayScale, true}, {1, CSGrayScale, CSRGB, true}, {1, CSGrayScale, CSCMYK, false},
+		{2, CSUnknown, CSUnknown, false}, {5, CSUnknown, CSUnknown, false},
 	} {
 		if got := ConversionSupported(tc.n, tc.jpeg, tc.out); got != tc.want {
 			t.Errorf("ConversionSupported(%d,%v,%v) = %v, want %v", tc.n, tc.jpeg, tc.out, got, tc.want)

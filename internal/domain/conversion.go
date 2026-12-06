@@ -31,13 +31,21 @@ func ChromaNeeded(jpeg, out ColorSpace) bool {
 }
 
 // ConversionSupported reports whether samples of numComponents components in
-// color space jpeg can be converted to color space out. Images with other
-// component counts are passed through unchecked.
+// color space jpeg can be converted to color space out.
 func ConversionSupported(numComponents int, jpeg, out ColorSpace) bool {
 	switch numComponents {
-	case 3:
+	case 1:
 		switch out {
 		case CSGrayScale, CSRGB:
+			return jpeg == CSGrayScale || jpeg == CSUnknown
+		default:
+			return false
+		}
+	case 3:
+		switch out {
+		case CSGrayScale:
+			return jpeg == CSYCbCr || jpeg == CSBGYCC || jpeg == CSRGB || jpeg == CSBGRGB
+		case CSRGB:
 			return jpeg == CSYCbCr || jpeg == CSBGYCC || jpeg == CSRGB
 		case CSYCbCr:
 			return jpeg == CSYCbCr
@@ -60,7 +68,7 @@ func ConversionSupported(numComponents int, jpeg, out ColorSpace) bool {
 			return false
 		}
 	default:
-		return true
+		return false
 	}
 }
 

@@ -1,6 +1,10 @@
 package output
 
-import "image/color"
+import (
+	"fmt"
+	"image/color"
+	"io"
+)
 
 func colorSpaceCanWriteRGB(cs ColorSpace) bool {
 	switch cs {
@@ -11,10 +15,64 @@ func colorSpaceCanWriteRGB(cs ColorSpace) bool {
 	}
 }
 
-func rgbScanline(line []byte, width int, cs ColorSpace) []byte {
+func validateWriterStart(w io.Writer, info *ImageInfo, name string) error {
+	if w == nil {
+		return fmt.Errorf("%s: nil output writer", name)
+	}
+	if info == nil {
+		return fmt.Errorf("%s: nil image info", name)
+	}
+	if info.Width <= 0 || info.Height <= 0 {
+		return fmt.Errorf("%s: invalid image dimensions %dx%d", name, info.Width, info.Height)
+	}
+	return nil
+}
+
+func expectedInputRowBytes(info *ImageInfo) int {
+	if info.QuantizeColors && info.Colormap != nil {
+		return info.Width
+	}
+	switch info.ColorSpace {
+	case ColorSpaceGrayscale:
+		return info.Width
+	case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr:
+		return info.Width * 3
+	case ColorSpaceCMYK, ColorSpaceYCCK:
+		return info.Width * 4
+	default:
+		return 0
+	}
+}
+
+func validateColormapForSpace(cm *Colormap, cs ColorSpace, name string) error {
+	if cm == nil {
+		return fmt.Errorf("%s: missing colormap for quantized output", name)
+	}
+	if cm.NumColors <= 0 || cm.NumColors > 256 {
+		return fmt.Errorf("%s: invalid colormap size %d", name, cm.NumColors)
+	}
+	minCh := 1
+	switch cs {
+	case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr:
+		minCh = 3
+	case ColorSpaceCMYK, ColorSpaceYCCK:
+		minCh = 4
+	}
+	if len(cm.Maps) < minCh {
+		return fmt.Errorf("%s: colormap has %d channels, want at least %d", name, len(cm.Maps), minCh)
+	}
+	for c := 0; c < minCh; c++ {
+		if len(cm.Maps[c]) < cm.NumColors {
+			return fmt.Errorf("%s: colormap channel %d has %d entries, want at least %d", name, c, len(cm.Maps[c]), cm.NumColors)
+		}
+	}
+	return nil
+}
+
+func rgbScanline(line []byte, width int, cs ColorSpace, invertedCMYK bool) []byte {
 	switch cs {
 	case ColorSpaceRGB:
-		return line
+		return line[:width*3]
 	case ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr:
 		out := make([]byte, width*3)
 		for i := 0; i < width; i++ {
@@ -31,7 +89,7 @@ func rgbScanline(line []byte, width int, cs ColorSpace) []byte {
 		for i := 0; i < width; i++ {
 			s := i * 4
 			d := i * 3
-			out[d], out[d+1], out[d+2] = cmykLikeToRGB(line[s], line[s+1], line[s+2], line[s+3], cs)
+			out[d], out[d+1], out[d+2] = cmykLikeToRGB(line[s], line[s+1], line[s+2], line[s+3], cs, invertedCMYK)
 		}
 		return out
 	default:
@@ -39,7 +97,7 @@ func rgbScanline(line []byte, width int, cs ColorSpace) []byte {
 	}
 }
 
-func rgbColormap(cm *Colormap, cs ColorSpace) *Colormap {
+func rgbColormap(cm *Colormap, cs ColorSpace, invertedCMYK bool) *Colormap {
 	if cm == nil || cm.NumColors <= 0 {
 		return cm
 	}
@@ -50,32 +108,57 @@ func rgbColormap(cm *Colormap, cs ColorSpace) *Colormap {
 	green := make([]uint8, cm.NumColors)
 	blue := make([]uint8, cm.NumColors)
 	for i := 0; i < cm.NumColors; i++ {
-		red[i], green[i], blue[i] = colormapEntryToRGB(cm, byte(i), cs)
+		red[i], green[i], blue[i] = colormapEntryToRGB(cm, byte(i), cs, invertedCMYK)
 	}
 	return &Colormap{Maps: [][]uint8{red, green, blue}, NumColors: cm.NumColors}
 }
 
-func colormapEntryToRGB(cm *Colormap, idx byte, cs ColorSpace) (byte, byte, byte) {
+func colormapEntryToRGB(cm *Colormap, idx byte, cs ColorSpace, invertedCMYK bool) (byte, byte, byte) {
+	if cm == nil || cm.NumColors <= 0 || len(cm.Maps) == 0 {
+		return 0, 0, 0
+	}
+	i := int(idx)
+	if i >= cm.NumColors {
+		i = cm.NumColors - 1
+	}
 	switch cs {
 	case ColorSpaceGrayscale:
-		v := cm.Maps[0][idx]
+		if i >= len(cm.Maps[0]) {
+			return 0, 0, 0
+		}
+		v := cm.Maps[0][i]
 		return v, v, v
 	case ColorSpaceRGB:
-		return cm.Maps[0][idx], cm.Maps[1][idx], cm.Maps[2][idx]
+		if len(cm.Maps) < 3 || i >= len(cm.Maps[0]) || i >= len(cm.Maps[1]) || i >= len(cm.Maps[2]) {
+			return 0, 0, 0
+		}
+		return cm.Maps[0][i], cm.Maps[1][i], cm.Maps[2][i]
 	case ColorSpaceYCbCr:
-		return color.YCbCrToRGB(cm.Maps[0][idx], cm.Maps[1][idx], cm.Maps[2][idx])
+		if len(cm.Maps) < 3 || i >= len(cm.Maps[0]) || i >= len(cm.Maps[1]) || i >= len(cm.Maps[2]) {
+			return 0, 0, 0
+		}
+		return color.YCbCrToRGB(cm.Maps[0][i], cm.Maps[1][i], cm.Maps[2][i])
 	case ColorSpaceBigGamutYCbCr:
-		return bigGamutYCbCrToRGB(cm.Maps[0][idx], cm.Maps[1][idx], cm.Maps[2][idx])
+		if len(cm.Maps) < 3 || i >= len(cm.Maps[0]) || i >= len(cm.Maps[1]) || i >= len(cm.Maps[2]) {
+			return 0, 0, 0
+		}
+		return bigGamutYCbCrToRGB(cm.Maps[0][i], cm.Maps[1][i], cm.Maps[2][i])
 	case ColorSpaceCMYK, ColorSpaceYCCK:
-		return cmykLikeToRGB(cm.Maps[0][idx], cm.Maps[1][idx], cm.Maps[2][idx], cm.Maps[3][idx], cs)
+		if len(cm.Maps) < 4 || i >= len(cm.Maps[0]) || i >= len(cm.Maps[1]) || i >= len(cm.Maps[2]) || i >= len(cm.Maps[3]) {
+			return 0, 0, 0
+		}
+		return cmykLikeToRGB(cm.Maps[0][i], cm.Maps[1][i], cm.Maps[2][i], cm.Maps[3][i], cs, invertedCMYK)
 	default:
 		return 0, 0, 0
 	}
 }
 
-func cmykLikeToRGB(c, m, y, k byte, cs ColorSpace) (byte, byte, byte) {
+func cmykLikeToRGB(c, m, y, k byte, cs ColorSpace, invertedCMYK bool) (byte, byte, byte) {
 	if cs == ColorSpaceYCCK {
 		c, m, y = yccToCMY(c, m, y)
+	}
+	if invertedCMYK {
+		return byte(int(c) * int(k) / 255), byte(int(m) * int(k) / 255), byte(int(y) * int(k) / 255)
 	}
 	red, green, blue, _ := color.CMYK{C: c, M: m, Y: y, K: k}.RGBA()
 	return byte(red >> 8), byte(green >> 8), byte(blue >> 8)
@@ -99,4 +182,17 @@ func bigGamutYCbCrToRGB(y, cb, cr byte) (byte, byte, byte) {
 	g := yy - ((46720*crr + 22553*cbb + 16384) >> 15)
 	b := yy + ((116130*cbb + 32768) >> 15)
 	return byte(clamp8(r)), byte(clamp8(g)), byte(clamp8(b))
+}
+
+func rgbToBigGamutYCbCr(r, g, b byte) (byte, byte, byte) {
+	y, cb, cr := color.RGBToYCbCr(r, g, b)
+	return y, halfCenteredChroma(cb), halfCenteredChroma(cr)
+}
+
+func halfCenteredChroma(v byte) byte {
+	delta := int(v) - 128
+	if delta >= 0 {
+		return byte(128 + (delta+1)/2)
+	}
+	return byte(128 - ((-delta + 1) / 2))
 }

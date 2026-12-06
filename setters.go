@@ -261,9 +261,33 @@ func (d *Decoder) SetProgressMonitor(monitor ProgressMonitor) {
 	d.opts.ProgressMonitor = monitor
 }
 
+func (d *Decoder) materializeMarkerHandlers() {
+	if len(d.opts.markerHandlers) > 0 {
+		return
+	}
+	for _, saved := range d.opts.SavedMarkers {
+		d.opts.markerHandlers = append(d.opts.markerHandlers, markerHandlerOption{
+			kind:  markerHandlerSave,
+			saved: saved,
+		})
+	}
+	for _, proc := range d.opts.MarkerProcessors {
+		d.opts.markerHandlers = append(d.opts.markerHandlers, markerHandlerOption{
+			kind:      markerHandlerProcessor,
+			processor: proc,
+		})
+	}
+}
+
 // SaveMarkers configures APPn or COM marker retention before ReadHeader. It
 // mirrors libjpeg's jpeg_save_markers API at the facade level.
 func (d *Decoder) SaveMarkers(markerCode int, lengthLimit uint) error {
+	if err := d.ensureEngine(); err != nil {
+		return err
+	}
+	if err := d.ensureNotStarted("SaveMarkers"); err != nil {
+		return err
+	}
 	option := SavedMarkerOption{Code: markerCode, LengthLimit: lengthLimit}
 	if !validSavedMarkerCode(option.Code) {
 		return fmt.Errorf("%w: marker code 0x%02x cannot be saved", ErrInvalidOption, option.Code)
@@ -271,6 +295,7 @@ func (d *Decoder) SaveMarkers(markerCode int, lengthLimit uint) error {
 	if err := d.dec.SaveMarkers(option.Code, option.LengthLimit); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidOption, err)
 	}
+	d.materializeMarkerHandlers()
 	d.opts.SavedMarkers = append(d.opts.SavedMarkers, option)
 	d.opts.markerHandlers = append(d.opts.markerHandlers, markerHandlerOption{
 		kind:  markerHandlerSave,
@@ -283,10 +308,17 @@ func (d *Decoder) SaveMarkers(markerCode int, lengthLimit uint) error {
 // ReadHeader. It mirrors libjpeg's jpeg_set_marker_processor API at the facade
 // level.
 func (d *Decoder) SetMarkerProcessor(markerCode int, processor MarkerProcessor) error {
+	if err := d.ensureEngine(); err != nil {
+		return err
+	}
+	if err := d.ensureNotStarted("SetMarkerProcessor"); err != nil {
+		return err
+	}
 	option := MarkerProcessorOption{Code: markerCode, Processor: processor}
 	if err := d.applyMarkerProcessor(option); err != nil {
 		return err
 	}
+	d.materializeMarkerHandlers()
 	d.opts.MarkerProcessors = append(d.opts.MarkerProcessors, option)
 	d.opts.markerHandlers = append(d.opts.markerHandlers, markerHandlerOption{
 		kind:      markerHandlerProcessor,
@@ -393,13 +425,11 @@ func (d *Decoder) applyOptions() error {
 }
 
 func (d *Decoder) applyDecompressionParameters() error {
-	scale, enabled, err := d.opts.scaleSize()
+	scale, _, err := d.opts.scaleSize()
 	if err != nil {
 		return err
 	}
-	if enabled {
-		d.dec.SetScale(uint(scale), 8)
-	}
+	d.dec.SetScale(uint(scale), 8)
 	if d.opts.OutputGamma != 0 {
 		if d.opts.OutputGamma <= 0 || math.IsNaN(d.opts.OutputGamma) || math.IsInf(d.opts.OutputGamma, 0) {
 			return fmt.Errorf("%w: output gamma must be positive and finite", ErrInvalidOption)
@@ -473,6 +503,11 @@ func (d *Decoder) validateQuantizationOptions() error {
 	}
 	if d.opts.Colormap != nil && len(d.opts.Colormap) == 0 {
 		return fmt.Errorf("%w: colormap must not be empty", ErrInvalidOption)
+	}
+	for i, c := range d.opts.Colormap {
+		if c == nil {
+			return fmt.Errorf("%w: colormap entry %d must not be nil", ErrInvalidOption, i)
+		}
 	}
 	if _, err := d.opts.DitherMode.outputDitherMode(); err != nil {
 		return err

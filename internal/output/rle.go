@@ -24,6 +24,7 @@ type rleWriter struct {
 	rowIdx  int
 	indexed bool
 	ncolors int
+	err     error
 }
 
 const (
@@ -38,17 +39,49 @@ const (
 	rleBgColor = 8         // background color (optional)
 )
 
+func (r *rleWriter) write(p []byte) {
+	if r.err != nil {
+		return
+	}
+	if _, err := r.w.Write(p); err != nil {
+		r.err = fmt.Errorf("rle: writing output: %w", err)
+	}
+}
+
+func (r *rleWriter) writeLE16(v uint16) {
+	var buf [2]byte
+	binary.LittleEndian.PutUint16(buf[:], v)
+	r.write(buf[:])
+}
+
+func (r *rleWriter) writeBE16(v uint16) {
+	var buf [2]byte
+	binary.BigEndian.PutUint16(buf[:], v)
+	r.write(buf[:])
+}
+
+func (r *rleWriter) writeOpcode(opcode, count int) {
+	var buf [2]byte
+	buf[0] = byte(opcode)
+	buf[1] = byte(count)
+	r.write(buf[:])
+}
+
 // Start initializes the RLE writer and validates the image can be stored.
 func (r *rleWriter) Start(w io.Writer, info *ImageInfo) error {
-	r.w = w
-	r.info = info
-
+	if err := validateWriterStart(w, info, "rle"); err != nil {
+		return err
+	}
 	if info.Width > 32767 || info.Height > 32767 {
 		return fmt.Errorf("rle: image too large for RLE format (%dx%d)", info.Width, info.Height)
 	}
 	if info.ColorSpace != ColorSpaceGrayscale && !colorSpaceCanWriteRGB(info.ColorSpace) {
 		return fmt.Errorf("rle: unsupported color space")
 	}
+	r.w = w
+	r.info = info
+	r.err = nil
+
 	r.ncolors = info.NumComponents
 	if colorSpaceCanWriteRGB(info.ColorSpace) {
 		r.ncolors = 3
@@ -59,6 +92,12 @@ func (r *rleWriter) Start(w io.Writer, info *ImageInfo) error {
 
 	rowBytes := info.Width * r.ncolors
 	r.indexed = info.QuantizeColors && info.Colormap != nil
+	if info.QuantizeColors {
+		if err := validateColormapForSpace(info.Colormap, info.ColorSpace, "rle"); err != nil {
+			return err
+		}
+		r.indexed = true
+	}
 	if r.indexed {
 		rowBytes = info.Width
 	}
@@ -72,11 +111,18 @@ func (r *rleWriter) Start(w io.Writer, info *ImageInfo) error {
 
 // WriteScanline buffers one row of pixel data.
 func (r *rleWriter) WriteScanline(line []byte) error {
+	if r.info == nil {
+		return fmt.Errorf("rle: writer not started")
+	}
 	if r.rowIdx >= r.info.Height {
 		return fmt.Errorf("rle: too many scanlines")
 	}
+	need := expectedInputRowBytes(r.info)
+	if len(line) < need {
+		return fmt.Errorf("rle: scanline has %d bytes, want at least %d", len(line), need)
+	}
 	if !r.indexed && colorSpaceCanWriteRGB(r.info.ColorSpace) {
-		line = rgbScanline(line, r.info.Width, r.info.ColorSpace)
+		line = rgbScanline(line, r.info.Width, r.info.ColorSpace, r.info.InvertedCMYK)
 	}
 	copy(r.rows[r.rowIdx], line)
 	r.rowIdx++
@@ -85,6 +131,9 @@ func (r *rleWriter) WriteScanline(line []byte) error {
 
 // Finish writes the complete RLE file in bottom-up order with run-length encoding.
 func (r *rleWriter) Finish() error {
+	if r.info == nil {
+		return fmt.Errorf("rle: writer not started")
+	}
 	ncolors := r.ncolors
 	ncmap := 0
 	var cmapData []uint16
@@ -94,7 +143,7 @@ func (r *rleWriter) Finish() error {
 		ncolors = 1
 		cm := r.info.Colormap
 		if colorSpaceCanWriteRGB(r.info.ColorSpace) {
-			cm = rgbColormap(cm, r.info.ColorSpace)
+			cm = rgbColormap(cm, r.info.ColorSpace, r.info.InvertedCMYK)
 		}
 		ncmap = len(cm.Maps)
 		cmapLen := 256
@@ -102,7 +151,7 @@ func (r *rleWriter) Finish() error {
 		for ci := 0; ci < ncmap; ci++ {
 			for i := 0; i < cmapLen; i++ {
 				var v byte
-				if i < cm.NumColors {
+				if i < cm.NumColors && i < len(cm.Maps[ci]) {
 					v = cm.Maps[ci][i]
 				}
 				cmapData[ci*cmapLen+i] = uint16(v) << 8 // RLE stores 16-bit color values
@@ -111,79 +160,77 @@ func (r *rleWriter) Finish() error {
 	}
 
 	// Write RLE header
-	// Magic: "rle" + version byte (0x95)
-	if _, err := r.w.Write([]byte(rleMagic)); err != nil {
-		return fmt.Errorf("rle: writing magic: %w", err)
-	}
-
-	// Background color (4 bytes: nchannels, then B,G,R or just V for grayscale)
-	// We use 0 (no background color)
-	writeLE16(r.w, 0) // ncolors of background (0 = no background)
+	r.write([]byte(rleMagic))
+	r.writeLE16(0) // ncolors of background (0 = no background)
 
 	// Color map descriptor
 	cmaplen := 0
 	if ncmap > 0 {
 		cmaplen = 8 // log2(256) = 8
 	}
-	writeLE16(r.w, uint16(ncmap))
-	r.w.Write([]byte{byte(cmaplen)})
+	r.writeLE16(uint16(ncmap))
+	r.write([]byte{byte(cmaplen)})
 
 	// Write colormap if present
 	if ncmap > 0 && cmapData != nil {
 		for _, v := range cmapData {
-			writeBE16(r.w, v)
+			r.writeBE16(v)
 		}
 	}
 
 	// Image dimensions
-	writeLE16(r.w, uint16(0))               // xmin
-	writeLE16(r.w, uint16(r.info.Width-1))  // xmax
-	writeLE16(r.w, uint16(0))               // ymin
-	writeLE16(r.w, uint16(r.info.Height-1)) // ymax
+	r.writeLE16(uint16(0))                 // xmin
+	r.writeLE16(uint16(r.info.Width - 1))  // xmax
+	r.writeLE16(uint16(0))                 // ymin
+	r.writeLE16(uint16(r.info.Height - 1)) // ymax
 
 	// Number of color channels and flags
-	r.w.Write([]byte{byte(ncolors)}) // ncolors
+	r.write([]byte{byte(ncolors)}) // ncolors
 
 	// Pixel data: write rows bottom-up, run-length encoded
-	for row := r.info.Height - 1; row >= 0; row-- {
+	var chData []byte
+	if !r.indexed && ncolors > 1 {
+		chData = make([]byte, r.info.Width)
+	}
+	for row := r.info.Height - 1; row >= 0 && r.err == nil; row-- {
 		data := r.rows[row]
 
 		// Set color channel 0
-		writeRLEOpcode(r.w, rleOpColor, 0)
+		r.writeOpcode(rleOpColor, 0)
 
 		// Encode the row using run-length encoding
 		if r.indexed || ncolors == 1 {
-			rleEncodeRow(r.w, data, r.info.Width)
+			r.encodeRow(data, r.info.Width)
 		} else {
-			// For multi-channel, interleave channels into RLE format.
-			// RLE format writes each channel separately for each scanline.
-			for ch := 0; ch < ncolors; ch++ {
-				writeRLEOpcode(r.w, rleOpColor, ch)
-				chData := make([]byte, r.info.Width)
+			for ch := 0; ch < ncolors && r.err == nil; ch++ {
+				r.writeOpcode(rleOpColor, ch)
 				for i := 0; i < r.info.Width; i++ {
 					chData[i] = data[i*ncolors+ch]
 				}
-				rleEncodeRow(r.w, chData, r.info.Width)
+				r.encodeRow(chData, r.info.Width)
 			}
 		}
 
 		// Skip to next line (advance to next scanline)
-		writeRLEOpcode(r.w, rleOpSkip, 1)
+		r.writeOpcode(rleOpSkip, 1)
 	}
 
 	// EOF opcode
-	writeRLEOpcode(r.w, rleOpEOF, 0)
+	r.writeOpcode(rleOpEOF, 0)
 
+	if r.err != nil {
+		return r.err
+	}
 	if flusher, ok := r.w.(interface{ Flush() error }); ok {
 		return flusher.Flush()
 	}
 	return nil
 }
 
-// rleEncodeRow writes one row of single-channel pixel data using RLE encoding.
-func rleEncodeRow(w io.Writer, data []byte, width int) {
+// encodeRow writes one row of single-channel pixel data using RLE encoding.
+func (r *rleWriter) encodeRow(data []byte, width int) {
 	col := 0
-	for col < width {
+	for col < width && r.err == nil {
 		// Look for a run of identical bytes
 		runLen := 1
 		for col+runLen < width && data[col+runLen] == data[col] && runLen < 255 {
@@ -191,14 +238,11 @@ func rleEncodeRow(w io.Writer, data []byte, width int) {
 		}
 
 		if runLen >= 4 {
-			// Worth encoding as a run
-			writeRLEOpcode(w, rleOpRun, runLen)
-			w.Write([]byte{data[col]})
+			r.writeOpcode(rleOpRun, runLen)
+			r.write([]byte{data[col]})
 			col += runLen
 		} else {
-			// Encode as a dump of unique pixels
 			dumpLen := runLen
-			// Extend dump while run lengths are short
 			for col+dumpLen < width && dumpLen < 255 {
 				nextRun := 1
 				for col+dumpLen+nextRun < width && data[col+dumpLen+nextRun] == data[col+dumpLen] && nextRun < 4 {
@@ -209,24 +253,9 @@ func rleEncodeRow(w io.Writer, data []byte, width int) {
 				}
 				dumpLen++
 			}
-			writeRLEOpcode(w, rleOpDump, dumpLen)
-			w.Write(data[col : col+dumpLen])
+			r.writeOpcode(rleOpDump, dumpLen)
+			r.write(data[col : col+dumpLen])
 			col += dumpLen
 		}
 	}
-}
-
-// writeRLEOpcode writes a 2-byte RLE opcode + count.
-func writeRLEOpcode(w io.Writer, opcode, count int) {
-	var buf [2]byte
-	buf[0] = byte(opcode)
-	buf[1] = byte(count)
-	w.Write(buf[:])
-}
-
-// writeBE16 writes a 16-bit value in big-endian order.
-func writeBE16(w io.Writer, v uint16) {
-	var buf [2]byte
-	binary.BigEndian.PutUint16(buf[:], v)
-	w.Write(buf[:])
 }

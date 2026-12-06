@@ -29,6 +29,10 @@ const (
 type Colormap struct {
 	Maps      [][]uint8
 	NumColors int
+	// RGBSource indicates that Maps contains 3-channel RGB entries (for example
+	// loaded via ReadColorMap from a GIF/PPM file) that should be converted when
+	// quantizing non-RGB color spaces such as YCbCr or CMYK.
+	RGBSource bool
 }
 
 // ImageInfo carries the metadata needed by output writers, mirroring
@@ -38,6 +42,7 @@ type ImageInfo struct {
 	Height         int
 	NumComponents  int // 1 for grayscale, 3 for RGB, 4 for CMYK
 	ColorSpace     ColorSpace
+	InvertedCMYK   bool      // true for Adobe APP14 CMYK/YCCK (255 = no ink)
 	QuantizeColors bool      // whether color quantization is active
 	DesiredColors  int       // desired number of colors (0 = unlimited)
 	Colormap       *Colormap // colormap if QuantizeColors is true
@@ -93,10 +98,14 @@ var (
 
 // Register makes a Writer implementation available under format f, so new
 // output formats are added without touching NewWriter. It replaces any
-// previous registration of f.
+// previous registration of f. Passing a nil constructor unregisters f.
 func Register(f Format, newWriter func() Writer) {
 	registryMu.Lock()
 	defer registryMu.Unlock()
+	if newWriter == nil {
+		delete(registry, f)
+		return
+	}
 	registry[f] = newWriter
 }
 
@@ -105,7 +114,7 @@ func NewWriter(f Format) (Writer, error) {
 	registryMu.RLock()
 	newWriter, ok := registry[f]
 	registryMu.RUnlock()
-	if !ok {
+	if !ok || newWriter == nil {
 		return nil, fmt.Errorf("unsupported output format: %s", f)
 	}
 	return newWriter(), nil

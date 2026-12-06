@@ -17,6 +17,15 @@ var (
 // This routine also performs some validation checks on the table.
 // Ported from jpeg_make_d_derived_tbl in jdhuff.c.
 func MakeDerivedHuffTable(htbl *domain.HuffTable) (*DerivedHuffTable, error) {
+	return MakeDerivedHuffTableForClass(htbl, false)
+}
+
+// MakeDerivedHuffTableForClass computes the derived Huffman table and, when
+// isDC is true, verifies that all symbols are valid DC categories (0..15).
+func MakeDerivedHuffTableForClass(htbl *domain.HuffTable, isDC bool) (*DerivedHuffTable, error) {
+	if htbl == nil {
+		return nil, ErrBadHuffTable
+	}
 	dtbl := new(DerivedHuffTable)
 	dtbl.Pub = htbl
 
@@ -33,7 +42,13 @@ func MakeDerivedHuffTable(htbl *domain.HuffTable) (*DerivedHuffTable, error) {
 		}
 		p += i
 	}
-	_ = p // numSymbols not needed beyond validation
+	if isDC {
+		for i := 0; i < p; i++ {
+			if htbl.HuffVal[i] > 15 {
+				return nil, ErrBadHuffTable
+			}
+		}
+	}
 
 	// Figure C.2: generate the codes themselves.
 	// We also validate that the counts represent a legal Huffman code tree.
@@ -118,7 +133,7 @@ func fillBitBuffer(state *BitReadWorkingState, nbits int, unreadMarker *byte) bo
 	if *unreadMarker == 0 {
 		for bitsLeft < minGetBits {
 			if bytesInBuffer == 0 {
-				if bitsLeft > 0 {
+				if bitsLeft > 0 && bitsLeft >= nbits {
 					break
 				}
 				state.GetBuffer = getBuffer
@@ -136,6 +151,13 @@ func fillBitBuffer(state *BitReadWorkingState, nbits int, unreadMarker *byte) bo
 			if c == 0xFF {
 				for {
 					if bytesInBuffer == 0 {
+						if bitsLeft > 0 && bitsLeft >= nbits {
+							state.GetBuffer = getBuffer
+							state.BitsLeft = bitsLeft
+							state.NextInputByte = data
+							state.BytesInBuffer = bytesInBuffer
+							return true
+						}
 						state.GetBuffer = getBuffer
 						state.BitsLeft = bitsLeft
 						state.NextInputByte = data
@@ -163,8 +185,17 @@ func fillBitBuffer(state *BitReadWorkingState, nbits int, unreadMarker *byte) bo
 	}
 
 	if *unreadMarker != 0 && nbits > bitsLeft {
-		getBuffer <<= uint(minGetBits - bitsLeft)
-		bitsLeft = minGetBits
+		if bitsLeft < minGetBits {
+			getBuffer <<= uint(minGetBits - bitsLeft)
+			bitsLeft = minGetBits
+		}
+		if nbits > bitsLeft {
+			state.GetBuffer = getBuffer
+			state.BitsLeft = bitsLeft
+			state.NextInputByte = data
+			state.BytesInBuffer = bytesInBuffer
+			return false
+		}
 	}
 
 	state.GetBuffer = getBuffer
@@ -308,10 +339,14 @@ func DecodeMCUSequential(
 ) bool {
 	// Process restart marker if needed
 	if restartInterval != 0 {
-		if *restartsToGo == 0 {
+		if restartsToGo == nil || *restartsToGo <= 0 {
 			// Caller must handle restart processing
 			return false
 		}
+	}
+	if blocksInMCU < 0 || blocksInMCU > len(blocks) || blocksInMCU > len(dcTables) ||
+		blocksInMCU > len(acTables) || blocksInMCU > len(mcuMembership) {
+		return false
 	}
 
 	// If we've run out of data, leave the MCU set to zeroes
@@ -328,6 +363,9 @@ func DecodeMCUSequential(
 		for blkn := 0; blkn < blocksInMCU; blkn++ {
 			block := &blocks[blkn]
 			htbl := dcTables[blkn]
+			if htbl == nil {
+				return false
+			}
 
 			// Section F.2.2.1: decode the DC coefficient difference
 			var s int
@@ -340,7 +378,10 @@ func DecodeMCUSequential(
 					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
 					sym, err := HuffDecodeFast(state, htbl, unreadMarker)
 					if err != nil {
-						return false
+						if err != ErrHuffBadCode {
+							return false
+						}
+						sym = 0
 					}
 					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
 					s = sym
@@ -349,17 +390,23 @@ func DecodeMCUSequential(
 				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
 				sym, err := HuffDecodeFast(state, htbl, unreadMarker)
 				if err != nil {
-					return false
+					if err != ErrHuffBadCode {
+						return false
+					}
+					sym = 0
 				}
 				getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
 				s = sym
 			}
 
 			var r int
+			if s > 15 {
+				return false
+			}
 			if s != 0 {
 				if bitsLeft < s {
 					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-					if !fillBitBuffer(state, s, unreadMarker) {
+					if !fillBitBuffer(state, s, unreadMarker) || state.BitsLeft < s {
 						return false
 					}
 					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
@@ -370,12 +417,18 @@ func DecodeMCUSequential(
 			}
 
 			ci := mcuMembership[blkn]
+			if ci < 0 || ci >= len(saved.LastDCVal) {
+				return false
+			}
 			s += saved.LastDCVal[ci]
 			saved.LastDCVal[ci] = s
 			block[0] = domain.JCOEF(s)
 
 			// Section F.2.2.2: decode the AC coefficients
 			htbl = acTables[blkn]
+			if htbl == nil {
+				return false
+			}
 			for k := 1; k < domain.DCTSize2; k++ {
 				if bitsLeft >= HuffLookahead {
 					look := (getBuffer >> uint(bitsLeft-HuffLookahead)) & 0xFF
@@ -386,7 +439,10 @@ func DecodeMCUSequential(
 						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
 						sym, err := HuffDecodeFast(state, htbl, unreadMarker)
 						if err != nil {
-							return false
+							if err != ErrHuffBadCode {
+								return false
+							}
+							sym = 0
 						}
 						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
 						s = sym
@@ -395,7 +451,10 @@ func DecodeMCUSequential(
 					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
 					sym, err := HuffDecodeFast(state, htbl, unreadMarker)
 					if err != nil {
-						return false
+						if err != ErrHuffBadCode {
+							return false
+						}
+						sym = 0
 					}
 					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
 					s = sym
@@ -408,7 +467,7 @@ func DecodeMCUSequential(
 					k += r
 					if bitsLeft < s {
 						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-						if !fillBitBuffer(state, s, unreadMarker) {
+						if !fillBitBuffer(state, s, unreadMarker) || state.BitsLeft < s {
 							return false
 						}
 						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
@@ -460,9 +519,13 @@ func DecodeMCUDCFirst(
 	unreadMarker *byte,
 ) bool {
 	if restartInterval != 0 {
-		if *restartsToGo == 0 {
+		if restartsToGo == nil || *restartsToGo <= 0 {
 			return false
 		}
+	}
+	if Al < 0 || Al > 13 || blocksInMCU < 0 || blocksInMCU > len(blocks) ||
+		blocksInMCU > len(dcTables) || blocksInMCU > len(mcuMembership) {
+		return false
 	}
 
 	if !*insufficientData {
@@ -475,16 +538,25 @@ func DecodeMCUDCFirst(
 		for blkn := 0; blkn < blocksInMCU; blkn++ {
 			block := &blocks[blkn]
 			ci := mcuMembership[blkn]
-
-			s, err := HuffDecodeFast(state, dcTables[blkn], unreadMarker)
-			if err != nil {
+			if ci < 0 || ci >= len(saved.LastDCVal) || dcTables[blkn] == nil {
 				return false
 			}
 
+			s, err := HuffDecodeFast(state, dcTables[blkn], unreadMarker)
+			if err != nil {
+				if err != ErrHuffBadCode {
+					return false
+				}
+				s = 0
+			}
+
 			var r int
+			if s > 15 {
+				return false
+			}
 			if s != 0 {
 				if state.BitsLeft < s {
-					if !fillBitBuffer(state, s, unreadMarker) {
+					if !fillBitBuffer(state, s, unreadMarker) || state.BitsLeft < s {
 						return false
 					}
 				}
@@ -529,9 +601,12 @@ func DecodeMCUACFirst(
 	unreadMarker *byte,
 ) bool {
 	if restartInterval != 0 {
-		if *restartsToGo == 0 {
+		if restartsToGo == nil || *restartsToGo <= 0 {
 			return false
 		}
+	}
+	if Ss <= 0 || Se < Ss || Se >= domain.DCTSize2 || Al < 0 || Al > 13 || block == nil || acTable == nil {
+		return false
 	}
 
 	if !*insufficientData {
@@ -548,14 +623,17 @@ func DecodeMCUACFirst(
 			for k := Ss; k <= Se; k++ {
 				s, err := HuffDecodeFast(state, acTable, unreadMarker)
 				if err != nil {
-					return false
+					if err != ErrHuffBadCode {
+						return false
+					}
+					s = 0
 				}
 				r := s >> 4
 				s &= 15
 				if s != 0 {
 					k += r
 					if state.BitsLeft < s {
-						if !fillBitBuffer(state, s, unreadMarker) {
+						if !fillBitBuffer(state, s, unreadMarker) || state.BitsLeft < s {
 							return false
 						}
 					}
@@ -573,7 +651,7 @@ func DecodeMCUACFirst(
 						if r != 0 {
 							EOBRUN = 1 << uint(r)
 							if state.BitsLeft < r {
-								if !fillBitBuffer(state, r, unreadMarker) {
+								if !fillBitBuffer(state, r, unreadMarker) || state.BitsLeft < r {
 									return false
 								}
 							}
@@ -620,9 +698,12 @@ func DecodeMCUDCRefine(
 	unreadMarker *byte,
 ) bool {
 	if restartInterval != 0 {
-		if *restartsToGo == 0 {
+		if restartsToGo == nil || *restartsToGo <= 0 {
 			return false
 		}
+	}
+	if Al < 0 || Al > 13 || blocksInMCU < 0 || blocksInMCU > len(blocks) {
+		return false
 	}
 
 	getBuffer := permState.GetBuffer
@@ -634,7 +715,7 @@ func DecodeMCUDCRefine(
 
 	for blkn := 0; blkn < blocksInMCU; blkn++ {
 		if state.BitsLeft < 1 {
-			if !fillBitBuffer(state, 1, unreadMarker) {
+			if !fillBitBuffer(state, 1, unreadMarker) || state.BitsLeft < 1 {
 				return false
 			}
 		}
@@ -674,9 +755,12 @@ func DecodeMCUACRefine(
 	unreadMarker *byte,
 ) bool {
 	if restartInterval != 0 {
-		if *restartsToGo == 0 {
+		if restartsToGo == nil || *restartsToGo <= 0 {
 			return false
 		}
+	}
+	if Ss <= 0 || Se < Ss || Se >= domain.DCTSize2 || Al < 0 || Al > 13 || block == nil || acTable == nil {
+		return false
 	}
 
 	if !*insufficientData {
@@ -699,7 +783,10 @@ func DecodeMCUACRefine(
 				for k <= Se {
 					s, err := HuffDecodeFast(state, acTable, unreadMarker)
 					if err != nil {
-						return false
+						if err != ErrHuffBadCode {
+							return false
+						}
+						s = 0
 					}
 					r := s >> 4
 					s &= 15
@@ -708,7 +795,7 @@ func DecodeMCUACRefine(
 							// size should always be 1 for refinement
 						}
 						if state.BitsLeft < 1 {
-							if !fillBitBuffer(state, 1, unreadMarker) {
+							if !fillBitBuffer(state, 1, unreadMarker) || state.BitsLeft < 1 {
 								return false
 							}
 						}
@@ -727,7 +814,7 @@ func DecodeMCUACRefine(
 							EOBRUN = 1 << uint(r)
 							if r != 0 {
 								if state.BitsLeft < r {
-									if !fillBitBuffer(state, r, unreadMarker) {
+									if !fillBitBuffer(state, r, unreadMarker) || state.BitsLeft < r {
 										return false
 									}
 								}
@@ -749,7 +836,7 @@ func DecodeMCUACRefine(
 						thiscoef := block[domain.NaturalOrder[k]]
 						if thiscoef != 0 {
 							if state.BitsLeft < 1 {
-								if !fillBitBuffer(state, 1, unreadMarker) {
+								if !fillBitBuffer(state, 1, unreadMarker) || state.BitsLeft < 1 {
 									return false
 								}
 							}
@@ -778,7 +865,7 @@ func DecodeMCUACRefine(
 							break
 						}
 					}
-					if s != 0 {
+					if s != 0 && k <= Se && numNewNZ < len(newNZPos) {
 						pos := domain.NaturalOrder[k]
 						block[pos] = domain.JCOEF(s)
 						newNZPos[numNewNZ] = pos
@@ -796,7 +883,7 @@ func DecodeMCUACRefine(
 					thiscoef := block[domain.NaturalOrder[k]]
 					if thiscoef != 0 {
 						if state.BitsLeft < 1 {
-							if !fillBitBuffer(state, 1, unreadMarker) {
+							if !fillBitBuffer(state, 1, unreadMarker) || state.BitsLeft < 1 {
 								return false
 							}
 						}

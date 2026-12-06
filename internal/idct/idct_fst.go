@@ -21,16 +21,16 @@ const (
 	ifastPass1Bits = 2
 
 	// Pre-calculated constants for CONST_BITS = 8.
-	fstFix1_082392200 int32 = 277 // FIX(1.082392200)
-	fstFix1_414213562 int32 = 362 // FIX(1.414213562)
-	fstFix1_847759065 int32 = 473 // FIX(1.847759065)
-	fstFix2_613125930 int32 = 669 // FIX(2.613125930)
+	fstFix1_082392200 int64 = 277 // FIX(1.082392200)
+	fstFix1_414213562 int64 = 362 // FIX(1.414213562)
+	fstFix1_847759065 int64 = 473 // FIX(1.847759065)
+	fstFix2_613125930 int64 = 669 // FIX(2.613125930)
 )
 
-// ifastMultiply multiplies a DCTELEM variable by an INT32 constant,
+// ifastMultiply multiplies a DCTELEM variable by a constant,
 // and immediately descales to yield a result.
 // MULTIPLY(var,const) = DESCALE(var * const, CONST_BITS)
-func ifastMultiply(var_, const_ int32) int32 {
+func ifastMultiply(var_, const_ int64) int64 {
 	return (var_ * const_) >> ifastConstBits
 }
 
@@ -40,7 +40,7 @@ func ifastMultiply(var_, const_ int32) int32 {
 func IDCTIFastImpl(coefBlock []domain.JCOEF, quantptr *IFASTMultTable,
 	outputBuf []domain.BlockRow, outputCol int, rangeLimit *RangeLimitTable) {
 
-	var workspace [domain.DCTSize2]int32
+	var workspace [domain.DCTSize2]int64
 
 	// Pass 1: process columns from input, store into work array.
 	for ctr := 0; ctr < domain.DCTSize; ctr++ {
@@ -56,7 +56,7 @@ func IDCTIFastImpl(coefBlock []domain.JCOEF, quantptr *IFASTMultTable,
 			coefBlock[inptr+domain.DCTSize*6] == 0 &&
 			coefBlock[inptr+domain.DCTSize*7] == 0 {
 			// AC terms all zero
-			dcval := int32(coefBlock[inptr+domain.DCTSize*0]) * quantptr[domain.DCTSize*0+ctr]
+			dcval := int64(coefBlock[inptr+domain.DCTSize*0]) * int64(quantptr[domain.DCTSize*0+ctr])
 
 			workspace[wsptr+domain.DCTSize*0] = dcval
 			workspace[wsptr+domain.DCTSize*1] = dcval
@@ -70,10 +70,10 @@ func IDCTIFastImpl(coefBlock []domain.JCOEF, quantptr *IFASTMultTable,
 		}
 
 		// Even part
-		tmp0 := int32(coefBlock[inptr+domain.DCTSize*0]) * quantptr[domain.DCTSize*0+ctr]
-		tmp1 := int32(coefBlock[inptr+domain.DCTSize*2]) * quantptr[domain.DCTSize*2+ctr]
-		tmp2 := int32(coefBlock[inptr+domain.DCTSize*4]) * quantptr[domain.DCTSize*4+ctr]
-		tmp3 := int32(coefBlock[inptr+domain.DCTSize*6]) * quantptr[domain.DCTSize*6+ctr]
+		tmp0 := int64(coefBlock[inptr+domain.DCTSize*0]) * int64(quantptr[domain.DCTSize*0+ctr])
+		tmp1 := int64(coefBlock[inptr+domain.DCTSize*2]) * int64(quantptr[domain.DCTSize*2+ctr])
+		tmp2 := int64(coefBlock[inptr+domain.DCTSize*4]) * int64(quantptr[domain.DCTSize*4+ctr])
+		tmp3 := int64(coefBlock[inptr+domain.DCTSize*6]) * int64(quantptr[domain.DCTSize*6+ctr])
 
 		tmp10 := tmp0 + tmp2 // phase 3
 		tmp11 := tmp0 - tmp2
@@ -87,10 +87,10 @@ func IDCTIFastImpl(coefBlock []domain.JCOEF, quantptr *IFASTMultTable,
 		tmp2 = tmp11 - tmp12
 
 		// Odd part
-		tmp4 := int32(coefBlock[inptr+domain.DCTSize*1]) * quantptr[domain.DCTSize*1+ctr]
-		tmp5 := int32(coefBlock[inptr+domain.DCTSize*3]) * quantptr[domain.DCTSize*3+ctr]
-		tmp6 := int32(coefBlock[inptr+domain.DCTSize*5]) * quantptr[domain.DCTSize*5+ctr]
-		tmp7 := int32(coefBlock[inptr+domain.DCTSize*7]) * quantptr[domain.DCTSize*7+ctr]
+		tmp4 := int64(coefBlock[inptr+domain.DCTSize*1]) * int64(quantptr[domain.DCTSize*1+ctr])
+		tmp5 := int64(coefBlock[inptr+domain.DCTSize*3]) * int64(quantptr[domain.DCTSize*3+ctr])
+		tmp6 := int64(coefBlock[inptr+domain.DCTSize*5]) * int64(quantptr[domain.DCTSize*5+ctr])
+		tmp7 := int64(coefBlock[inptr+domain.DCTSize*7]) * int64(quantptr[domain.DCTSize*7+ctr])
 
 		z13 := tmp6 + tmp5 // phase 6
 		z10 := tmp6 - tmp5
@@ -123,7 +123,7 @@ func IDCTIFastImpl(coefBlock []domain.JCOEF, quantptr *IFASTMultTable,
 	// jidctfst.c, the range center and a rounding fudge factor are folded into
 	// the DC term so that the range_limit lookup also applies the level shift:
 	//   z5 = wsptr[0] + (RANGE_CENTER << (PASS1_BITS+3)) + (1 << (PASS1_BITS+2))
-	const bias = int32(domain.RangeCenter<<(ifastPass1Bits+3)) + int32(1<<(ifastPass1Bits+2))
+	const bias = int64(domain.RangeCenter<<(ifastPass1Bits+3)) + int64(1<<(ifastPass1Bits+2))
 	shift := uint(ifastPass1Bits + 3) // 5
 
 	for ctr := 0; ctr < domain.DCTSize; ctr++ {
@@ -138,7 +138,7 @@ func IDCTIFastImpl(coefBlock []domain.JCOEF, quantptr *IFASTMultTable,
 			workspace[wsptr+3] == 0 && workspace[wsptr+4] == 0 &&
 			workspace[wsptr+5] == 0 && workspace[wsptr+6] == 0 &&
 			workspace[wsptr+7] == 0 {
-			dcval := rangeLimitGet(rangeLimit, int(z5row>>shift))
+			dcval := rangeLimitGet64(rangeLimit, z5row>>shift)
 			outptr[outIdx+0] = dcval
 			outptr[outIdx+1] = dcval
 			outptr[outIdx+2] = dcval
@@ -181,13 +181,13 @@ func IDCTIFastImpl(coefBlock []domain.JCOEF, quantptr *IFASTMultTable,
 		rtmp4 := rtmp10 - rtmp5
 
 		// Final output stage: scale down by factor of 8 and range-limit.
-		outptr[outIdx+0] = rangeLimitGet(rangeLimit, int((rtmp0+rtmp7)>>shift))
-		outptr[outIdx+7] = rangeLimitGet(rangeLimit, int((rtmp0-rtmp7)>>shift))
-		outptr[outIdx+1] = rangeLimitGet(rangeLimit, int((rtmp1+rtmp6)>>shift))
-		outptr[outIdx+6] = rangeLimitGet(rangeLimit, int((rtmp1-rtmp6)>>shift))
-		outptr[outIdx+2] = rangeLimitGet(rangeLimit, int((rtmp2+rtmp5)>>shift))
-		outptr[outIdx+5] = rangeLimitGet(rangeLimit, int((rtmp2-rtmp5)>>shift))
-		outptr[outIdx+3] = rangeLimitGet(rangeLimit, int((rtmp3+rtmp4)>>shift))
-		outptr[outIdx+4] = rangeLimitGet(rangeLimit, int((rtmp3-rtmp4)>>shift))
+		outptr[outIdx+0] = rangeLimitGet64(rangeLimit, (rtmp0+rtmp7)>>shift)
+		outptr[outIdx+7] = rangeLimitGet64(rangeLimit, (rtmp0-rtmp7)>>shift)
+		outptr[outIdx+1] = rangeLimitGet64(rangeLimit, (rtmp1+rtmp6)>>shift)
+		outptr[outIdx+6] = rangeLimitGet64(rangeLimit, (rtmp1-rtmp6)>>shift)
+		outptr[outIdx+2] = rangeLimitGet64(rangeLimit, (rtmp2+rtmp5)>>shift)
+		outptr[outIdx+5] = rangeLimitGet64(rangeLimit, (rtmp2-rtmp5)>>shift)
+		outptr[outIdx+3] = rangeLimitGet64(rangeLimit, (rtmp3+rtmp4)>>shift)
+		outptr[outIdx+4] = rangeLimitGet64(rangeLimit, (rtmp3-rtmp4)>>shift)
 	}
 }

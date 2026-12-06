@@ -15,5 +15,8 @@ type HuffTable struct {
 
 // JDivRoundUp computes a/b rounded up to the next integer (b > 0, a >= 0).
 func JDivRoundUp(a, b int) int {
-	return (a + b - 1) / b
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	return (a-1)/b + 1
 }

@@ -37,23 +37,50 @@ func (d *Decoder) ReadScanlines(rows [][]byte) (int, error) {
 	}
 	if d.cropActive {
 		fullStride := d.dec.OutputWidth() * cfg.Components
-		if fullStride <= 0 {
+		if fullStride <= 0 || len(rows) == 0 {
 			return 0, nil
 		}
-		buf := make([]byte, len(rows)*fullStride)
-		fullRows := make([][]byte, len(rows))
+		remaining := cfg.Height - d.OutputScanline()
+		if remaining <= 0 {
+			return 0, nil
+		}
+		wantTotal := len(rows)
+		if wantTotal > remaining {
+			wantTotal = remaining
+		}
+		const maxCropBatch = 16
+		batchSize := wantTotal
+		if batchSize > maxCropBatch {
+			batchSize = maxCropBatch
+		}
+		if err := checkRasterMemoryBudget(d.opts.MaxMemoryBytes, d.dec.OutputWidth(), batchSize, cfg.PixelFormat, "crop scanline buffer"); err != nil {
+			return 0, err
+		}
+		buf := make([]byte, batchSize*fullStride)
+		fullRows := make([][]byte, batchSize)
 		for i := range fullRows {
 			fullRows[i] = buf[i*fullStride : (i+1)*fullStride]
 		}
-		n, err := d.dec.ReadScanlines(fullRows)
-		if err != nil {
-			return n, wrapDecodeError("read scanlines", err)
-		}
 		offset := d.cropX * cfg.Components
-		for i := 0; i < n; i++ {
-			copy(rows[i], fullRows[i][offset:offset+cfg.Stride])
+		totalRead := 0
+		for totalRead < wantTotal {
+			step := wantTotal - totalRead
+			if step > batchSize {
+				step = batchSize
+			}
+			n, err := d.dec.ReadScanlines(fullRows[:step])
+			for i := 0; i < n; i++ {
+				copy(rows[totalRead+i], fullRows[i][offset:offset+cfg.Stride])
+			}
+			totalRead += n
+			if err != nil {
+				return totalRead, wrapDecodeError("read scanlines", err)
+			}
+			if n == 0 {
+				break
+			}
 		}
-		return n, nil
+		return totalRead, nil
 	}
 	n, err := d.dec.ReadScanlines(rows)
 	if err != nil {
@@ -124,8 +151,9 @@ func (d *Decoder) SkipScanlines(numLines int) (int, error) {
 }
 
 // StartOutput starts one buffered-image output pass. It mirrors libjpeg's
-// jpeg_start_output at the facade level by replaying decoder-buffered raster or
-// raw component output.
+// jpeg_start_output at the facade level by replaying the completed
+// decoder-buffered raster or raw component output (intermediate partial
+// progressive passes are not reconstructed separately).
 func (d *Decoder) StartOutput(scanNumber int) (bool, error) {
 	if !d.opts.BufferedImage {
 		return false, fmt.Errorf("%w: StartOutput requires WithBufferedImage", ErrInvalidOption)
@@ -229,9 +257,15 @@ func (d *Decoder) reportProgress(counter, limit int) {
 }
 
 func (d *Decoder) readAndScaleStartedDecoder(base Config, width, height int) (*Raster, error) {
+	if base.PixelFormat == PixelFormatUnknown {
+		return nil, fmt.Errorf("%w: unsupported output pixel format %s", ErrUnsupported, base.PixelFormat)
+	}
+	if err := checkRasterMemoryBudget(d.opts.MaxMemoryBytes, base.Width, base.Height, base.PixelFormat, "buffered raster"); err != nil {
+		return nil, err
+	}
 	raster := NewRaster(base.Width, base.Height, base.PixelFormat)
 	if raster.Format == PixelFormatUnknown {
-		return nil, fmt.Errorf("%w: unsupported output pixel format %s", ErrUnsupported, base.PixelFormat)
+		return nil, fmt.Errorf("%w: raster dimensions %dx%d overflow", ErrMemoryLimit, base.Width, base.Height)
 	}
 	for y := 0; y < base.Height; y++ {
 		row := raster.Pix[y*raster.Stride : y*raster.Stride+raster.Stride]
@@ -247,6 +281,11 @@ func (d *Decoder) readAndScaleStartedDecoder(base Config, width, height int) (*R
 		return nil, wrapDecodeError("finish decompress", err)
 	}
 	d.internalDone = true
+	if width != base.Width || height != base.Height {
+		if err := checkRasterMemoryBudget(d.opts.MaxMemoryBytes, width, height, base.PixelFormat, "scaled raster"); err != nil {
+			return nil, err
+		}
+	}
 	scaled, err := scaleRasterNearest(raster, width, height)
 	if err != nil {
 		return nil, err

@@ -54,12 +54,36 @@ type gifWriter struct {
 	// Buffered rows (GIF writes all at once in finish)
 	rows   [][]byte
 	rowIdx int
+	err    error
+}
+
+func (g *gifWriter) write(p []byte) {
+	if g.err != nil {
+		return
+	}
+	if _, err := g.w.Write(p); err != nil {
+		g.err = fmt.Errorf("gif: writing output: %w", err)
+	}
+}
+
+func (g *gifWriter) writeLE16(v uint16) {
+	var buf [2]byte
+	buf[0] = byte(v & 0xFF)
+	buf[1] = byte(v >> 8)
+	g.write(buf[:])
 }
 
 // Start validates that the image can be represented as GIF and initializes state.
 func (g *gifWriter) Start(w io.Writer, info *ImageInfo) error {
+	if err := validateWriterStart(w, info, "gif"); err != nil {
+		return err
+	}
+	if info.Width > 65535 || info.Height > 65535 {
+		return fmt.Errorf("gif: image dimensions %dx%d exceed 65535", info.Width, info.Height)
+	}
 	g.w = w
 	g.info = info
+	g.err = nil
 
 	// GIF requires a color palette (indexed color). Grayscale is OK (1 channel).
 	if info.ColorSpace != ColorSpaceGrayscale && !colorSpaceCanWriteRGB(info.ColorSpace) {
@@ -69,6 +93,11 @@ func (g *gifWriter) Start(w io.Writer, info *ImageInfo) error {
 	// If color output is not quantized, GIF cannot represent it directly.
 	if colorSpaceCanWriteRGB(info.ColorSpace) && !info.QuantizeColors {
 		return fmt.Errorf("gif: color images require color quantization (use -colors N)")
+	}
+	if info.QuantizeColors {
+		if err := validateColormapForSpace(info.Colormap, info.ColorSpace, "gif"); err != nil {
+			return err
+		}
 	}
 
 	// Allocate row buffer
@@ -88,16 +117,25 @@ func (g *gifWriter) Start(w io.Writer, info *ImageInfo) error {
 
 // WriteScanline buffers one row of pixel data (palette indices).
 func (g *gifWriter) WriteScanline(line []byte) error {
+	if g.info == nil {
+		return fmt.Errorf("gif: writer not started")
+	}
 	if g.rowIdx >= g.info.Height {
 		return fmt.Errorf("gif: too many scanlines")
 	}
-	copy(g.rows[g.rowIdx], line)
+	if len(line) < g.info.Width {
+		return fmt.Errorf("gif: scanline has %d bytes, want at least %d", len(line), g.info.Width)
+	}
+	copy(g.rows[g.rowIdx], line[:g.info.Width])
 	g.rowIdx++
 	return nil
 }
 
 // Finish writes the complete GIF file: header, color table, image data, trailer.
 func (g *gifWriter) Finish() error {
+	if g.info == nil {
+		return fmt.Errorf("gif: writer not started")
+	}
 	// Determine color count and palette
 	numColors := 256
 	if g.info.QuantizeColors && g.info.Colormap != nil && g.info.Colormap.NumColors > 0 {
@@ -119,28 +157,36 @@ func (g *gifWriter) Finish() error {
 	}
 
 	// --- GIF Header ---
-	g.w.Write([]byte("GIF87a"))
+	g.write([]byte("GIF87a"))
 
 	// Logical Screen Descriptor
-	writeLE16(g.w, uint16(g.info.Width))
-	writeLE16(g.w, uint16(g.info.Height))
+	g.writeLE16(uint16(g.info.Width))
+	g.writeLE16(uint16(g.info.Height))
 	flagByte := byte(0x80)                    // global color table present
 	flagByte |= byte((bitsPerPixel - 1) << 4) // color resolution
 	flagByte |= byte(bitsPerPixel - 1)        // size of global color table
-	g.w.Write([]byte{flagByte, 0, 0})         // flag, bg color, aspect ratio
+	g.write([]byte{flagByte, 0, 0})           // flag, bg color, aspect ratio
+
+	var paletteMap *Colormap
+	if g.info.QuantizeColors && g.info.Colormap != nil {
+		if colorSpaceCanWriteRGB(g.info.ColorSpace) {
+			paletteMap = rgbColormap(g.info.Colormap, g.info.ColorSpace, g.info.InvertedCMYK)
+		} else {
+			paletteMap = g.info.Colormap
+		}
+	}
 
 	// Global Color Table
-	for i := 0; i < colorMapSize; i++ {
+	for i := 0; i < colorMapSize && g.err == nil; i++ {
 		var r, gv, b byte
 		if i < numColors {
-			if g.info.QuantizeColors && g.info.Colormap != nil {
-				cm := rgbColormap(g.info.Colormap, g.info.ColorSpace)
-				if colorSpaceCanWriteRGB(g.info.ColorSpace) && len(cm.Maps) >= 3 {
-					r = cm.Maps[0][i]
-					gv = cm.Maps[1][i]
-					b = cm.Maps[2][i]
-				} else if len(cm.Maps) >= 1 {
-					v := cm.Maps[0][i]
+			if paletteMap != nil {
+				if colorSpaceCanWriteRGB(g.info.ColorSpace) && len(paletteMap.Maps) >= 3 && i < len(paletteMap.Maps[0]) {
+					r = paletteMap.Maps[0][i]
+					gv = paletteMap.Maps[1][i]
+					b = paletteMap.Maps[2][i]
+				} else if len(paletteMap.Maps) >= 1 && i < len(paletteMap.Maps[0]) {
+					v := paletteMap.Maps[0][i]
 					r, gv, b = v, v, v
 				}
 			} else {
@@ -152,24 +198,24 @@ func (g *gifWriter) Finish() error {
 			// Fill remaining entries with gray
 			r, gv, b = 128, 128, 128
 		}
-		g.w.Write([]byte{r, gv, b})
+		g.write([]byte{r, gv, b})
 	}
 
 	// Image Descriptor
-	g.w.Write([]byte{','}) // separator
-	writeLE16(g.w, 0)      // left
-	writeLE16(g.w, 0)      // top
-	writeLE16(g.w, uint16(g.info.Width))
-	writeLE16(g.w, uint16(g.info.Height))
-	g.w.Write([]byte{0x00}) // not interlaced, no local color map
+	g.write([]byte{','}) // separator
+	g.writeLE16(0)       // left
+	g.writeLE16(0)       // top
+	g.writeLE16(uint16(g.info.Width))
+	g.writeLE16(uint16(g.info.Height))
+	g.write([]byte{0x00}) // not interlaced, no local color map
 
 	// Initial code size byte
-	g.w.Write([]byte{byte(initCodeSize)})
+	g.write([]byte{byte(initCodeSize)})
 
 	// Initialize LZW compression and write image data
 	g.compressInit(initCodeSize + 1)
-	for row := 0; row < g.info.Height; row++ {
-		for col := 0; col < g.info.Width; col++ {
+	for row := 0; row < g.info.Height && g.err == nil; row++ {
+		for col := 0; col < g.info.Width && g.err == nil; col++ {
 			if g.uncompressed {
 				g.writeUncompressedByte(g.rows[row][col])
 			} else {
@@ -180,11 +226,14 @@ func (g *gifWriter) Finish() error {
 	g.compressTerm()
 
 	// Block terminator
-	g.w.Write([]byte{0})
+	g.write([]byte{0})
 
 	// GIF trailer
-	g.w.Write([]byte{';'})
+	g.write([]byte{';'})
 
+	if g.err != nil {
+		return g.err
+	}
 	if flusher, ok := g.w.(interface{ Flush() error }); ok {
 		return flusher.Flush()
 	}
@@ -351,15 +400,7 @@ func (g *gifWriter) charOut(c byte) {
 func (g *gifWriter) flushPacket() {
 	if g.bytesInPkt > 0 {
 		g.packetBuf[0] = byte(g.bytesInPkt)
-		g.w.Write(g.packetBuf[:g.bytesInPkt+1])
+		g.write(g.packetBuf[:g.bytesInPkt+1])
 		g.bytesInPkt = 0
 	}
-}
-
-// writeLE16 writes a 16-bit value in little-endian order.
-func writeLE16(w io.Writer, v uint16) {
-	var buf [2]byte
-	buf[0] = byte(v & 0xFF)
-	buf[1] = byte(v >> 8)
-	w.Write(buf[:])
 }

@@ -137,13 +137,13 @@ func IDCTFloatImpl(coefBlock []domain.JCOEF, quantptr *FloatMultTable,
 		ftmp4 := ftmp10 - ftmp5
 
 		// Final output stage: float->int conversion and range-limit
-		outptr[outIdx+0] = rangeLimitGet(rangeLimit, int(ftmp0+ftmp7))
-		outptr[outIdx+7] = rangeLimitGet(rangeLimit, int(ftmp0-ftmp7))
-		outptr[outIdx+1] = rangeLimitGet(rangeLimit, int(ftmp1+ftmp6))
-		outptr[outIdx+6] = rangeLimitGet(rangeLimit, int(ftmp1-ftmp6))
-		outptr[outIdx+2] = rangeLimitGet(rangeLimit, int(ftmp2+ftmp5))
-		outptr[outIdx+5] = rangeLimitGet(rangeLimit, int(ftmp2-ftmp5))
-		outptr[outIdx+3] = rangeLimitGet(rangeLimit, int(ftmp3+ftmp4))
-		outptr[outIdx+4] = rangeLimitGet(rangeLimit, int(ftmp3-ftmp4))
+		outptr[outIdx+0] = rangeLimitFloat(rangeLimit, ftmp0+ftmp7)
+		outptr[outIdx+7] = rangeLimitFloat(rangeLimit, ftmp0-ftmp7)
+		outptr[outIdx+1] = rangeLimitFloat(rangeLimit, ftmp1+ftmp6)
+		outptr[outIdx+6] = rangeLimitFloat(rangeLimit, ftmp1-ftmp6)
+		outptr[outIdx+2] = rangeLimitFloat(rangeLimit, ftmp2+ftmp5)
+		outptr[outIdx+5] = rangeLimitFloat(rangeLimit, ftmp2-ftmp5)
+		outptr[outIdx+3] = rangeLimitFloat(rangeLimit, ftmp3+ftmp4)
+		outptr[outIdx+4] = rangeLimitFloat(rangeLimit, ftmp3-ftmp4)
 	}
 }

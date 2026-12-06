@@ -62,13 +62,15 @@ func TestRGBLumaTables(t *testing.T) {
 func TestTableSelection(t *testing.T) {
 	type spaces = struct{ jpeg, out domain.ColorSpace }
 	wantYCC := map[spaces]bool{
-		{domain.CSYCbCr, domain.CSRGB}: true,
-		{domain.CSBGYCC, domain.CSRGB}: true,
-		{domain.CSYCCK, domain.CSCMYK}: true,
+		{domain.CSYCbCr, domain.CSRGB}:      true,
+		{domain.CSBGYCC, domain.CSRGB}:      true,
+		{domain.CSYCCK, domain.CSCMYK}:      true,
+		{domain.CSYCCK, domain.CSRGB}:       true,
+		{domain.CSYCCK, domain.CSGrayScale}: true,
 	}
 	wantLuma := map[spaces]bool{
-		{domain.CSRGB, domain.CSGrayScale}: true,
-		{domain.CSCMYK, domain.CSYCCK}:     true,
+		{domain.CSRGB, domain.CSGrayScale}:   true,
+		{domain.CSBGRGB, domain.CSGrayScale}: true,
 	}
 	all := []domain.ColorSpace{domain.CSUnknown, domain.CSGrayScale, domain.CSRGB, domain.CSYCbCr, domain.CSCMYK, domain.CSYCCK, domain.CSBGRGB, domain.CSBGYCC}
 	for _, j := range all {

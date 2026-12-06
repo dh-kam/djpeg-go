@@ -8,11 +8,19 @@ import (
 
 // FuzzFullDecode tests that full JPEG decoding does not panic on arbitrary input.
 func FuzzFullDecode(f *testing.F) {
-	// Seed with real JPEG files
+	// Seed with diverse real JPEG files (baseline, progressive, arithmetic, BG-YCC, CMYK, restart, subsampling).
 	seeds := []string{
 		testFixture("test_gray.jpg"),
 		testFixture("test_color.jpg"),
 		testFixture("test_420.jpg"),
+		testFixture("behavior/prog_420.jpg"),
+		testFixture("behavior/arith_420.jpg"),
+		testFixture("behavior/arith_prog_420.jpg"),
+		testFixture("behavior/bgycc_420.jpg"),
+		testFixture("behavior/cmyk_pillow.jpg"),
+		testFixture("behavior/restart_420_r3.jpg"),
+		testFixture("behavior/base_411.jpg"),
+		testFixture("behavior/rgb_components.jpg"),
 	}
 	for _, path := range seeds {
 		data, err := os.ReadFile(path)
@@ -31,19 +39,27 @@ func FuzzFullDecode(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		dec := New(bytes.NewReader(data))
+		_ = dec.SetMaxMemory(1 << 20)
 
 		// ReadHeader should not panic
-		_, _, _, _, _ = dec.ReadHeader()
+		if _, _, _, _, err := dec.ReadHeader(); err != nil {
+			return
+		}
 
 		// StartDecompress should not panic
-		_ = dec.StartDecompress()
+		if err := dec.StartDecompress(); err != nil {
+			return
+		}
 
-		// Try to read scanlines
-		scanline := make([]byte, 4096)
-		for i := 0; i < 100; i++ {
-			n, _ := dec.ReadScanlines([][]byte{scanline})
-			if n == 0 {
-				break
+		// Read scanlines with an appropriately sized row buffer.
+		stride := dec.OutputWidth() * dec.OutputComponents()
+		if stride > 0 && stride <= 1<<20 {
+			scanline := make([]byte, stride)
+			for i := 0; i < 64 && dec.OutputScanline() < dec.OutputHeight(); i++ {
+				n, err := dec.ReadScanlines([][]byte{scanline})
+				if err != nil || n == 0 {
+					break
+				}
 			}
 		}
 
@@ -62,7 +78,14 @@ func FuzzDecodeToRGB(f *testing.F) {
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		// Should not panic
+		dec := New(bytes.NewReader(data))
+		_ = dec.SetMaxMemory(1 << 20)
+		if _, _, _, _, err := dec.ReadHeader(); err != nil {
+			return
+		}
+		if dec.ImageWidth()*dec.ImageHeight() > 1<<18 {
+			return
+		}
 		_, _, _, _, _ = DecodeToRGB(bytes.NewReader(data))
 	})
 }
@@ -186,9 +209,9 @@ func TestDecoderProgressiveHeader(t *testing.T) {
 	buf.WriteByte(0x01)
 	buf.WriteByte(0x01)
 	buf.WriteByte(0x00)
-	buf.WriteByte(0x00)
-	buf.WriteByte(0x3F)
-	buf.WriteByte(0x00)
+	buf.WriteByte(0x00) // Ss = 0 (DC scan)
+	buf.WriteByte(0x00) // Se = 0 (required for progressive DC scan)
+	buf.WriteByte(0x00) // Ah = 0, Al = 0
 	buf.Write([]byte{0x00, 0x00})
 	buf.Write([]byte{0xFF, 0xD9})
 

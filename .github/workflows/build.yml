@@ -63,4 +63,4 @@ jobs:
           cache: true
 
       - name: Test with -race
-        run: go test -race -count=1 . ./codec ./internal/decoder ./internal/entropy ./internal/render
+        run: go test -race -count=1 ./...

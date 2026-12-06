@@ -32,40 +32,125 @@ const (
 	fix16_3_141271809 int64 = 25733
 )
 
-// IDCTScaledISlowImpl performs a generic ISLOW dequantization plus scaled
-// inverse DCT for block sizes that do not yet have a dedicated IJG kernel.
+// scaledCosBasis[n][out][k] holds c_k * cos((2*out+1)*k*pi / (2*n)) for n=1..16.
+var scaledCosBasis [17][16][domain.DCTSize]float64
+
+func init() {
+	const invSqrt2 = 0.7071067811865476
+	for n := 1; n <= 16; n++ {
+		denom := 2 * float64(n)
+		maxFreq := n
+		if maxFreq > domain.DCTSize {
+			maxFreq = domain.DCTSize
+		}
+		for out := 0; out < n; out++ {
+			for k := 0; k < maxFreq; k++ {
+				ck := 1.0
+				if k == 0 {
+					ck = invSqrt2
+				}
+				scaledCosBasis[n][out][k] = ck * math.Cos(float64(2*out+1)*float64(k)*math.Pi/denom)
+			}
+		}
+	}
+}
+
+// IDCTScaledISlowImpl performs separable ISLOW dequantization plus scaled
+// inverse DCT for block sizes that do not have a dedicated IJG kernel.
+// Frequencies above min(8, outputDim) are truncated per the JPEG scaled IDCT
+// definition so downscaled transforms do not alias high AC frequencies.
 func IDCTScaledISlowImpl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable, outputBuf []domain.BlockRow, outputCol, outputRows, outputCols int, rangeLimit *RangeLimitTable) {
 	if outputRows <= 0 || outputCols <= 0 {
 		return
 	}
-	var dequant [domain.DCTSize2]float64
-	for i := 0; i < domain.DCTSize2; i++ {
-		dequant[i] = float64(coefBlock[i]) * float64(quantptr[i])
+	maxV := outputRows
+	if maxV > domain.DCTSize {
+		maxV = domain.DCTSize
+	}
+	maxU := outputCols
+	if maxU > domain.DCTSize {
+		maxU = domain.DCTSize
 	}
 
+	var dequant [domain.DCTSize2]float64
+	for v := 0; v < maxV; v++ {
+		base := v * domain.DCTSize
+		for u := 0; u < maxU; u++ {
+			dequant[base+u] = float64(coefBlock[base+u]) * float64(quantptr[base+u])
+		}
+	}
+
+	if outputRows <= 16 && outputCols <= 16 {
+		basisY := &scaledCosBasis[outputRows]
+		basisX := &scaledCosBasis[outputCols]
+
+		// Pass 1: 1D vertical transform over columns u = 0..maxU-1.
+		var colOut [16][domain.DCTSize]float64
+		for outY := 0; outY < outputRows; outY++ {
+			by := &basisY[outY]
+			for u := 0; u < maxU; u++ {
+				sum := 0.0
+				for v := 0; v < maxV; v++ {
+					sum += dequant[v*domain.DCTSize+u] * by[v]
+				}
+				colOut[outY][u] = sum
+			}
+		}
+
+		// Pass 2: 1D horizontal transform over rows outY = 0..outputRows-1.
+		for outY := 0; outY < outputRows; outY++ {
+			outptr := outputBuf[outY]
+			row := &colOut[outY]
+			for outX := 0; outX < outputCols; outX++ {
+				bx := &basisX[outX]
+				sum := 0.0
+				for u := 0; u < maxU; u++ {
+					sum += row[u] * bx[u]
+				}
+				outptr[outputCol+outX] = rangeLimitFloat(rangeLimit, math.Round(sum/4)+float64(domain.RangeCenter))
+			}
+		}
+		return
+	}
+
+	// Fallback for non-standard output sizes > 16.
 	const invSqrt2 = 0.7071067811865476
 	rowDenom := 2 * float64(outputRows)
 	colDenom := 2 * float64(outputCols)
+	basisX := make([][domain.DCTSize]float64, outputCols)
+	for outX := 0; outX < outputCols; outX++ {
+		for u := 0; u < maxU; u++ {
+			cu := 1.0
+			if u == 0 {
+				cu = invSqrt2
+			}
+			basisX[outX][u] = cu * math.Cos(float64(2*outX+1)*float64(u)*math.Pi/colDenom)
+		}
+	}
+	var row [domain.DCTSize]float64
 	for outY := 0; outY < outputRows; outY++ {
+		var by [domain.DCTSize]float64
+		for v := 0; v < maxV; v++ {
+			cv := 1.0
+			if v == 0 {
+				cv = invSqrt2
+			}
+			by[v] = cv * math.Cos(float64(2*outY+1)*float64(v)*math.Pi/rowDenom)
+		}
+		for u := 0; u < maxU; u++ {
+			sum := 0.0
+			for v := 0; v < maxV; v++ {
+				sum += dequant[v*domain.DCTSize+u] * by[v]
+			}
+			row[u] = sum
+		}
 		outptr := outputBuf[outY]
 		for outX := 0; outX < outputCols; outX++ {
 			sum := 0.0
-			for v := 0; v < domain.DCTSize; v++ {
-				cv := 1.0
-				if v == 0 {
-					cv = invSqrt2
-				}
-				cosY := math.Cos(float64(2*outY+1) * float64(v) * math.Pi / rowDenom)
-				for u := 0; u < domain.DCTSize; u++ {
-					cu := 1.0
-					if u == 0 {
-						cu = invSqrt2
-					}
-					cosX := math.Cos(float64(2*outX+1) * float64(u) * math.Pi / colDenom)
-					sum += cu * cv * dequant[v*domain.DCTSize+u] * cosX * cosY
-				}
+			for u := 0; u < maxU; u++ {
+				sum += row[u] * basisX[outX][u]
 			}
-			outptr[outputCol+outX] = rangeLimitGet(rangeLimit, int(math.Round(sum/4))+domain.RangeCenter)
+			outptr[outputCol+outX] = rangeLimitFloat(rangeLimit, math.Round(sum/4)+float64(domain.RangeCenter))
 		}
 	}
 }
@@ -169,8 +254,6 @@ func IDCT16x16Impl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable, outputBuf
 		workspace[wsptr+8*8] = (tmp27 - tmp13) >> pass1Shift
 	}
 
-	rl := (*[5 * 256]domain.JSAMPLE)(rangeLimit)
-
 	for ctr := 0; ctr < 16; ctr++ {
 		wsptr := ctr * 8
 		outptr := outputBuf[ctr]
@@ -245,21 +328,21 @@ func IDCT16x16Impl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable, outputBuf
 		tmp10 += z2
 		tmp11 += z2
 
-		outptr[outIdx+0] = rl[((tmp20+tmp0)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+15] = rl[((tmp20-tmp0)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+1] = rl[((tmp21+tmp1)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+14] = rl[((tmp21-tmp1)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+2] = rl[((tmp22+tmp2)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+13] = rl[((tmp22-tmp2)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+3] = rl[((tmp23+tmp3)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+12] = rl[((tmp23-tmp3)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+4] = rl[((tmp24+tmp10)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+11] = rl[((tmp24-tmp10)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+5] = rl[((tmp25+tmp11)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+10] = rl[((tmp25-tmp11)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+6] = rl[((tmp26+tmp12)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+9] = rl[((tmp26-tmp12)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+7] = rl[((tmp27+tmp13)>>pass2Shift)&domain.RangeMask]
-		outptr[outIdx+8] = rl[((tmp27-tmp13)>>pass2Shift)&domain.RangeMask]
+		outptr[outIdx+0] = rangeLimitGet64(rangeLimit, (tmp20+tmp0)>>pass2Shift)
+		outptr[outIdx+15] = rangeLimitGet64(rangeLimit, (tmp20-tmp0)>>pass2Shift)
+		outptr[outIdx+1] = rangeLimitGet64(rangeLimit, (tmp21+tmp1)>>pass2Shift)
+		outptr[outIdx+14] = rangeLimitGet64(rangeLimit, (tmp21-tmp1)>>pass2Shift)
+		outptr[outIdx+2] = rangeLimitGet64(rangeLimit, (tmp22+tmp2)>>pass2Shift)
+		outptr[outIdx+13] = rangeLimitGet64(rangeLimit, (tmp22-tmp2)>>pass2Shift)
+		outptr[outIdx+3] = rangeLimitGet64(rangeLimit, (tmp23+tmp3)>>pass2Shift)
+		outptr[outIdx+12] = rangeLimitGet64(rangeLimit, (tmp23-tmp3)>>pass2Shift)
+		outptr[outIdx+4] = rangeLimitGet64(rangeLimit, (tmp24+tmp10)>>pass2Shift)
+		outptr[outIdx+11] = rangeLimitGet64(rangeLimit, (tmp24-tmp10)>>pass2Shift)
+		outptr[outIdx+5] = rangeLimitGet64(rangeLimit, (tmp25+tmp11)>>pass2Shift)
+		outptr[outIdx+10] = rangeLimitGet64(rangeLimit, (tmp25-tmp11)>>pass2Shift)
+		outptr[outIdx+6] = rangeLimitGet64(rangeLimit, (tmp26+tmp12)>>pass2Shift)
+		outptr[outIdx+9] = rangeLimitGet64(rangeLimit, (tmp26-tmp12)>>pass2Shift)
+		outptr[outIdx+7] = rangeLimitGet64(rangeLimit, (tmp27+tmp13)>>pass2Shift)
+		outptr[outIdx+8] = rangeLimitGet64(rangeLimit, (tmp27-tmp13)>>pass2Shift)
 	}
 }

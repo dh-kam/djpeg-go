@@ -58,7 +58,7 @@ func CalcOutputDimensions(d *Decompressor) {
 		d.OutColorComponents = domain.RGBPixelSize
 	default:
 		i := 0
-		for ci := 0; ci < d.NumComponents; ci++ {
+		for ci := 0; ci < d.NumComponents && ci < len(d.CompInfo); ci++ {
 			if d.CompInfo[ci].ComponentNeeded {
 				i++
 			}
@@ -168,7 +168,11 @@ func defaultDecompressParms(d *Decompressor) {
 		} else {
 			d.JPEGColorSpace = domain.CSYCbCr
 		}
-		d.OutColorSpace = domain.CSRGB
+		if out, ok := domain.DefaultOutputColorSpace(d.JPEGColorSpace); ok {
+			d.OutColorSpace = out
+		} else {
+			d.OutColorSpace = domain.CSRGB
+		}
 
 	case 4:
 		cid0 := d.CompInfo[0].ComponentID

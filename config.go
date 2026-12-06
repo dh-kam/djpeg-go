@@ -103,6 +103,9 @@ func configFromHeader(width, height, inputComponents int, inputCS domain.ColorSp
 	if inputComponents == 1 || inputCS == domain.CSGrayScale {
 		pixelFormat = PixelFormatGray8
 		outputColorSpace = ColorSpaceGray
+	} else if inputCS == domain.CSBGRGB {
+		pixelFormat = PixelFormatRGB24
+		outputColorSpace = ColorSpaceBigGamutRGB
 	} else if inputComponents == 4 || inputCS == domain.CSCMYK || inputCS == domain.CSYCCK {
 		pixelFormat = PixelFormatCMYK32
 		outputColorSpace = ColorSpaceCMYK
@@ -173,5 +176,26 @@ func colorSpaceFromMarker(cs domain.ColorSpace) ColorSpace {
 		return ColorSpaceBigGamutYCbCr
 	default:
 		return ColorSpaceUnknown
+	}
+}
+
+func markerColorSpace(cs ColorSpace) domain.ColorSpace {
+	switch cs {
+	case ColorSpaceGray:
+		return domain.CSGrayScale
+	case ColorSpaceRGB:
+		return domain.CSRGB
+	case ColorSpaceYCbCr:
+		return domain.CSYCbCr
+	case ColorSpaceCMYK:
+		return domain.CSCMYK
+	case ColorSpaceYCCK:
+		return domain.CSYCCK
+	case ColorSpaceBigGamutRGB:
+		return domain.CSBGRGB
+	case ColorSpaceBigGamutYCbCr:
+		return domain.CSBGYCC
+	default:
+		return domain.CSUnknown
 	}
 }

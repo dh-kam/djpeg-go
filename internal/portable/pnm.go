@@ -88,7 +88,15 @@ func (r *pnmReader) token() (string, error) {
 
 // RawRasterFromBytes wraps tightly packed samples in a Raster.
 func RawRasterFromBytes(data []byte, w, h int, format djpeg.PixelFormat) (*djpeg.Raster, error) {
-	need := w * h * format.Channels()
+	ch := format.Channels()
+	if w <= 0 || h <= 0 || ch <= 0 {
+		return nil, fmt.Errorf("portable: invalid raw %s dimensions %dx%d", format, w, h)
+	}
+	maxInt := int(^uint(0) >> 1)
+	if w > maxInt/ch || h > maxInt/(w*ch) {
+		return nil, fmt.Errorf("portable: raw %s dimensions %dx%d overflow", format, w, h)
+	}
+	need := w * h * ch
 	if len(data) < need {
 		return nil, fmt.Errorf("portable: truncated raw %s data: have %d bytes, need %d", format, len(data), need)
 	}

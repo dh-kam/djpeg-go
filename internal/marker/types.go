@@ -8,6 +8,13 @@ import (
 	"io"
 )
 
+// Limits for defensive marker and scan parsing.
+const (
+	MaxScansInStream    = 1024
+	MaxSavedMarkers     = 1024
+	MaxSavedMarkerBytes = 16 << 20
+)
+
 // JPEG marker codes.
 const (
 	M_SOF0  = 0xC0
@@ -207,6 +214,12 @@ type Decompressor struct {
 	CCIR601Sampling  bool
 
 	MarkerList *SavedMarker
+	markerTail *SavedMarker
+
+	// Optional memory cap for saved markers (0 uses MaxSavedMarkerBytes).
+	MaxMarkerBytes int64
+	savedMarkers   int
+	savedBytes     int64
 
 	// Computed during startup
 	MaxHSampFactor    int
@@ -270,8 +283,8 @@ var (
 	ErrBadComponentID    = errors.New("jpeg: bad component ID in SOS")
 	ErrSOFUnsupported    = errors.New("jpeg: unsupported SOF marker type")
 	ErrUnknownMarker     = errors.New("jpeg: unknown marker")
-	ErrSOFBeforeSOS      = errors.New("jpeg: SOF encountered before SOS")
-	ErrSOFBeforeLSE      = errors.New("jpeg: SOF encountered before LSE")
+	ErrSOFBeforeSOS      = errors.New("jpeg: SOS encountered before SOF")
+	ErrSOFBeforeLSE      = errors.New("jpeg: LSE encountered before SOF")
 	ErrImageTooBig       = errors.New("jpeg: image too large")
 	ErrBadMCUSize        = errors.New("jpeg: MCU size too large")
 	ErrComponentCount    = errors.New("jpeg: too many components")
@@ -288,4 +301,7 @@ var (
 	ErrSuspension        = errors.New("jpeg: data source suspension")
 	ErrDACIndex          = errors.New("jpeg: bogus DAC index")
 	ErrDACValue          = errors.New("jpeg: bogus DAC value")
+	ErrTooManyScans      = errors.New("jpeg: too many scans in JPEG stream")
+	ErrMarkerLimit       = errors.New("jpeg: saved marker memory limit exceeded")
+	ErrInvalidPrecision  = errors.New("jpeg: invalid data precision")
 )

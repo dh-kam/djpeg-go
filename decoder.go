@@ -37,14 +37,28 @@ func NewDecoder(r io.Reader, opts ...Option) *Decoder {
 }
 
 func newDecoderWithOptions(r io.Reader, opts Options) *Decoder {
+	var eng engine
+	if r != nil {
+		eng = newEngine(r)
+	}
 	return &Decoder{
-		dec:  newEngine(r),
+		dec:  eng,
 		opts: opts,
 	}
 }
 
+func (d *Decoder) ensureEngine() error {
+	if d == nil || d.dec == nil {
+		return fmt.Errorf("%w: decoder has no source reader", ErrInvalidOption)
+	}
+	return nil
+}
+
 // ReadHeader reads JPEG metadata.
 func (d *Decoder) ReadHeader() (Config, error) {
+	if err := d.ensureEngine(); err != nil {
+		return Config{}, err
+	}
 	if err := d.applyOptions(); err != nil {
 		return Config{}, err
 	}
@@ -72,6 +86,9 @@ func (d *Decoder) ReadHeader() (Config, error) {
 
 // ReadHeaderRequireImage reads JPEG metadata using libjpeg's require_image flag.
 func (d *Decoder) ReadHeaderRequireImage(requireImage bool) (Config, HeaderStatus, error) {
+	if err := d.ensureEngine(); err != nil {
+		return Config{}, HeaderSuspended, err
+	}
 	if err := d.applyOptions(); err != nil {
 		return Config{}, HeaderSuspended, err
 	}
@@ -92,6 +109,9 @@ func (d *Decoder) ReadHeaderRequireImage(requireImage bool) (Config, HeaderStatu
 
 // ConsumeInput advances JPEG input processing using libjpeg-style return codes.
 func (d *Decoder) ConsumeInput() (InputStatus, error) {
+	if err := d.ensureEngine(); err != nil {
+		return InputSuspended, err
+	}
 	if err := d.applyOptions(); err != nil {
 		return InputSuspended, err
 	}
@@ -113,6 +133,12 @@ func (d *Decoder) ConsumeInput() (InputStatus, error) {
 
 // Start starts decompression and prepares output scanlines.
 func (d *Decoder) Start() error {
+	if err := d.ensureEngine(); err != nil {
+		return err
+	}
+	if d.started || d.internalDone {
+		return fmt.Errorf("%w: StartDecompress has already been called", ErrInvalidOption)
+	}
 	if d.header.Width == 0 || d.header.Height == 0 {
 		if _, err := d.ReadHeader(); err != nil {
 			return err
@@ -128,7 +154,22 @@ func (d *Decoder) startInternal() error {
 	if err := d.dec.StartDecompress(); err != nil {
 		return wrapDecodeError("start decompress", err)
 	}
-	d.started = true
+	cleanup := true
+	defer func() {
+		if cleanup {
+			d.dec.Abort()
+			d.started = false
+			d.outputPass = false
+			d.scaled = nil
+			d.scaledNextRow = 0
+			d.rawBufferedRows = nil
+			d.rawBufferedAll = nil
+			d.rawBufferedNext = 0
+			d.quantSource = nil
+			d.palette = nil
+		}
+	}()
+
 	d.outputPass = !d.opts.BufferedImage
 	d.inputScan = d.dec.InputScanNumber()
 	if d.inputScan <= 0 {
@@ -207,6 +248,8 @@ func (d *Decoder) startInternal() error {
 		d.inputComplete = true
 		d.output.InputComplete = true
 	}
+	d.started = true
+	cleanup = false
 	return nil
 }
 
@@ -217,6 +260,12 @@ func (d *Decoder) StartDecompress() error {
 
 // CalcOutputDimensions computes output dimensions without starting output.
 func (d *Decoder) CalcOutputDimensions() (Config, error) {
+	if err := d.ensureEngine(); err != nil {
+		return Config{}, err
+	}
+	if d.started || d.internalDone {
+		return d.output, nil
+	}
 	if d.header.Width == 0 || d.header.Height == 0 {
 		if _, err := d.ReadHeader(); err != nil {
 			return Config{}, err
@@ -250,22 +299,37 @@ func (d *Decoder) CalcOutputDimensions() (Config, error) {
 
 // Finish completes decompression.
 func (d *Decoder) Finish() error {
+	if err := d.ensureEngine(); err != nil {
+		return err
+	}
 	if d.opts.BufferedImage && d.outputPass {
 		return fmt.Errorf("%w: FinishOutput must be called before FinishDecompress", ErrInvalidOption)
 	}
 	if d.internalDone {
+		d.releaseFacadeBuffers()
 		return nil
 	}
-	if d.dec.IsProgressive() && d.dec.InputComplete() {
+	if (d.dec.IsProgressive() || d.dec.HasMultipleScans()) && d.dec.InputComplete() {
 		d.dec.ReleaseDecodeBuffers()
 		d.internalDone = true
+		d.releaseFacadeBuffers()
 		return nil
 	}
 	if err := d.dec.FinishDecompress(); err != nil {
 		return wrapDecodeError("finish decompress", err)
 	}
 	d.internalDone = true
+	d.releaseFacadeBuffers()
 	return nil
+}
+
+func (d *Decoder) releaseFacadeBuffers() {
+	d.scaled = nil
+	d.scaledNextRow = 0
+	d.quantSource = nil
+	d.rawBufferedRows = nil
+	d.rawBufferedAll = nil
+	d.rawBufferedNext = 0
 }
 
 // FinishDecompress completes decompression using libjpeg-style naming.
@@ -277,7 +341,12 @@ func (d *Decoder) FinishDecompress() error {
 // output state. It mirrors libjpeg's jpeg_abort_decompress behavior at the
 // public facade level.
 func (d *Decoder) Abort() {
-	d.dec.Abort()
+	if d == nil {
+		return
+	}
+	if d.dec != nil {
+		d.dec.Abort()
+	}
 	d.clearPublicState()
 }
 

@@ -11,6 +11,13 @@ func (dec *Decoder) ConsumeInput() (int, error) {
 	return dec.d.ConsumeInput()
 }
 
+func (dec *Decoder) recordHeaderDefaults() {
+	dec.headerParsed = true
+	dec.defaultJPEGColorSpace = dec.d.JPEGColorSpace
+	dec.defaultOutColorSpace = dec.d.OutColorSpace
+	dec.defaultColorTransform = dec.d.ColorTransform
+}
+
 func (dec *Decoder) ReadHeader() (int, int, int, domain.ColorSpace, error) {
 	retcode, err := dec.d.ReadHeader(true)
 	if err != nil {
@@ -19,6 +26,7 @@ func (dec *Decoder) ReadHeader() (int, int, int, domain.ColorSpace, error) {
 	if retcode != marker.JPEGHeaderOK {
 		return 0, 0, 0, 0, ErrUnsupportedJPEG
 	}
+	dec.recordHeaderDefaults()
 	dec.applyInputColorSpaceOverride()
 	dec.applyOutputColorSpaceOverride()
 	dec.applyColorTransformOverride()
@@ -31,6 +39,7 @@ func (dec *Decoder) ReadHeaderStatus(requireImage bool) (int, error) {
 		return retcode, err
 	}
 	if retcode == marker.JPEGHeaderOK {
+		dec.recordHeaderDefaults()
 		dec.applyInputColorSpaceOverride()
 		dec.applyOutputColorSpaceOverride()
 		dec.applyColorTransformOverride()
@@ -40,8 +49,11 @@ func (dec *Decoder) ReadHeaderStatus(requireImage bool) (int, error) {
 
 func (dec *Decoder) StartDecompress() error {
 	d := dec.d
-	if d.IsProgressive() {
-		return dec.startProgressiveDecompress()
+	if d.GlobalState != marker.DStateReady {
+		return marker.ErrBadState
+	}
+	if d.IsProgressive() || d.HasMultipleScans() {
+		return dec.startMultiScanDecompress()
 	}
 	dec.mem.reset()
 	dec.applyInputColorSpaceOverride()
@@ -49,27 +61,33 @@ func (dec *Decoder) StartDecompress() error {
 	dec.applyColorTransformOverride()
 	d.DoFancyUpsampling = dec.DoFancyUpsampling
 	d.DisableChromaIDCTScaling = dec.DisableChromaIDCTScaling
+	if err := dec.validateColorConversion(); err != nil {
+		return err
+	}
 	if err := d.StartInputPass(); err != nil {
 		return err
 	}
 	if err := dec.prepareScan(); err != nil {
 		return err
 	}
-	dec.buildQuantTables()
+	if err := dec.buildQuantTables(); err != nil {
+		return err
+	}
 	dec.buildIDCTTables()
 	dec.blocks = make([]domain.Block, d.BlocksInMCU)
 
-	if err := dec.readAllScanData(); err != nil {
+	if err := dec.readScanData(); err != nil {
+		dec.releaseDecodeBuffers()
 		return err
 	}
 	dec.mcu.Start(dec.scanData)
 	if err := d.StartDecompress(); err != nil {
-		return err
-	}
-	if err := dec.validateColorConversion(); err != nil {
+		dec.releaseDecodeBuffers()
 		return err
 	}
 	if err := dec.setupColorPipeline(); err != nil {
+		d.GlobalState = marker.DStateStart
+		dec.releaseDecodeBuffers()
 		return err
 	}
 	dec.totalIMCURows = d.MCURowsInScan
@@ -77,7 +95,7 @@ func (dec *Decoder) StartDecompress() error {
 	return nil
 }
 
-func (dec *Decoder) startProgressiveDecompress() error {
+func (dec *Decoder) startMultiScanDecompress() error {
 	d := dec.d
 	dec.mem.reset()
 	dec.applyInputColorSpaceOverride()
@@ -85,29 +103,39 @@ func (dec *Decoder) startProgressiveDecompress() error {
 	dec.applyColorTransformOverride()
 	d.DoFancyUpsampling = dec.DoFancyUpsampling
 	d.DisableChromaIDCTScaling = dec.DisableChromaIDCTScaling
-
-	coefficients, err := dec.readProgressiveCoefficients()
-	if err != nil {
-		return err
-	}
-	if d.NumComponents > len(d.CurCompInfo) {
-		return fmt.Errorf("%w: progressive output with %d components", ErrUnsupportedJPEG, d.NumComponents)
-	}
-	marker.CalcOutputDimensions(d)
-	dec.prepareFullImageScanGeometry()
-	dec.buildQuantTables()
-	dec.buildIDCTTables()
-
-	if err := d.StartDecompress(); err != nil {
-		return err
-	}
 	if err := dec.validateColorConversion(); err != nil {
 		return err
 	}
+	if d.NumComponents > len(d.CurCompInfo) {
+		return fmt.Errorf("%w: multi-scan output with %d components", ErrUnsupportedJPEG, d.NumComponents)
+	}
+
+	coefficients, err := dec.readMultiScanCoefficients()
+	if err != nil {
+		dec.releaseDecodeBuffers()
+		return err
+	}
+	marker.CalcOutputDimensions(d)
+	dec.prepareFullImageScanGeometry()
+	if err := dec.buildQuantTables(); err != nil {
+		d.GlobalState = marker.DStateStart
+		dec.releaseDecodeBuffers()
+		return err
+	}
+	dec.buildIDCTTables()
+
+	if err := d.StartDecompress(); err != nil {
+		dec.releaseDecodeBuffers()
+		return err
+	}
 	if err := dec.setupColorPipeline(); err != nil {
+		d.GlobalState = marker.DStateStart
+		dec.releaseDecodeBuffers()
 		return err
 	}
 	if err := dec.renderCoefficientComponents(coefficients); err != nil {
+		d.GlobalState = marker.DStateStart
+		dec.releaseDecodeBuffers()
 		return err
 	}
 	dec.totalIMCURows = d.TotalIMCURows
@@ -127,19 +155,30 @@ func (dec *Decoder) validateColorConversion() error {
 		ErrUnsupportedJPEG, d.NumComponents, d.JPEGColorSpace, d.OutColorSpace)
 }
 
-func (dec *Decoder) buildQuantTables() {
+func (dec *Decoder) buildQuantTables() error {
 	d := dec.d
 	numComps := d.CompsInScan
 	dec.quantTables = make([][domain.DCTSize2]int32, numComps)
 	for ci := 0; ci < numComps; ci++ {
 		comp := d.CurCompInfo[ci]
-		qt := d.QuantTbls[comp.QuantTblNo]
-		if qt != nil {
-			for i := 0; i < domain.DCTSize2; i++ {
-				dec.quantTables[ci][i] = int32(qt.QuantVal[i])
+		if comp == nil {
+			return marker.ErrNoQuantTable
+		}
+		qt := comp.QuantTable
+		if qt == nil {
+			if comp.QuantTblNo < 0 || comp.QuantTblNo >= domain.NumQuantTbls {
+				return marker.ErrBadDQTIndex
 			}
+			qt = d.QuantTbls[comp.QuantTblNo]
+		}
+		if qt == nil {
+			return marker.ErrNoQuantTable
+		}
+		for i := 0; i < domain.DCTSize2; i++ {
+			dec.quantTables[ci][i] = int32(qt.QuantVal[i])
 		}
 	}
+	return nil
 }
 
 func (dec *Decoder) buildIDCTTables() {
@@ -181,13 +220,34 @@ func (dec *Decoder) setupColorPipeline() error {
 		if !comp.ComponentNeeded {
 			continue
 		}
-		rowWidth := d.MCUsPerRow * comp.MCUWidth * comp.DCHScaledSize
-		numRows := d.TotalIMCURows * comp.MCUHeight * comp.DCVScaledSize
+		blockCols := d.MCUsPerRow * comp.MCUWidth
+		if comp.WidthInBlocks > blockCols {
+			blockCols = comp.WidthInBlocks
+		}
+		blockRows := d.TotalIMCURows * comp.VSampFactor
+		if comp.HeightInBlocks > blockRows {
+			blockRows = comp.HeightInBlocks
+		}
+		if d.MCURowsInScan*comp.MCUHeight > blockRows {
+			blockRows = d.MCURowsInScan * comp.MCUHeight
+		}
+		rowWidth, err := checkedBufferLen(blockCols, comp.DCHScaledSize)
+		if err != nil {
+			return err
+		}
+		numRows, err := checkedBufferLen(blockRows, comp.DCVScaledSize)
+		if err != nil {
+			return err
+		}
 		flatLen, err := checkedBufferLen(numRows, rowWidth)
 		if err != nil {
 			return err
 		}
-		if err := dec.reserveMemory(int64(flatLen), fmt.Sprintf("component %d buffer", ci)); err != nil {
+		headerBytes, err := checkedBufferLen(numRows, 24)
+		if err != nil {
+			return err
+		}
+		if err := dec.reserveMemory(int64(flatLen)+int64(headerBytes), fmt.Sprintf("component %d buffer", ci)); err != nil {
 			return err
 		}
 		flatBuf := make([]byte, flatLen)

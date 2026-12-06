@@ -11,42 +11,54 @@ import (
 // (24-bit BGR) images. Top-down, non-interlaced. When color quantization
 // is active with a palette, the writer emits a colormapped TGA image.
 type targaWriter struct {
-	w    io.Writer
-	info *ImageInfo
-	buf  []byte // reusable row buffer for BGR conversion
+	w           io.Writer
+	info        *ImageInfo
+	useColormap bool
+	buf         []byte // reusable row buffer for BGR or grayscale demap
 }
 
 // Start writes the TGA file header.
 func (t *targaWriter) Start(w io.Writer, info *ImageInfo) error {
+	if err := validateWriterStart(w, info, "targa"); err != nil {
+		return err
+	}
+	if info.Width > 65535 || info.Height > 65535 {
+		return fmt.Errorf("targa: image dimensions %dx%d exceed 65535", info.Width, info.Height)
+	}
 	t.w = w
 	t.info = info
+	t.useColormap = false
+	t.buf = nil
 
 	// Determine image type and bits per pixel
 	var imageType byte
 	var bitsPerPixel byte
 	var numColors int
-	var useColormap bool
 
 	switch info.ColorSpace {
 	case ColorSpaceGrayscale:
+		if info.QuantizeColors {
+			if err := validateColormapForSpace(info.Colormap, info.ColorSpace, "targa"); err != nil {
+				return err
+			}
+			t.buf = make([]byte, info.Width)
+		}
 		// Targa doesn't have a mapped grayscale format; demap if quantized.
 		imageType = 3 // uncompressed grayscale
 		bitsPerPixel = 8
-		useColormap = false
 
 	case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr, ColorSpaceCMYK, ColorSpaceYCCK:
-		if info.QuantizeColors && info.Colormap != nil {
-			numColors = info.Colormap.NumColors
-			if numColors > 256 {
-				return fmt.Errorf("targa: too many colors (%d)", numColors)
+		if info.QuantizeColors {
+			if err := validateColormapForSpace(info.Colormap, info.ColorSpace, "targa"); err != nil {
+				return err
 			}
+			numColors = info.Colormap.NumColors
 			imageType = 1 // colormapped
 			bitsPerPixel = 8
-			useColormap = true
+			t.useColormap = true
 		} else {
 			imageType = 2 // uncompressed true-color
 			bitsPerPixel = 24
-			useColormap = false
 		}
 
 	default:
@@ -56,7 +68,7 @@ func (t *targaWriter) Start(w io.Writer, info *ImageInfo) error {
 	// Build the 18-byte TGA header
 	var header [18]byte
 
-	if useColormap {
+	if t.useColormap {
 		header[1] = 1 // color map type 1 (has colormap)
 		header[5] = byte(numColors & 0xFF)
 		header[6] = byte(numColors >> 8)
@@ -76,8 +88,8 @@ func (t *targaWriter) Start(w io.Writer, info *ImageInfo) error {
 	}
 
 	// Write the colormap if present (BGR order)
-	if useColormap && info.Colormap != nil {
-		cm := rgbColormap(info.Colormap, info.ColorSpace)
+	if t.useColormap && info.Colormap != nil {
+		cm := rgbColormap(info.Colormap, info.ColorSpace, info.InvertedCMYK)
 		for i := 0; i < numColors; i++ {
 			// TGA colormap is BGR
 			b := cm.Maps[2][i]
@@ -90,7 +102,7 @@ func (t *targaWriter) Start(w io.Writer, info *ImageInfo) error {
 	}
 
 	// Allocate row buffer if needed for RGB -> BGR conversion
-	if colorSpaceCanWriteRGB(info.ColorSpace) && !useColormap {
+	if colorSpaceCanWriteRGB(info.ColorSpace) && !t.useColormap {
 		t.buf = make([]byte, info.Width*3)
 	}
 
@@ -101,33 +113,41 @@ func (t *targaWriter) Start(w io.Writer, info *ImageInfo) error {
 // For full-color RGB, pixels are converted from RGB to BGR order.
 // For colormapped or grayscale, data is written as-is (after optional demapping).
 func (t *targaWriter) WriteScanline(line []byte) error {
+	if t.info == nil {
+		return fmt.Errorf("targa: writer not started")
+	}
+	need := expectedInputRowBytes(t.info)
+	if len(line) < need {
+		return fmt.Errorf("targa: scanline has %d bytes, want at least %d", len(line), need)
+	}
 	var out []byte
 
 	switch t.info.ColorSpace {
 	case ColorSpaceGrayscale:
 		if t.info.QuantizeColors && t.info.Colormap != nil {
-			// Demap grayscale quantized output
-			out = make([]byte, len(line))
 			map0 := t.info.Colormap.Maps[0]
-			for i, idx := range line {
-				out[i] = map0[idx]
+			maxIdx := t.info.Colormap.NumColors - 1
+			for i := 0; i < t.info.Width; i++ {
+				idx := int(line[i])
+				if idx > maxIdx {
+					idx = maxIdx
+				}
+				t.buf[i] = map0[idx]
 			}
+			out = t.buf
 		} else {
-			out = line
+			out = line[:t.info.Width]
 		}
 
 	case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr, ColorSpaceCMYK, ColorSpaceYCCK:
-		if t.info.QuantizeColors {
-			// Colormapped: indices are written directly (already handled by
-			// the colormap in the header)
-			out = line
+		if t.useColormap {
+			out = line[:t.info.Width]
 		} else {
-			// Convert RGB to BGR
-			line = rgbScanline(line, t.info.Width, t.info.ColorSpace)
+			rgb := rgbScanline(line, t.info.Width, t.info.ColorSpace, t.info.InvertedCMYK)
 			for i := 0; i < t.info.Width; i++ {
-				t.buf[i*3+0] = line[i*3+2] // B
-				t.buf[i*3+1] = line[i*3+1] // G
-				t.buf[i*3+2] = line[i*3+0] // R
+				t.buf[i*3+0] = rgb[i*3+2] // B
+				t.buf[i*3+1] = rgb[i*3+1] // G
+				t.buf[i*3+2] = rgb[i*3+0] // R
 			}
 			out = t.buf
 		}
@@ -141,6 +161,9 @@ func (t *targaWriter) WriteScanline(line []byte) error {
 
 // Finish flushes the output. TGA has no trailer.
 func (t *targaWriter) Finish() error {
+	if t.info == nil {
+		return fmt.Errorf("targa: writer not started")
+	}
 	if flusher, ok := t.w.(interface{ Flush() error }); ok {
 		return flusher.Flush()
 	}

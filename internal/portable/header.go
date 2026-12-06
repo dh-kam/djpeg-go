@@ -70,7 +70,7 @@ func Scan(data []byte) (*Info, error) {
 			if !info.haveFrameHeader {
 				return nil, fmt.Errorf("%w: EOI before frame header", djpeg.ErrInvalidJPEG)
 			}
-			return info, nil
+			return nil, fmt.Errorf("%w: SOF without SOS before EOI", djpeg.ErrInvalidJPEG)
 		}
 		if pos+2 > len(data) {
 			return nil, fmt.Errorf("%w: truncated marker 0xFF%02X", djpeg.ErrInvalidJPEG, m)
@@ -255,6 +255,14 @@ func (i *Info) PlanFormat(o *djpeg.Options) (djpeg.PixelFormat, error) {
 	if i.Precision != 8 {
 		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: %d-bit sample precision", djpeg.ErrUnsupported, i.Precision)
 	}
+	switch i.frameMarkerValue {
+	case 0xC0, 0xC1, 0xC2, 0xC9, 0xCA:
+	default:
+		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: SOF marker 0x%02X", djpeg.ErrUnsupported, i.frameMarkerValue)
+	}
+	if inCS := i.inputColorSpace(); inCS == djpeg.ColorSpaceBigGamutYCbCr || inCS == djpeg.ColorSpaceBigGamutRGB {
+		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: input color space %s", djpeg.ErrUnsupported, inCS)
+	}
 	var want djpeg.PixelFormat
 	switch o.OutputColorSpace {
 	case djpeg.ColorSpaceUnknown:
@@ -280,6 +288,12 @@ func (i *Info) PlanFormat(o *djpeg.Options) (djpeg.PixelFormat, error) {
 // semantics in ways only the pure-Go djpeg backend implements. Pure quality
 // knobs (IDCT method, upsampling, compatibility profile, ...) are ignored.
 func checkPortableOptions(o *djpeg.Options) error {
+	if o.MaxMemoryBytes < 0 {
+		return fmt.Errorf("%w: max memory must be non-negative", djpeg.ErrInvalidOption)
+	}
+	if o.ScaleNumerator < 0 || o.ScaleDenominator < 0 || (o.ScaleNumerator == 0) != (o.ScaleDenominator == 0) {
+		return fmt.Errorf("%w: scale must be positive", djpeg.ErrInvalidOption)
+	}
 	var bad []string
 	if o.RawDataOut {
 		bad = append(bad, "raw data output")
@@ -298,6 +312,12 @@ func checkPortableOptions(o *djpeg.Options) error {
 	}
 	if o.OutputGamma != 0 && o.OutputGamma != 1 {
 		bad = append(bad, "output gamma")
+	}
+	if len(o.SavedMarkers) > 0 || len(o.MarkerProcessors) > 0 {
+		bad = append(bad, "marker hooks")
+	}
+	if o.ProgressMonitor != nil {
+		bad = append(bad, "progress monitor")
 	}
 	if len(bad) > 0 {
 		return fmt.Errorf("%w: option(s) not supported by this backend: %v", djpeg.ErrUnsupported, bad)

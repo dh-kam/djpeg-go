@@ -8,15 +8,15 @@ import (
 	"github.com/dh-kam/djpeg-go/internal/marker"
 )
 
-// ReadCoefficients decodes baseline sequential entropy data into quantized DCT
-// coefficient arrays. It mirrors the baseline portion of jpeg_read_coefficients.
+// ReadCoefficients decodes sequential or progressive entropy data into
+// quantized DCT coefficient arrays (mirroring jpeg_read_coefficients).
 func (dec *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
 	d := dec.d
 	if d.GlobalState != marker.DStateReady {
 		return nil, marker.ErrBadState
 	}
-	if d.IsProgressive() {
-		return dec.readProgressiveCoefficients()
+	if d.IsProgressive() || d.HasMultipleScans() {
+		return dec.readMultiScanCoefficients()
 	}
 
 	dec.mem.reset()
@@ -31,9 +31,10 @@ func (dec *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
 	}
 	dec.blocks = make([]domain.Block, d.BlocksInMCU)
 
-	if err := dec.readAllScanData(); err != nil {
+	if err := dec.readScanData(); err != nil {
 		return nil, err
 	}
+	defer dec.releaseScanData()
 	dec.mcu.Start(dec.scanData)
 
 	out, err := dec.allocCoefficientComponents()
@@ -50,8 +51,11 @@ func (dec *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
 	return out, nil
 }
 
-func (dec *Decoder) readProgressiveCoefficients() ([]CoefficientComponent, error) {
+func (dec *Decoder) readMultiScanCoefficients() ([]CoefficientComponent, error) {
 	d := dec.d
+	if d.GlobalState != marker.DStateReady {
+		return nil, marker.ErrBadState
+	}
 	dec.mem.reset()
 	dec.applyInputColorSpaceOverride()
 	dec.applyOutputColorSpaceOverride()
@@ -63,10 +67,11 @@ func (dec *Decoder) readProgressiveCoefficients() ([]CoefficientComponent, error
 
 	out, err := dec.allocCoefficientComponents()
 	if err != nil {
+		d.GlobalState = marker.DStateReady
 		return nil, err
 	}
 	for {
-		if err := dec.decodeProgressiveScan(out); err != nil {
+		if err := dec.decodeScanToCoefficients(out); err != nil {
 			return nil, err
 		}
 		retcode, err := d.ConsumeInput()
@@ -83,19 +88,20 @@ func (dec *Decoder) readProgressiveCoefficients() ([]CoefficientComponent, error
 		case marker.JPEGSuspended:
 			return nil, marker.ErrSuspension
 		default:
-			return nil, errors.New("jpeg: unexpected marker state after progressive scan")
+			return nil, errors.New("jpeg: unexpected marker state after scan")
 		}
 	}
 }
 
-func (dec *Decoder) decodeProgressiveScan(out []CoefficientComponent) error {
+func (dec *Decoder) decodeScanToCoefficients(out []CoefficientComponent) error {
 	d := dec.d
 	if err := dec.prepareScan(); err != nil {
 		return err
 	}
-	if err := dec.readScanDataToMarker(); err != nil {
+	if err := dec.readScanData(); err != nil {
 		return err
 	}
+	defer dec.releaseScanData()
 	if len(dec.blocks) < d.BlocksInMCU {
 		dec.blocks = make([]domain.Block, d.BlocksInMCU)
 	}
@@ -214,7 +220,9 @@ func (dec *Decoder) decodeCoefficientMCURow(out []CoefficientComponent) error {
 		for i := range dec.blocks {
 			dec.blocks[i] = domain.Block{}
 		}
-		_ = dec.mcu.DecodeMCU(dec.blocks)
+		if err := dec.mcu.DecodeMCU(dec.blocks); err != nil {
+			return err
+		}
 		dec.routeCoefficientBlocks(out, dec.blocks, mcuCol)
 	}
 	return nil
@@ -225,11 +233,20 @@ func (dec *Decoder) routeCoefficientBlocks(out []CoefficientComponent, blocks []
 	blkIdx := 0
 	for ci := 0; ci < d.CompsInScan; ci++ {
 		comp := d.CurCompInfo[ci]
+		if comp == nil || comp.ComponentIndex < 0 || comp.ComponentIndex >= len(out) {
+			if comp != nil {
+				blkIdx += comp.MCUBlocks
+			}
+			continue
+		}
 		dst := &out[comp.ComponentIndex]
 		for yIndex := 0; yIndex < comp.MCUHeight; yIndex++ {
 			blockY := dec.currentIMCURow*comp.MCUHeight + yIndex
 			for xIndex := 0; xIndex < comp.MCUWidth; xIndex++ {
 				blockX := mcuCol*comp.MCUWidth + xIndex
+				if blkIdx+xIndex >= len(blocks) {
+					continue
+				}
 				srcBlock := blocks[blkIdx+xIndex]
 				if blockY < dst.HeightInBlocks && blockX < dst.WidthInBlocks {
 					copy(dst.Blocks[blockY*dst.WidthInBlocks+blockX][:], srcBlock[:])

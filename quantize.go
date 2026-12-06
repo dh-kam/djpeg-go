@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"strings"
 
+	"github.com/dh-kam/djpeg-go/internal/domain"
 	internaloutput "github.com/dh-kam/djpeg-go/internal/output"
 )
 
@@ -23,17 +24,21 @@ func (d *Decoder) NewColormap(palette color.Palette) error {
 	if d.opts.BufferedImage && d.outputPass {
 		return fmt.Errorf("%w: NewColormap must be called between buffered output passes", ErrInvalidOption)
 	}
-	next := append(color.Palette(nil), palette...)
+	next := clonePalette(palette)
 	if len(next) == 0 {
 		return fmt.Errorf("%w: colormap must not be empty", ErrInvalidOption)
 	}
-	d.opts.Colormap = next
-	d.opts.QuantizeColors = true
-	if err := d.validateQuantizationOptions(); err != nil {
+	candidate := d.opts
+	candidate.Colormap = next
+	candidate.QuantizeColors = true
+	if err := d.validateOptionsCandidate(candidate); err != nil {
 		return err
 	}
+	prevOpts := d.opts
+	d.opts = candidate
 	quantized, err := d.quantizeRaster(d.quantSource)
 	if err != nil {
+		d.opts = prevOpts
 		return err
 	}
 	d.scaled = quantized
@@ -68,6 +73,9 @@ func (d *Decoder) quantizeRaster(src *Raster) (*Raster, error) {
 
 	width := src.Rect.Dx()
 	height := src.Rect.Dy()
+	if err := checkRasterMemoryBudget(d.opts.MaxMemoryBytes, width, height, PixelFormatIndexed8, "quantized raster"); err != nil {
+		return nil, err
+	}
 	rows := make([][]byte, height)
 	for y := 0; y < height; y++ {
 		rows[y] = src.Pix[y*src.Stride : y*src.Stride+width*src.Format.Channels()]
@@ -248,9 +256,14 @@ func wrapQuantizeError(err error) error {
 }
 
 func (d *Decoder) applyOutputColorSpaceToConfig(cfg *Config) error {
-	switch d.opts.OutputColorSpace {
-	case ColorSpaceUnknown:
+	if d.opts.OutputColorSpace == ColorSpaceUnknown {
 		return nil
+	}
+	if cfg.InputComponents > 0 && !domain.ConversionSupported(cfg.InputComponents, markerColorSpace(cfg.InputColorSpace), markerColorSpace(d.opts.OutputColorSpace)) {
+		return fmt.Errorf("%w: unsupported %d-component conversion from %s to %s",
+			ErrUnsupported, cfg.InputComponents, cfg.InputColorSpace, d.opts.OutputColorSpace)
+	}
+	switch d.opts.OutputColorSpace {
 	case ColorSpaceGray:
 		cfg.PixelFormat = PixelFormatGray8
 		cfg.ColorSpace = ColorSpaceGray
@@ -258,10 +271,6 @@ func (d *Decoder) applyOutputColorSpaceToConfig(cfg *Config) error {
 		cfg.PixelFormat = PixelFormatRGB24
 		cfg.ColorSpace = ColorSpaceRGB
 	case ColorSpaceYCbCr:
-		if cfg.InputColorSpace != ColorSpaceYCbCr {
-			return fmt.Errorf("%w: output color space %s requires %s input, got %s",
-				ErrUnsupported, d.opts.OutputColorSpace, ColorSpaceYCbCr, cfg.InputColorSpace)
-		}
 		cfg.PixelFormat = PixelFormatYCbCr24
 		cfg.ColorSpace = ColorSpaceYCbCr
 	case ColorSpaceCMYK:
@@ -271,17 +280,9 @@ func (d *Decoder) applyOutputColorSpaceToConfig(cfg *Config) error {
 		cfg.PixelFormat = PixelFormatYCCK32
 		cfg.ColorSpace = ColorSpaceYCCK
 	case ColorSpaceBigGamutRGB:
-		if cfg.InputColorSpace != ColorSpaceBigGamutRGB {
-			return fmt.Errorf("%w: output color space %s requires %s input, got %s",
-				ErrUnsupported, d.opts.OutputColorSpace, ColorSpaceBigGamutRGB, cfg.InputColorSpace)
-		}
 		cfg.PixelFormat = PixelFormatRGB24
 		cfg.ColorSpace = ColorSpaceBigGamutRGB
 	case ColorSpaceBigGamutYCbCr:
-		if cfg.InputColorSpace != ColorSpaceBigGamutYCbCr {
-			return fmt.Errorf("%w: output color space %s requires %s input, got %s",
-				ErrUnsupported, d.opts.OutputColorSpace, ColorSpaceBigGamutYCbCr, cfg.InputColorSpace)
-		}
 		cfg.PixelFormat = PixelFormatBigGamutYCbCr24
 		cfg.ColorSpace = ColorSpaceBigGamutYCbCr
 	default:
@@ -326,6 +327,12 @@ func (d *Decoder) applyQuantizationToConfig(cfg *Config) error {
 	case PixelFormatGray8, PixelFormatRGB24, PixelFormatYCbCr24, PixelFormatBigGamutYCbCr24, PixelFormatCMYK32, PixelFormatYCCK32:
 	default:
 		return fmt.Errorf("%w: quantized output supports gray, rgb, ycbcr, big-gamut-ycbcr, cmyk, and ycck output, got %s", ErrUnsupported, cfg.PixelFormat)
+	}
+	if len(d.opts.Colormap) == 0 && d.opts.DesiredNumColors > 0 && d.opts.DesiredNumColors < 8 {
+		switch cfg.PixelFormat {
+		case PixelFormatRGB24, PixelFormatYCbCr24, PixelFormatBigGamutYCbCr24:
+			return fmt.Errorf("%w: cannot quantize 3-component output to fewer than 8 colors", ErrInvalidOption)
+		}
 	}
 	cfg.Components = 1
 	cfg.Stride = cfg.Width

@@ -5,12 +5,13 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime/pprof"
+	"strconv"
 
 	djpeg "github.com/dh-kam/djpeg-go"
 	"github.com/dh-kam/djpeg-go/internal/output"
-	"github.com/dh-kam/refutils/flagsbinder"
 	"github.com/spf13/cobra"
 )
 
@@ -24,38 +25,93 @@ var (
 
 // Options holds the parsed command-line options.
 type Options struct {
-	OutFile          string `flag:"outfile" usage:"Write output to NAME"`
-	Verbose          bool   `flag:"verbose" usage:"Verbose output"`
-	Debug            bool   `flag:"debug" usage:"Emit debug output"`
-	Grayscale        bool   `flag:"grayscale" usage:"Force grayscale output"`
-	ForceRGB         bool   `flag:"rgb" usage:"Force RGB output"`
-	NumColors        int    `flag:"colors" usage:"Reduce image to no more than N colors"`
-	Fast             bool   `flag:"fast" usage:"Fast, low-quality processing"`
-	NoSmooth         bool   `flag:"nosmooth" usage:"Don't use high-quality upsampling"`
-	OnePass          bool   `flag:"onepass" usage:"Use 1-pass quantization"`
-	DctMethod        string `flag:"dct" usage:"IDCT method: int, fast, float"`
-	DitherMode       string `flag:"dither" usage:"Dithering: fs, none, ordered"`
-	MapFile          string `flag:"map" usage:"Map to colors from a GIF/PPM file"`
-	MaxMemory        string `flag:"maxmemory" usage:"Maximum memory (KB or MB with m)"`
-	Scale            string `flag:"scale" usage:"Scale output image by fraction M/N"`
-	InputColorSpace  string `flag:"input-colorspace" usage:"Interpret JPEG samples as auto, grayscale, rgb, ycbcr, cmyk, ycck, big-gamut-rgb, or big-gamut-ycbcr"`
-	OutputColorSpace string `flag:"output-colorspace" usage:"Force output samples as auto, grayscale, rgb, ycbcr, cmyk, ycck, big-gamut-rgb, or big-gamut-ycbcr"`
-	ColorTransform   string `flag:"color-transform" usage:"Inverse color transform: auto, none, subtract-green"`
-	Compatibility    string `flag:"compatibility" usage:"Compatibility profile: default, ijg9, libjpeg-turbo, poppler-pdf"`
-	TurboFancy       bool   `flag:"turbo-fancy" usage:"Deprecated alias for --compatibility poppler-pdf"`
-	CPUProfile       string `flag:"cpuprofile" usage:"Write CPU profile to FILE"`
+	OutFile          string
+	Verbose          bool
+	Debug            bool
+	Grayscale        bool
+	ForceRGB         bool
+	NumColors        int
+	Fast             bool
+	NoSmooth         bool
+	OnePass          bool
+	DctMethod        string
+	DitherMode       string
+	MapFile          string
+	MaxMemory        string
+	Scale            string
+	InputColorSpace  string
+	OutputColorSpace string
+	ColorTransform   string
+	Compatibility    string
+	TurboFancy       bool
+	CPUProfile       string
 
-	FmtPPM   bool `flag:"ppm" usage:"Output PPM/PGM format"`
-	FmtPNM   bool `flag:"pnm" usage:"Output PPM/PGM format"`
-	FmtBMP   bool `flag:"bmp" usage:"Output BMP format"`
-	FmtOS2   bool `flag:"os2" usage:"Output OS/2 BMP format"`
-	FmtGIF   bool `flag:"gif" usage:"Output GIF format"`
-	FmtGIF0  bool `flag:"gif0" usage:"Output uncompressed GIF format"`
-	FmtTarga bool `flag:"targa" usage:"Output Targa format"`
-	FmtRLE   bool `flag:"rle" usage:"Output RLE format"`
+	FmtPPM   bool
+	FmtPNM   bool
+	FmtBMP   bool
+	FmtOS2   bool
+	FmtGIF   bool
+	FmtGIF0  bool
+	FmtTarga bool
+	FmtRLE   bool
 
 	Format    output.Format
 	InputFile string
+	Stderr    io.Writer
+}
+
+type formatFlagValue struct {
+	target *output.Format
+	flag   *bool
+	format output.Format
+}
+
+func (f *formatFlagValue) String() string {
+	if f.flag != nil && *f.flag {
+		return "true"
+	}
+	return "false"
+}
+
+func (f *formatFlagValue) Set(s string) error {
+	v, err := strconv.ParseBool(s)
+	if err != nil {
+		return err
+	}
+	*f.flag = v
+	if v {
+		*f.target = f.format
+	}
+	return nil
+}
+
+func (f *formatFlagValue) Type() string { return "bool" }
+
+// lazyOutFile defers os.Create until the first output byte is written so failed
+// option validation or invalid JPEG inputs do not create or truncate OutFile.
+type lazyOutFile struct {
+	path string
+	file *os.File
+}
+
+func (l *lazyOutFile) Write(p []byte) (int, error) {
+	if l.file == nil {
+		f, err := os.Create(l.path)
+		if err != nil {
+			return 0, fmt.Errorf("can't open %s: %w", l.path, err)
+		}
+		l.file = f
+	}
+	return l.file.Write(p)
+}
+
+func (l *lazyOutFile) Close() error {
+	if l.file == nil {
+		return nil
+	}
+	err := l.file.Close()
+	l.file = nil
+	return err
 }
 
 // VersionString returns the CLI version shown by --version.
@@ -69,36 +125,9 @@ func VersionString() string {
 
 // NewRootCommand creates the djpeg root command.
 func NewRootCommand() *cobra.Command {
-	opts := &Options{}
-	binder := flagsbinder.NewViperCobraFlagsBinder().
-		String("outfile", "", "Write output to NAME").
-		Bool("verbose", false, "Verbose output").
-		Bool("debug", false, "Emit debug output").
-		Bool("grayscale", false, "Force grayscale output").
-		Bool("rgb", false, "Force RGB output").
-		Int("colors", 0, "Reduce image to no more than N colors").
-		Bool("fast", false, "Fast, low-quality processing").
-		Bool("nosmooth", false, "Don't use high-quality upsampling").
-		Bool("onepass", false, "Use 1-pass quantization").
-		String("dct", "", "IDCT method: int, fast, float").
-		String("dither", "", "Dithering: fs, none, ordered").
-		String("map", "", "Map to colors from a GIF/PPM file").
-		String("maxmemory", "", "Maximum memory (KB or MB with m)").
-		String("scale", "", "Scale output image by fraction M/N").
-		String("input-colorspace", "auto", "Interpret JPEG samples as auto, grayscale, rgb, ycbcr, cmyk, ycck, big-gamut-rgb, or big-gamut-ycbcr").
-		String("output-colorspace", "auto", "Force output samples as auto, grayscale, rgb, ycbcr, cmyk, ycck, big-gamut-rgb, or big-gamut-ycbcr").
-		String("color-transform", "auto", "Inverse color transform: auto, none, subtract-green").
-		String("compatibility", "default", "Compatibility profile: default, ijg9, libjpeg-turbo, poppler-pdf").
-		Bool("turbo-fancy", false, "Deprecated alias for --compatibility poppler-pdf").
-		String("cpuprofile", "", "Write CPU profile to FILE").
-		Bool("ppm", false, "Output PPM/PGM format").
-		Bool("pnm", false, "Output PPM/PGM format").
-		Bool("bmp", false, "Output BMP format").
-		Bool("os2", false, "Output OS/2 BMP format").
-		Bool("gif", false, "Output GIF format").
-		Bool("gif0", false, "Output uncompressed GIF format").
-		Bool("targa", false, "Output Targa format").
-		Bool("rle", false, "Output RLE format")
+	opts := &Options{
+		Format: output.FormatPPM,
+	}
 
 	cmd := &cobra.Command{
 		Use:           "djpeg [options] [inputfile]",
@@ -107,38 +136,12 @@ func NewRootCommand() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PreRunE: func(cmd *cobra.Command, args []string) error {
-			if err := binder.BindCommand(cmd, opts, args...); err != nil {
-				_ = cmd.Usage()
-				return fmt.Errorf("binding flags: %w", err)
-			}
 			if opts.Debug {
 				opts.Verbose = true
 			}
-
-			// Determine output format
-			opts.Format = output.FormatPPM // default
-			if opts.FmtBMP {
-				opts.Format = output.FormatBMP
-			}
-			if opts.FmtOS2 {
-				opts.Format = output.FormatBMPOS2
-			}
-			if opts.FmtGIF {
-				opts.Format = output.FormatGIF
-			}
-			if opts.FmtGIF0 {
-				opts.Format = output.FormatGIF0
-			}
-			if opts.FmtTarga {
-				opts.Format = output.FormatTarga
-			}
-			if opts.FmtRLE {
-				opts.Format = output.FormatRLE
-			}
-			if opts.FmtPPM || opts.FmtPNM {
+			if opts.Format == "" {
 				opts.Format = output.FormatPPM
 			}
-
 			if len(args) > 1 {
 				_ = cmd.Usage()
 				return fmt.Errorf("only one input file allowed")
@@ -155,60 +158,102 @@ func NewRootCommand() *cobra.Command {
 			}
 			defer stopProfile()
 
+			opts.Stderr = cmd.ErrOrStderr()
+
 			// Open input file or stdin
 			var input io.Reader
-			var inputCloser io.Closer
+			var inputFile *os.File
 			if opts.InputFile != "" {
 				f, err := os.Open(opts.InputFile)
 				if err != nil {
 					return fmt.Errorf("can't open %s: %w", opts.InputFile, err)
 				}
 				input = f
-				inputCloser = f
+				inputFile = f
+				defer inputFile.Close()
 			} else {
 				input = cmd.InOrStdin()
-				inputCloser = nil
 			}
-			defer func() {
-				if inputCloser != nil {
-					inputCloser.Close()
-				}
-			}()
 
-			// Open output file or stdout
+			// Refuse to overwrite the input file in place.
+			if inputFile != nil && opts.OutFile != "" {
+				if inInfo, err := inputFile.Stat(); err == nil {
+					if outInfo, err := os.Stat(opts.OutFile); err == nil && os.SameFile(inInfo, outInfo) {
+						return fmt.Errorf("%w: output file %s must not be the same as input file %s", djpeg.ErrInvalidOption, opts.OutFile, opts.InputFile)
+					}
+				}
+			}
+
+			// Open output lazily for files so errors never truncate existing files.
 			var outWriter io.Writer
 			var outCloser io.Closer
 			if opts.OutFile != "" {
-				f, err := os.Create(opts.OutFile)
-				if err != nil {
-					return fmt.Errorf("can't open %s: %w", opts.OutFile, err)
-				}
-				outWriter = f
-				outCloser = f
+				lf := &lazyOutFile{path: opts.OutFile}
+				outWriter = lf
+				outCloser = lf
 			} else {
 				outWriter = cmd.OutOrStdout()
-				outCloser = nil
 			}
-			defer func() {
-				if outCloser != nil {
-					outCloser.Close()
-				}
-			}()
 
 			// Buffer output for performance
 			bufOut := bufio.NewWriter(outWriter)
-			defer bufOut.Flush()
-
 			if err := Decompress(input, bufOut, opts); err != nil {
+				if outCloser != nil {
+					_ = outCloser.Close()
+				}
 				return err
 			}
-
+			if err := bufOut.Flush(); err != nil {
+				if outCloser != nil {
+					_ = outCloser.Close()
+				}
+				return fmt.Errorf("flushing output: %w", err)
+			}
+			if outCloser != nil {
+				if err := outCloser.Close(); err != nil {
+					return fmt.Errorf("closing output %s: %w", opts.OutFile, err)
+				}
+			}
 			return nil
 		},
 	}
 
-	binder.SetTo(cmd.Flags())
-	_ = cmd.Flags().MarkHidden("cpuprofile")
+	flags := cmd.Flags()
+	flags.StringVar(&opts.OutFile, "outfile", "", "Write output to NAME")
+	flags.BoolVar(&opts.Verbose, "verbose", false, "Verbose output")
+	flags.BoolVar(&opts.Debug, "debug", false, "Emit debug output")
+	flags.BoolVar(&opts.Grayscale, "grayscale", false, "Force grayscale output")
+	flags.BoolVar(&opts.ForceRGB, "rgb", false, "Force RGB output")
+	flags.IntVar(&opts.NumColors, "colors", 0, "Reduce image to no more than N colors")
+	flags.BoolVar(&opts.Fast, "fast", false, "Fast, low-quality processing")
+	flags.BoolVar(&opts.NoSmooth, "nosmooth", false, "Don't use high-quality upsampling")
+	flags.BoolVar(&opts.OnePass, "onepass", false, "Use 1-pass quantization")
+	flags.StringVar(&opts.DctMethod, "dct", "", "IDCT method: int, fast, float")
+	flags.StringVar(&opts.DitherMode, "dither", "", "Dithering: fs, none, ordered")
+	flags.StringVar(&opts.MapFile, "map", "", "Map to colors from a GIF/PPM file")
+	flags.StringVar(&opts.MaxMemory, "maxmemory", "", "Maximum memory (KB or MB with m)")
+	flags.StringVar(&opts.Scale, "scale", "", "Scale output image by fraction M/N")
+	flags.StringVar(&opts.InputColorSpace, "input-colorspace", "auto", "Interpret JPEG samples as auto, grayscale, rgb, ycbcr, cmyk, ycck, big-gamut-rgb, or big-gamut-ycbcr")
+	flags.StringVar(&opts.OutputColorSpace, "output-colorspace", "auto", "Force output samples as auto, grayscale, rgb, ycbcr, cmyk, ycck, big-gamut-rgb, or big-gamut-ycbcr")
+	flags.StringVar(&opts.ColorTransform, "color-transform", "auto", "Inverse color transform: auto, none, subtract-green")
+	flags.StringVar(&opts.Compatibility, "compatibility", "default", "Compatibility profile: default, ijg9, libjpeg-turbo, poppler-pdf")
+	flags.BoolVar(&opts.TurboFancy, "turbo-fancy", false, "Deprecated alias for --compatibility poppler-pdf")
+	flags.StringVar(&opts.CPUProfile, "cpuprofile", "", "Write CPU profile to FILE")
+
+	registerFormat := func(name string, flag *bool, format output.Format, usage string) {
+		flags.Var(&formatFlagValue{target: &opts.Format, flag: flag, format: format}, name, usage)
+		flags.Lookup(name).NoOptDefVal = "true"
+	}
+	registerFormat("ppm", &opts.FmtPPM, output.FormatPPM, "Output PPM/PGM format")
+	registerFormat("pnm", &opts.FmtPNM, output.FormatPPM, "Output PPM/PGM format")
+	registerFormat("bmp", &opts.FmtBMP, output.FormatBMP, "Output BMP format")
+	registerFormat("os2", &opts.FmtOS2, output.FormatBMPOS2, "Output OS/2 BMP format")
+	registerFormat("gif", &opts.FmtGIF, output.FormatGIF, "Output GIF format")
+	registerFormat("gif0", &opts.FmtGIF0, output.FormatGIF0, "Output uncompressed GIF format")
+	registerFormat("targa", &opts.FmtTarga, output.FormatTarga, "Output Targa format")
+	registerFormat("rle", &opts.FmtRLE, output.FormatRLE, "Output RLE format")
+
+	_ = flags.MarkHidden("cpuprofile")
 	return cmd
 }
 
@@ -238,10 +283,17 @@ func startCPUProfile(path string) (func(), error) {
 // Decompress reads a JPEG from input and writes the decoded image to out
 // in the requested format.
 func Decompress(input io.Reader, out io.Writer, opts *Options) error {
+	if opts == nil {
+		opts = &Options{Format: output.FormatPPM}
+	}
+	format := opts.Format
+	if format == "" {
+		format = output.FormatPPM
+	}
 	if err := validateUnsupportedOptions(opts); err != nil {
 		return err
 	}
-	decodeOptions, err := decoderOptions(opts)
+	decodeOptions, maxMemBytes, err := decoderOptions(opts)
 	if err != nil {
 		return err
 	}
@@ -261,7 +313,7 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 	}
 
 	// Create the output format writer
-	w, err := output.NewWriter(opts.Format)
+	w, err := output.NewWriter(format)
 	if err != nil {
 		return fmt.Errorf("creating output writer: %w", err)
 	}
@@ -308,30 +360,58 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 		Height:        outputHeight,
 		NumComponents: outputComponents,
 		ColorSpace:    colorSpace,
+		InvertedCMYK:  header.SawAdobeMarker,
+		XDensity:      int(header.XDensity),
+		YDensity:      int(header.YDensity),
+		DensityUnit:   int(header.DensityUnit),
 		DataPrecision: 8,
 	}
 
-	quantizeOptions, err := prepareQuantization(opts, info, colormap)
+	quantizeOptions, err := prepareQuantization(opts, format, info, colormap)
 	if err != nil {
 		return err
 	}
 
 	if opts.Verbose {
-		fmt.Fprintf(os.Stderr, "Input: %dx%d, %d components\n",
-			header.Width, header.Height, header.InputComponents)
-		fmt.Fprintf(os.Stderr, "Output: %dx%d, %d components\n",
+		stderr := opts.Stderr
+		if stderr == nil {
+			stderr = os.Stderr
+		}
+		inW, inH := header.ImageWidth, header.ImageHeight
+		if inW == 0 {
+			inW = header.Width
+		}
+		if inH == 0 {
+			inH = header.Height
+		}
+		fmt.Fprintf(stderr, "Input: %dx%d, %d components\n",
+			inW, inH, header.InputComponents)
+		fmt.Fprintf(stderr, "Output: %dx%d, %d components\n",
 			outputWidth, outputHeight, outputComponents)
-		fmt.Fprintf(os.Stderr, "Output format: %s\n", opts.Format)
+		fmt.Fprintf(stderr, "Output format: %s\n", format)
 		if opts.Grayscale {
-			fmt.Fprintf(os.Stderr, "Color space: grayscale\n")
+			fmt.Fprintf(stderr, "Color space: grayscale\n")
 		}
 		if opts.NumColors > 0 {
-			fmt.Fprintf(os.Stderr, "Colors: %d\n", opts.NumColors)
+			fmt.Fprintf(stderr, "Colors: %d\n", opts.NumColors)
 		}
 	}
 
+	if outputWidth <= 0 || outputHeight <= 0 || outputComponents <= 0 {
+		return fmt.Errorf("%w: invalid decoded dimensions %dx%dx%d", djpeg.ErrInvalidJPEG, outputWidth, outputHeight, outputComponents)
+	}
+	if int64(outputWidth) > math.MaxInt64/int64(outputComponents) {
+		return fmt.Errorf("%w: output row stride overflow", djpeg.ErrMemoryLimit)
+	}
+	rowStride := outputWidth * outputComponents
+
 	if info.QuantizeColors {
-		rows, err := readDecodedRows(dec, outputHeight, outputWidth*outputComponents)
+		if maxMemBytes > 0 {
+			if int64(outputHeight) > math.MaxInt64/int64(rowStride) || int64(outputHeight)*int64(rowStride) > maxMemBytes {
+				return fmt.Errorf("%w: quantized output buffer exceeds maxmemory %d", djpeg.ErrMemoryLimit, maxMemBytes)
+			}
+		}
+		rows, err := readDecodedRows(dec, outputHeight, rowStride)
 		if err != nil {
 			return err
 		}
@@ -359,13 +439,24 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 		return nil
 	}
 
+	// For buffered output writers (BMP, OS/2, GIF, RLE), enforce maxmemory before allocating full frame.
+	if maxMemBytes > 0 && formatBuffersFullFrame(format) {
+		bytesPerPx := int64(3)
+		if colorSpace == output.ColorSpaceGrayscale {
+			bytesPerPx = 1
+		}
+		est := int64(outputHeight) * int64(outputWidth) * bytesPerPx
+		if est > maxMemBytes {
+			return fmt.Errorf("%w: %s output buffer needs %d bytes, limit is %d", djpeg.ErrMemoryLimit, format, est, maxMemBytes)
+		}
+	}
+
 	// Start the output writer
 	if err := w.Start(out, info); err != nil {
 		return fmt.Errorf("starting output: %w", err)
 	}
 
 	// Read and write scanlines
-	rowStride := outputWidth * outputComponents
 	scanline := make([]byte, rowStride)
 	for y := 0; y < outputHeight; y++ {
 		n, err := dec.ReadScanlines([][]byte{scanline})
@@ -373,7 +464,6 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 			return fmt.Errorf("reading scanline %d: %w", y, err)
 		}
 		if n == 0 {
-			// End of image or error
 			break
 		}
 		if err := w.WriteScanline(scanline); err != nil {
@@ -392,7 +482,16 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 	return nil
 }
 
-func prepareQuantization(opts *Options, info *output.ImageInfo, colormap *output.Colormap) (output.QuantizeOptions, error) {
+func formatBuffersFullFrame(format output.Format) bool {
+	switch format {
+	case output.FormatBMP, output.FormatBMPOS2, output.FormatGIF, output.FormatGIF0, output.FormatRLE:
+		return true
+	default:
+		return false
+	}
+}
+
+func prepareQuantization(opts *Options, format output.Format, info *output.ImageInfo, colormap *output.Colormap) (output.QuantizeOptions, error) {
 	dither, err := output.ParseDitherMode(opts.DitherMode)
 	if err != nil {
 		return output.QuantizeOptions{}, fmt.Errorf("%w: %v", djpeg.ErrInvalidOption, err)
@@ -400,7 +499,7 @@ func prepareQuantization(opts *Options, info *output.ImageInfo, colormap *output
 
 	desiredColors := opts.NumColors
 	quantize := desiredColors > 0 || colormap != nil
-	if (opts.Format == output.FormatGIF || opts.Format == output.FormatGIF0) && colorSpaceNeedsGIFPalette(info.ColorSpace) {
+	if (format == output.FormatGIF || format == output.FormatGIF0) && colorSpaceNeedsGIFPalette(info.ColorSpace) {
 		quantize = true
 		if desiredColors == 0 && colormap == nil {
 			desiredColors = 256
@@ -489,18 +588,19 @@ func validateUnsupportedOptions(opts *Options) error {
 	}
 }
 
-func decoderOptions(opts *Options) ([]djpeg.Option, error) {
+func decoderOptions(opts *Options) ([]djpeg.Option, int64, error) {
 	if opts == nil {
-		return nil, nil
+		return nil, 0, nil
 	}
 	decodeOptions := make([]djpeg.Option, 0, 4)
+	var maxMemBytes int64
 	if opts.Fast {
 		decodeOptions = append(decodeOptions, djpeg.WithFast())
 	}
 	if opts.Compatibility != "" {
 		mode, err := djpeg.ParseCompatibilityMode(opts.Compatibility)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		decodeOptions = append(decodeOptions, djpeg.WithCompatibility(mode))
 	}
@@ -513,21 +613,22 @@ func decoderOptions(opts *Options) ([]djpeg.Option, error) {
 	if opts.MaxMemory != "" {
 		limit, err := djpeg.ParseMemoryLimit(opts.MaxMemory)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
+		maxMemBytes = limit
 		decodeOptions = append(decodeOptions, djpeg.WithMaxMemory(limit))
 	}
 	if opts.Scale != "" {
 		numerator, denominator, err := djpeg.ParseScale(opts.Scale)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		decodeOptions = append(decodeOptions, djpeg.WithScale(numerator, denominator))
 	}
 	if opts.DctMethod != "" {
 		method, err := djpeg.ParseIDCTMethod(opts.DctMethod)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		decodeOptions = append(decodeOptions, djpeg.WithIDCT(method))
 	}
@@ -540,23 +641,25 @@ func decoderOptions(opts *Options) ([]djpeg.Option, error) {
 	if opts.InputColorSpace != "" {
 		space, err := djpeg.ParseInputColorSpace(opts.InputColorSpace)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		decodeOptions = append(decodeOptions, djpeg.WithInputColorSpace(space))
 	}
 	if opts.OutputColorSpace != "" {
 		space, err := djpeg.ParseOutputColorSpace(opts.OutputColorSpace)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		decodeOptions = append(decodeOptions, djpeg.WithOutputColorSpace(space))
+		if space != djpeg.ColorSpaceUnknown {
+			decodeOptions = append(decodeOptions, djpeg.WithOutputColorSpace(space))
+		}
 	}
 	if opts.ColorTransform != "" {
 		transform, err := djpeg.ParseColorTransform(opts.ColorTransform)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		decodeOptions = append(decodeOptions, djpeg.WithColorTransform(transform))
 	}
-	return decodeOptions, nil
+	return decodeOptions, maxMemBytes, nil
 }

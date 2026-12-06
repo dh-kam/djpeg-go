@@ -113,6 +113,11 @@ func (d *Decompressor) StartDecompress() error {
 	}
 
 	if d.GlobalState == DStatePreload {
+		if d.master == nil {
+			if err := initMasterDecompress(d); err != nil {
+				return err
+			}
+		}
 		// If file has multiple scans, absorb them all
 		if d.inputCtl.HasMultipleScans {
 			for {
@@ -232,8 +237,17 @@ func (d *Decompressor) HasMultipleScans() bool {
 // Ported from jcomapi.c jpeg_abort().
 func (d *Decompressor) Reset() {
 	d.CompInfo = nil
+	d.NumComponents = 0
+	d.CompsInScan = 0
+	d.CurCompInfo = [domain.MaxCompsInScan]*ComponentInfo{}
 	d.MarkerList = nil
+	d.markerTail = nil
+	d.savedMarkers = 0
+	d.savedBytes = 0
 	d.CoefBits = nil
+	d.OutputWidth = 0
+	d.OutputHeight = 0
+	d.master = nil
 	d.GlobalState = DStateStart
 }
 
@@ -313,7 +327,7 @@ func (d *Decompressor) GetHuffTable(index int, isDC bool) *domain.HuffTable {
 // Component returns a pointer to the component info for the given index,
 // or nil if out of range.
 func (d *Decompressor) Component(index int) *ComponentInfo {
-	if index < 0 || index >= d.NumComponents {
+	if index < 0 || index >= d.NumComponents || index >= len(d.CompInfo) {
 		return nil
 	}
 	return &d.CompInfo[index]
@@ -332,7 +346,7 @@ func (d *Decompressor) IsBaselineJPEG() bool {
 // ValidateHeader performs additional validation after header parsing.
 // Returns an error if any required tables are missing for decompression.
 func (d *Decompressor) ValidateHeader() error {
-	if d.NumComponents <= 0 {
+	if d.NumComponents <= 0 || len(d.CompInfo) < d.NumComponents {
 		return ErrEmptyImage
 	}
 	if d.ImageWidth <= 0 || d.ImageHeight <= 0 {

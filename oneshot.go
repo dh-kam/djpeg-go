@@ -1,7 +1,6 @@
 package djpeg
 
 import (
-	"bytes"
 	"fmt"
 	"image"
 	"io"
@@ -41,14 +40,12 @@ func DecodeRaster(r io.Reader, opts ...Option) (*Raster, error) {
 // DecodeRasterWithOptions decodes a JPEG into a raw raster using an Options
 // value.
 func DecodeRasterWithOptions(r io.Reader, opts *Options) (*Raster, error) {
+	if r == nil {
+		return nil, fmt.Errorf("%w: source reader must not be nil", ErrInvalidOption)
+	}
 	options := optionsFromPointer(opts)
 	if options.RawDataOut {
 		return nil, fmt.Errorf("%w: raw data output requires DecodeRawComponents or Decoder.ReadRawData", ErrInvalidOption)
-	}
-	var err error
-	r, err = oneShotDecodeReader(r)
-	if err != nil {
-		return nil, err
 	}
 	dec := newDecoderWithOptions(r, options)
 	if _, err := dec.ReadHeader(); err != nil {
@@ -59,12 +56,18 @@ func DecodeRasterWithOptions(r io.Reader, opts *Options) (*Raster, error) {
 	}
 
 	cfg := dec.OutputConfig()
+	if cfg.PixelFormat == PixelFormatUnknown {
+		return nil, fmt.Errorf("%w: unsupported output pixel format %s", ErrUnsupported, cfg.PixelFormat)
+	}
+	if err := checkRasterMemoryBudget(options.MaxMemoryBytes, cfg.Width, cfg.Height, cfg.PixelFormat, "output raster"); err != nil {
+		return nil, err
+	}
 	raster := NewRaster(cfg.Width, cfg.Height, cfg.PixelFormat)
+	if raster.Format == PixelFormatUnknown {
+		return nil, fmt.Errorf("%w: output raster dimensions %dx%d overflow", ErrMemoryLimit, cfg.Width, cfg.Height)
+	}
 	if cfg.PixelFormat == PixelFormatIndexed8 {
 		raster.Palette = dec.Palette()
-	}
-	if raster.Format == PixelFormatUnknown {
-		return nil, fmt.Errorf("%w: unsupported output pixel format %s", ErrUnsupported, cfg.PixelFormat)
 	}
 
 	if options.BufferedImage {
@@ -97,17 +100,6 @@ func DecodeRasterWithOptions(r io.Reader, opts *Options) (*Raster, error) {
 	return raster, nil
 }
 
-func oneShotDecodeReader(r io.Reader) (io.Reader, error) {
-	if _, ok := r.(io.ReadSeeker); ok {
-		return r, nil
-	}
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return nil, fmt.Errorf("%w: read JPEG input: %v", ErrInvalidJPEG, err)
-	}
-	return bytes.NewReader(data), nil
-}
-
 // DecodeRawComponents decodes JPEG samples into downsampled component planes
 // using libjpeg-style raw_data_out mode.
 func DecodeRawComponents(r io.Reader, opts ...Option) ([]RawComponent, Config, error) {
@@ -119,13 +111,11 @@ func DecodeRawComponents(r io.Reader, opts ...Option) ([]RawComponent, Config, e
 // DecodeRawComponentsWithOptions decodes JPEG samples into downsampled
 // component planes using an Options value.
 func DecodeRawComponentsWithOptions(r io.Reader, opts *Options) ([]RawComponent, Config, error) {
+	if r == nil {
+		return nil, Config{}, fmt.Errorf("%w: source reader must not be nil", ErrInvalidOption)
+	}
 	options := optionsFromPointer(opts)
 	options.RawDataOut = true
-	var err error
-	r, err = oneShotDecodeReader(r)
-	if err != nil {
-		return nil, Config{}, err
-	}
 	dec := newDecoderWithOptions(r, options)
 	if _, err := dec.ReadHeader(); err != nil {
 		return nil, Config{}, err
@@ -168,6 +158,9 @@ func DecodeCoefficients(r io.Reader, opts ...Option) ([]CoefficientComponent, Co
 // DecodeCoefficientsWithOptions decodes JPEG entropy data into quantized DCT
 // coefficient blocks using an Options value.
 func DecodeCoefficientsWithOptions(r io.Reader, opts *Options) ([]CoefficientComponent, Config, error) {
+	if r == nil {
+		return nil, Config{}, fmt.Errorf("%w: source reader must not be nil", ErrInvalidOption)
+	}
 	dec := newDecoderWithOptions(r, optionsFromPointer(opts))
 	cfg, err := dec.ReadHeader()
 	if err != nil {
@@ -188,6 +181,9 @@ func DecodeRasterConfig(r io.Reader, opts ...Option) (Config, error) {
 
 // DecodeRasterConfigWithOptions reads JPEG metadata using an Options value.
 func DecodeRasterConfigWithOptions(r io.Reader, opts *Options) (Config, error) {
+	if r == nil {
+		return Config{}, fmt.Errorf("%w: source reader must not be nil", ErrInvalidOption)
+	}
 	dec := newDecoderWithOptions(r, optionsFromPointer(opts))
 	return dec.ReadHeader()
 }

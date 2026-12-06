@@ -8,6 +8,12 @@ import (
 	"strings"
 )
 
+const (
+	maxPPMMapPixels    = 16 << 20 // 16M pixels safety cap for -map PPM files
+	maxPPMCommentBytes = 1 << 20  // 1 MiB comment line cap
+	maxPPMHeaderDigits = 10       // max decimal digits for header integer
+)
+
 // ReadColorMap reads a color map from an external file (GIF or PPM format).
 // This is used by the "-map" option to specify a target palette for
 // color quantization. It returns a Colormap with the unique colors found.
@@ -16,6 +22,9 @@ import (
 //   - 'G': GIF file (global colormap is extracted)
 //   - 'P': PPM file (unique pixels are collected)
 func ReadColorMap(r io.Reader) (*Colormap, error) {
+	if r == nil {
+		return nil, fmt.Errorf("reading color map: nil reader")
+	}
 	br := bufio.NewReader(r)
 
 	// Peek at the first byte to determine format
@@ -37,8 +46,8 @@ func ReadColorMap(r io.Reader) (*Colormap, error) {
 // readGIFColormap extracts the global colormap from a GIF file.
 func readGIFColormap(br *bufio.Reader) (*Colormap, error) {
 	// Read rest of GIF header: "IF87a" or "IF89a"
-	header := make([]byte, 5)
-	if _, err := io.ReadFull(br, header); err != nil {
+	var header [5]byte
+	if _, err := io.ReadFull(br, header[:]); err != nil {
 		return nil, fmt.Errorf("reading GIF header: %w", err)
 	}
 	if header[0] != 'I' || header[1] != 'F' {
@@ -46,8 +55,8 @@ func readGIFColormap(br *bufio.Reader) (*Colormap, error) {
 	}
 
 	// Read Logical Screen Descriptor (7 bytes)
-	lsd := make([]byte, 7)
-	if _, err := io.ReadFull(br, lsd); err != nil {
+	var lsd [7]byte
+	if _, err := io.ReadFull(br, lsd[:]); err != nil {
 		return nil, fmt.Errorf("reading GIF screen descriptor: %w", err)
 	}
 
@@ -62,9 +71,9 @@ func readGIFColormap(br *bufio.Reader) (*Colormap, error) {
 	mapG := make([]uint8, gctSize)
 	mapB := make([]uint8, gctSize)
 
+	var rgb [3]byte
 	for i := 0; i < gctSize; i++ {
-		rgb := make([]byte, 3)
-		if _, err := io.ReadFull(br, rgb); err != nil {
+		if _, err := io.ReadFull(br, rgb[:]); err != nil {
 			return nil, fmt.Errorf("reading GIF colormap entry %d: %w", i, err)
 		}
 		mapR[i] = rgb[0]
@@ -75,17 +84,19 @@ func readGIFColormap(br *bufio.Reader) (*Colormap, error) {
 	return &Colormap{
 		Maps:      [][]uint8{mapR, mapG, mapB},
 		NumColors: gctSize,
+		RGBSource: true,
 	}, nil
 }
 
 // readPPMColormap reads a PPM file and collects all unique pixel colors.
-// Note: reading a large PPM file will be slow. Typically the map file
-// should contain just one pixel of each desired color.
 func readPPMColormap(br *bufio.Reader) (*Colormap, error) {
 	// Read the format character after 'P'
 	fmtChar, err := br.ReadByte()
 	if err != nil {
 		return nil, fmt.Errorf("reading PPM format: %w", err)
+	}
+	if fmtChar != '3' && fmtChar != '6' {
+		return nil, fmt.Errorf("unsupported PPM format P%c", fmtChar)
 	}
 
 	w, err := readPBMInteger(br)
@@ -107,30 +118,38 @@ func readPPMColormap(br *bufio.Reader) (*Colormap, error) {
 	if maxval != 255 {
 		return nil, fmt.Errorf("PPM maxval %d not supported (only 255)", maxval)
 	}
-
-	if err := skipPBMWhitespaceAndComments(br); err != nil {
-		return nil, err
+	if w > maxPPMMapPixels/h {
+		return nil, fmt.Errorf("PPM colormap dimensions %dx%d exceed maximum pixel count", w, h)
 	}
+	totalPixels := w * h
 
-	// Collect unique colors
-	colorSet := make(map[[3]uint8]bool)
+	// Collect unique colors (at most 256 allowed in a palette).
+	colorSet := make(map[[3]uint8]bool, 256)
 	var mapR, mapG, mapB []uint8
 
 	switch fmtChar {
 	case '3': // text PPM
-		scanner := bufio.NewScanner(br)
-		scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
-			return bufio.ScanWords(data, atEOF)
-		})
-		for i := 0; i < w*h; i++ {
-			r := scanPPMValue(scanner)
-			g := scanPPMValue(scanner)
-			b := scanPPMValue(scanner)
-			if r < 0 || g < 0 || b < 0 {
+		if err := skipPBMWhitespaceAndComments(br); err != nil {
+			return nil, err
+		}
+		for i := 0; i < totalPixels; i++ {
+			r, err := readPBMInteger(br)
+			if err != nil || r < 0 || r > 255 {
+				return nil, fmt.Errorf("invalid PPM text data")
+			}
+			g, err := readPBMInteger(br)
+			if err != nil || g < 0 || g > 255 {
+				return nil, fmt.Errorf("invalid PPM text data")
+			}
+			b, err := readPBMInteger(br)
+			if err != nil || b < 0 || b > 255 {
 				return nil, fmt.Errorf("invalid PPM text data")
 			}
 			key := [3]uint8{uint8(r), uint8(g), uint8(b)}
 			if !colorSet[key] {
+				if len(mapR) >= 256 {
+					return nil, fmt.Errorf("PPM colormap has more than 256 unique colors")
+				}
 				colorSet[key] = true
 				mapR = append(mapR, key[0])
 				mapG = append(mapG, key[1])
@@ -138,29 +157,57 @@ func readPPMColormap(br *bufio.Reader) (*Colormap, error) {
 			}
 		}
 
-	case '6': // raw PPM
-		for i := 0; i < w*h; i++ {
-			rgb := make([]byte, 3)
-			if _, err := io.ReadFull(br, rgb); err != nil {
+	case '6': // raw PPM: exactly one whitespace byte separates maxval from binary pixel data
+		sep, err := br.ReadByte()
+		if err != nil {
+			return nil, fmt.Errorf("reading PPM header separator: %w", err)
+		}
+		if sep != ' ' && sep != '\t' && sep != '\n' && sep != '\r' {
+			return nil, fmt.Errorf("expected whitespace after PPM maxval, got %q", sep)
+		}
+		var rgb [3]byte
+		for i := 0; i < totalPixels; i++ {
+			if _, err := io.ReadFull(br, rgb[:]); err != nil {
 				return nil, fmt.Errorf("reading PPM pixel data: %w", err)
 			}
 			key := [3]uint8{rgb[0], rgb[1], rgb[2]}
 			if !colorSet[key] {
+				if len(mapR) >= 256 {
+					return nil, fmt.Errorf("PPM colormap has more than 256 unique colors")
+				}
 				colorSet[key] = true
 				mapR = append(mapR, key[0])
 				mapG = append(mapG, key[1])
 				mapB = append(mapB, key[2])
 			}
 		}
+	}
 
-	default:
-		return nil, fmt.Errorf("unsupported PPM format P%c", fmtChar)
+	if len(mapR) == 0 {
+		return nil, fmt.Errorf("PPM colormap contains no colors")
 	}
 
 	return &Colormap{
 		Maps:      [][]uint8{mapR, mapG, mapB},
 		NumColors: len(mapR),
+		RGBSource: true,
 	}, nil
+}
+
+func skipPPMComment(br *bufio.Reader) error {
+	for n := 0; n < maxPPMCommentBytes; n++ {
+		b, err := br.ReadByte()
+		if err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+		if b == '\n' {
+			return nil
+		}
+	}
+	return fmt.Errorf("PPM comment exceeds maximum length")
 }
 
 // readPBMInteger reads an unsigned decimal integer from a PBM/PPM stream,
@@ -173,13 +220,13 @@ func readPBMInteger(br *bufio.Reader) (int, error) {
 			return 0, err
 		}
 		if b == '#' {
-			// Skip comment line
-			line, _ := br.ReadString('\n')
-			_ = line
+			if err := skipPPMComment(br); err != nil {
+				return 0, err
+			}
 			continue
 		}
 		if b >= '0' && b <= '9' {
-			br.UnreadByte()
+			_ = br.UnreadByte()
 			break
 		}
 		if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
@@ -188,7 +235,7 @@ func readPBMInteger(br *bufio.Reader) (int, error) {
 		return 0, fmt.Errorf("unexpected character %q in PPM header", b)
 	}
 
-	// Read digits
+	// Read digits (bounded)
 	var digits strings.Builder
 	for {
 		b, err := br.ReadByte()
@@ -196,9 +243,12 @@ func readPBMInteger(br *bufio.Reader) (int, error) {
 			break
 		}
 		if b >= '0' && b <= '9' {
+			if digits.Len() >= maxPPMHeaderDigits {
+				return 0, fmt.Errorf("integer in PPM header too long")
+			}
 			digits.WriteByte(b)
 		} else {
-			br.UnreadByte()
+			_ = br.UnreadByte()
 			break
 		}
 	}
@@ -216,7 +266,7 @@ func skipPBMWhitespaceAndComments(br *bufio.Reader) error {
 			return err
 		}
 		if b == '#' {
-			if _, err := br.ReadString('\n'); err != nil && err != io.EOF {
+			if err := skipPPMComment(br); err != nil {
 				return err
 			}
 			continue
@@ -226,16 +276,4 @@ func skipPBMWhitespaceAndComments(br *bufio.Reader) error {
 		}
 		return br.UnreadByte()
 	}
-}
-
-// scanPPMValue reads one integer value from a text PPM scanner.
-func scanPPMValue(scanner *bufio.Scanner) int {
-	if scanner.Scan() {
-		v, err := strconv.Atoi(strings.TrimSpace(scanner.Text()))
-		if err != nil {
-			return -1
-		}
-		return v
-	}
-	return -1
 }

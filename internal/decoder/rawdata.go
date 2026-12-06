@@ -2,6 +2,7 @@ package decoder
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/dh-kam/djpeg-go/internal/marker"
 )
@@ -15,13 +16,18 @@ func (dec *Decoder) ReadRawData() ([]RawComponent, error) {
 	}
 	if !dec.allDecoded {
 		for dec.currentIMCURow < dec.totalIMCURows {
-			dec.decodeIMCURow()
+			if err := dec.decodeIMCURow(); err != nil {
+				return nil, err
+			}
 			dec.currentIMCURow++
 		}
 		dec.allDecoded = true
 	}
 
-	out := dec.rawComponentsForIMCURows(0, dec.totalIMCURows)
+	out, err := dec.rawComponentsForIMCURows(0, dec.d.TotalIMCURows)
+	if err != nil {
+		return nil, err
+	}
 	dec.d.OutputScanline = dec.d.OutputHeight
 	return out, nil
 }
@@ -41,23 +47,41 @@ func (dec *Decoder) ReadRawDataRows(maxLines int) ([]RawComponent, int, error) {
 		return nil, 0, nil
 	}
 
-	iMCURow := dec.currentIMCURow
-	if !dec.allDecoded {
-		dec.decodeIMCURow()
+	// For a single-component sequential scan with VSampFactor > 1, each scan
+	// MCU row covers one block row while one iMCU row covers VSampFactor rows.
+	scanRowsPerIMCU := 1
+	if dec.d.CompsInScan == 1 && dec.d.NumComponents == 1 && dec.d.CurCompInfo[0] != nil {
+		c0 := dec.d.CurCompInfo[0]
+		if c0.MCUHeight > 0 && c0.VSampFactor > c0.MCUHeight {
+			scanRowsPerIMCU = c0.VSampFactor / c0.MCUHeight
+		}
 	}
-	dec.currentIMCURow++
+
+	iMCURow := dec.currentIMCURow / scanRowsPerIMCU
+	for step := 0; step < scanRowsPerIMCU && dec.currentIMCURow < dec.totalIMCURows; step++ {
+		if !dec.allDecoded {
+			if err := dec.decodeIMCURow(); err != nil {
+				return nil, 0, err
+			}
+		}
+		dec.currentIMCURow++
+	}
 	if dec.currentIMCURow >= dec.totalIMCURows {
 		dec.allDecoded = true
 	}
 
-	out := dec.rawComponentsForIMCURows(iMCURow, iMCURow+1)
+	out, err := dec.rawComponentsForIMCURows(iMCURow, iMCURow+1)
+	if err != nil {
+		return nil, 0, err
+	}
 	dec.d.OutputScanline += linesPerIMCU
 	return out, linesPerIMCU, nil
 }
 
-func (dec *Decoder) rawComponentsForIMCURows(startIMCURow, endIMCURow int) []RawComponent {
+func (dec *Decoder) rawComponentsForIMCURows(startIMCURow, endIMCURow int) ([]RawComponent, error) {
 	components := dec.Components()
 	out := make([]RawComponent, 0, len(components))
+	var reserved int64
 	for i, comp := range components {
 		if i >= len(dec.componentBuf) {
 			continue
@@ -70,8 +94,12 @@ func (dec *Decoder) rawComponentsForIMCURows(startIMCURow, endIMCURow int) []Raw
 		if len(rows) == 0 || len(rows[0]) == 0 {
 			continue
 		}
-		rowStart := startIMCURow * markerComp.MCUHeight * markerComp.DCVScaledSize
-		rowEnd := endIMCURow * markerComp.MCUHeight * markerComp.DCVScaledSize
+		vFactor := markerComp.VSampFactor
+		if vFactor <= 0 {
+			vFactor = markerComp.MCUHeight
+		}
+		rowStart := startIMCURow * vFactor * markerComp.DCVScaledSize
+		rowEnd := endIMCURow * vFactor * markerComp.DCVScaledSize
 		if rowStart < 0 {
 			rowStart = 0
 		}
@@ -86,7 +114,17 @@ func (dec *Decoder) rawComponentsForIMCURows(startIMCURow, endIMCURow int) []Raw
 		}
 		height := rowEnd - rowStart
 		stride := len(rows[0])
-		pix := make([]byte, height*stride)
+		pixLen, err := checkedBufferLen(height, stride)
+		if err != nil {
+			dec.mem.release(reserved)
+			return nil, err
+		}
+		if err := dec.reserveMemory(int64(pixLen), fmt.Sprintf("raw component %d output", i)); err != nil {
+			dec.mem.release(reserved)
+			return nil, err
+		}
+		reserved += int64(pixLen)
+		pix := make([]byte, pixLen)
 		for y := 0; y < height; y++ {
 			copy(pix[y*stride:(y+1)*stride], rows[rowStart+y])
 		}
@@ -102,5 +140,5 @@ func (dec *Decoder) rawComponentsForIMCURows(startIMCURow, endIMCURow int) []Raw
 			Pix:       pix,
 		})
 	}
-	return out
+	return out, nil
 }

@@ -4,17 +4,19 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 )
 
-// bmpWriter writes Windows BMP (bitmap) format.
+// bmpWriter writes Windows BMP (or OS/2 1.x BMP) format.
 //
 // The implementation stores all scanlines in memory so it can write them
 // in bottom-up order as required by the BMP specification. Rows are padded
-// to 4-byte boundaries. Grayscale output uses an 8-bit palette.
+// to 4-byte boundaries. Grayscale and quantized output use an 8-bit palette.
 type bmpWriter struct {
 	w        io.Writer
 	info     *ImageInfo
 	os2      bool
+	indexed  bool
 	rows     [][]byte // buffered pixel rows (top-down order)
 	rowIdx   int      // next row to fill
 	rowWidth int      // bytes per row including padding
@@ -23,17 +25,49 @@ type bmpWriter struct {
 // Start initializes the writer. The actual BMP header is deferred until
 // Finish because we need the complete image data to compute file size.
 func (b *bmpWriter) Start(w io.Writer, info *ImageInfo) error {
+	if err := validateWriterStart(w, info, "bmp"); err != nil {
+		return err
+	}
+	if b.os2 && (info.Width > 65535 || info.Height > 65535) {
+		return fmt.Errorf("bmp: OS/2 BMP dimensions %dx%d exceed 65535", info.Width, info.Height)
+	}
 	b.w = w
 	b.info = info
 
 	switch info.ColorSpace {
 	case ColorSpaceGrayscale:
-		b.rowWidth = (info.Width + 3) &^ 3 // 1 byte per pixel, pad to 4
+		b.indexed = true
 	case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr, ColorSpaceCMYK, ColorSpaceYCCK:
-		b.rowWidth = (info.Width*3 + 3) &^ 3 // 3 bytes per pixel, pad to 4
+		b.indexed = info.QuantizeColors
 	default:
 		return fmt.Errorf("bmp: unsupported color space %d", info.ColorSpace)
 	}
+
+	if info.QuantizeColors {
+		if err := validateColormapForSpace(info.Colormap, info.ColorSpace, "bmp"); err != nil {
+			return err
+		}
+	}
+
+	var rawRow int64
+	if b.indexed {
+		rawRow = int64(info.Width)
+	} else {
+		rawRow = int64(info.Width) * 3
+	}
+	paddedRow := (rawRow + 3) &^ 3
+	_, cmapEntries := b.headerLayout()
+	colorEntrySize := int64(4)
+	dibHeaderSize := int64(40)
+	if b.os2 {
+		colorEntrySize = 3
+		dibHeaderSize = 12
+	}
+	headerSize := int64(14) + dibHeaderSize + int64(cmapEntries)*colorEntrySize
+	if paddedRow > math.MaxUint32 || int64(info.Height) > (math.MaxUint32-headerSize)/paddedRow {
+		return fmt.Errorf("bmp: image %dx%d exceeds 32-bit BMP size limit", info.Width, info.Height)
+	}
+	b.rowWidth = int(paddedRow)
 
 	b.rows = make([][]byte, info.Height)
 	for i := range b.rows {
@@ -43,49 +77,34 @@ func (b *bmpWriter) Start(w io.Writer, info *ImageInfo) error {
 	return nil
 }
 
-// WriteScanline buffers one row of pixel data. For RGB input, the pixels
-// are converted from RGB to BGR order as required by BMP.
+// WriteScanline buffers one row of pixel data. For 24-bit RGB output, pixels
+// are converted from RGB to BGR order as required by BMP. For 8-bit grayscale
+// or quantized output, palette indices are copied directly into the 8-bit row.
 func (b *bmpWriter) WriteScanline(line []byte) error {
+	if b.info == nil {
+		return fmt.Errorf("bmp: writer not started")
+	}
 	if b.rowIdx >= b.info.Height {
 		return fmt.Errorf("bmp: too many scanlines")
+	}
+	need := expectedInputRowBytes(b.info)
+	if len(line) < need {
+		return fmt.Errorf("bmp: scanline has %d bytes, want at least %d", len(line), need)
 	}
 
 	row := b.rows[b.rowIdx]
 	b.rowIdx++
 
-	if b.info.ColorSpace == ColorSpaceGrayscale {
-		// For grayscale, check if we're dealing with quantized data that needs demapping.
-		if b.info.QuantizeColors && b.info.Colormap != nil {
-			cm := b.info.Colormap
-			map0 := cm.Maps[0]
-			for i, idx := range line {
-				row[i] = map0[idx]
-			}
-		} else {
-			copy(row, line)
-		}
-	} else {
-		// RGB -> BGR conversion, or colormapped (palette index) passthrough.
-		if b.info.QuantizeColors && b.info.Colormap != nil {
-			// Quantized color: indices map to RGB palette entries.
-			cm := rgbColormap(b.info.Colormap, b.info.ColorSpace)
-			map0 := cm.Maps[0]
-			map1 := cm.Maps[1]
-			map2 := cm.Maps[2]
-			for i, idx := range line {
-				row[i*3+0] = map2[idx] // B
-				row[i*3+1] = map1[idx] // G
-				row[i*3+2] = map0[idx] // R
-			}
-		} else {
-			// Full-color RGB: swap R and B channels for BGR.
-			line = rgbScanline(line, b.info.Width, b.info.ColorSpace)
-			for i := 0; i < b.info.Width; i++ {
-				row[i*3+0] = line[i*3+2] // B
-				row[i*3+1] = line[i*3+1] // G
-				row[i*3+2] = line[i*3+0] // R
-			}
-		}
+	if b.indexed {
+		copy(row[:b.info.Width], line[:b.info.Width])
+		return nil
+	}
+
+	rgb := rgbScanline(line, b.info.Width, b.info.ColorSpace, b.info.InvertedCMYK)
+	for i := 0; i < b.info.Width; i++ {
+		row[i*3+0] = rgb[i*3+2] // B
+		row[i*3+1] = rgb[i*3+1] // G
+		row[i*3+2] = rgb[i*3+0] // R
 	}
 	return nil
 }
@@ -93,6 +112,9 @@ func (b *bmpWriter) WriteScanline(line []byte) error {
 // Finish writes the BMP file header, optional color table, and pixel data
 // in bottom-up row order.
 func (b *bmpWriter) Finish() error {
+	if b.info == nil {
+		return fmt.Errorf("bmp: writer not started")
+	}
 	bitsPerPixel, cmapEntries := b.headerLayout()
 
 	colorEntrySize := 4
@@ -172,9 +194,37 @@ func (b *bmpWriter) writeWindowsInfoHeader(bitsPerPixel, cmapEntries int) error 
 	binary.LittleEndian.PutUint16(infoHeader[14:16], uint16(bitsPerPixel))
 	// biCompression = 0 (BI_RGB)
 	// biSizeImage = 0 (correct for uncompressed)
-	if b.info.DensityUnit == 2 { // dots/cm -> dots/meter
-		binary.LittleEndian.PutUint32(infoHeader[24:28], uint32(b.info.XDensity)*100)
-		binary.LittleEndian.PutUint32(infoHeader[28:32], uint32(b.info.YDensity)*100)
+	switch b.info.DensityUnit {
+	case 1: // dots/inch -> dots/meter (matching libjpeg wrbmp.c)
+		if b.info.XDensity > 0 {
+			xppm := (uint64(b.info.XDensity)*10000 + 127) / 254
+			if xppm > math.MaxUint32 {
+				xppm = math.MaxUint32
+			}
+			binary.LittleEndian.PutUint32(infoHeader[24:28], uint32(xppm))
+		}
+		if b.info.YDensity > 0 {
+			yppm := (uint64(b.info.YDensity)*10000 + 127) / 254
+			if yppm > math.MaxUint32 {
+				yppm = math.MaxUint32
+			}
+			binary.LittleEndian.PutUint32(infoHeader[28:32], uint32(yppm))
+		}
+	case 2: // dots/cm -> dots/meter
+		if b.info.XDensity > 0 {
+			xppm := uint64(b.info.XDensity) * 100
+			if xppm > math.MaxUint32 {
+				xppm = math.MaxUint32
+			}
+			binary.LittleEndian.PutUint32(infoHeader[24:28], uint32(xppm))
+		}
+		if b.info.YDensity > 0 {
+			yppm := uint64(b.info.YDensity) * 100
+			if yppm > math.MaxUint32 {
+				yppm = math.MaxUint32
+			}
+			binary.LittleEndian.PutUint32(infoHeader[28:32], uint32(yppm))
+		}
 	}
 	binary.LittleEndian.PutUint32(infoHeader[32:36], uint32(cmapEntries))
 	if _, err := b.w.Write(infoHeader); err != nil {
@@ -205,14 +255,13 @@ func (b *bmpWriter) writeColormap(cmapEntries, entrySize int) error {
 		cm := b.info.Colormap
 		switch b.info.ColorSpace {
 		case ColorSpaceGrayscale:
-			// Grayscale palette from colormap
 			map0 := cm.Maps[0]
 			for i := 0; i < cmapEntries; i++ {
 				var v byte
 				if i < cm.NumColors {
 					v = map0[i]
 				} else if i < 256 {
-					v = byte(i) // linear gray fill
+					v = byte(i)
 				}
 				entry[0] = v
 				entry[1] = v
@@ -222,7 +271,7 @@ func (b *bmpWriter) writeColormap(cmapEntries, entrySize int) error {
 				}
 			}
 		case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr, ColorSpaceCMYK, ColorSpaceYCCK:
-			rgbMap := rgbColormap(cm, b.info.ColorSpace)
+			rgbMap := rgbColormap(cm, b.info.ColorSpace, b.info.InvertedCMYK)
 			map0 := rgbMap.Maps[0]
 			map1 := rgbMap.Maps[1]
 			map2 := rgbMap.Maps[2]
@@ -232,7 +281,6 @@ func (b *bmpWriter) writeColormap(cmapEntries, entrySize int) error {
 					entry[1] = map1[i] // G
 					entry[2] = map0[i] // R
 				} else {
-					// Fill remaining entries with gray (128 = CENTERJSAMPLE)
 					entry[0] = 128
 					entry[1] = 128
 					entry[2] = 128

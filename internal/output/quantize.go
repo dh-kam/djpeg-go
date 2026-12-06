@@ -2,6 +2,7 @@ package output
 
 import (
 	"fmt"
+	"image/color"
 	"sort"
 	"strings"
 )
@@ -111,7 +112,7 @@ func quantizeComponents(cs ColorSpace) (int, error) {
 
 func quantizeColormap(rows [][]byte, info *ImageInfo, opts QuantizeOptions) (*Colormap, error) {
 	if opts.Colormap != nil {
-		return normalizeColormap(opts.Colormap, info.ColorSpace)
+		return normalizeColormap(opts.Colormap, info.ColorSpace, info.InvertedCMYK)
 	}
 
 	desired := opts.DesiredColors
@@ -143,7 +144,7 @@ func quantizeColormap(rows [][]byte, info *ImageInfo, opts QuantizeOptions) (*Co
 	}
 }
 
-func normalizeColormap(cm *Colormap, cs ColorSpace) (*Colormap, error) {
+func normalizeColormap(cm *Colormap, cs ColorSpace, invertedCMYK bool) (*Colormap, error) {
 	if cm.NumColors <= 0 {
 		return nil, fmt.Errorf("quantize: empty colormap")
 	}
@@ -171,19 +172,37 @@ func normalizeColormap(cm *Colormap, cs ColorSpace) (*Colormap, error) {
 		}
 		return &Colormap{Maps: [][]uint8{gray}, NumColors: cm.NumColors}, nil
 	case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr:
-		r := make([]byte, cm.NumColors)
-		g := make([]byte, cm.NumColors)
-		b := make([]byte, cm.NumColors)
+		c0 := make([]byte, cm.NumColors)
+		c1 := make([]byte, cm.NumColors)
+		c2 := make([]byte, cm.NumColors)
 		if len(cm.Maps) >= 3 {
-			copy(r, cm.Maps[0][:cm.NumColors])
-			copy(g, cm.Maps[1][:cm.NumColors])
-			copy(b, cm.Maps[2][:cm.NumColors])
+			if cm.RGBSource && cs == ColorSpaceYCbCr {
+				for i := 0; i < cm.NumColors; i++ {
+					c0[i], c1[i], c2[i] = color.RGBToYCbCr(cm.Maps[0][i], cm.Maps[1][i], cm.Maps[2][i])
+				}
+			} else if cm.RGBSource && cs == ColorSpaceBigGamutYCbCr {
+				for i := 0; i < cm.NumColors; i++ {
+					c0[i], c1[i], c2[i] = rgbToBigGamutYCbCr(cm.Maps[0][i], cm.Maps[1][i], cm.Maps[2][i])
+				}
+			} else {
+				copy(c0, cm.Maps[0][:cm.NumColors])
+				copy(c1, cm.Maps[1][:cm.NumColors])
+				copy(c2, cm.Maps[2][:cm.NumColors])
+			}
 		} else {
-			copy(r, cm.Maps[0][:cm.NumColors])
-			copy(g, cm.Maps[0][:cm.NumColors])
-			copy(b, cm.Maps[0][:cm.NumColors])
+			if cs == ColorSpaceYCbCr || cs == ColorSpaceBigGamutYCbCr {
+				copy(c0, cm.Maps[0][:cm.NumColors])
+				for i := 0; i < cm.NumColors; i++ {
+					c1[i] = 128
+					c2[i] = 128
+				}
+			} else {
+				copy(c0, cm.Maps[0][:cm.NumColors])
+				copy(c1, cm.Maps[0][:cm.NumColors])
+				copy(c2, cm.Maps[0][:cm.NumColors])
+			}
 		}
-		return &Colormap{Maps: [][]uint8{r, g, b}, NumColors: cm.NumColors}, nil
+		return &Colormap{Maps: [][]uint8{c0, c1, c2}, NumColors: cm.NumColors}, nil
 	case ColorSpaceCMYK, ColorSpaceYCCK:
 		c := make([]byte, cm.NumColors)
 		m := make([]byte, cm.NumColors)
@@ -195,6 +214,23 @@ func normalizeColormap(cm *Colormap, cs ColorSpace) (*Colormap, error) {
 			copy(m, cm.Maps[1][:cm.NumColors])
 			copy(y, cm.Maps[2][:cm.NumColors])
 			copy(k, cm.Maps[3][:cm.NumColors])
+		case len(cm.Maps) >= 3 && cm.RGBSource:
+			for i := 0; i < cm.NumColors; i++ {
+				ci, mi, yi, ki := color.RGBToCMYK(cm.Maps[0][i], cm.Maps[1][i], cm.Maps[2][i])
+				if cs == ColorSpaceYCCK {
+					if invertedCMYK {
+						c[i], m[i], y[i] = color.RGBToYCbCr(ci, mi, yi)
+						k[i] = 255 - ki
+					} else {
+						c[i], m[i], y[i] = color.RGBToYCbCr(255-ci, 255-mi, 255-yi)
+						k[i] = ki
+					}
+				} else if invertedCMYK {
+					c[i], m[i], y[i], k[i] = 255-ci, 255-mi, 255-yi, 255-ki
+				} else {
+					c[i], m[i], y[i], k[i] = ci, mi, yi, ki
+				}
+			}
 		case len(cm.Maps) >= 3:
 			copy(c, cm.Maps[0][:cm.NumColors])
 			copy(m, cm.Maps[1][:cm.NumColors])
@@ -272,13 +308,13 @@ func makeComponentPalette(components, desired int) *Colormap {
 
 type rgbHistPoint struct {
 	r, g, b          int
-	count            int
+	count            int64
 	sumR, sumG, sumB int64
 }
 
 type rgbColorBox struct {
 	points                 []rgbHistPoint
-	count                  int
+	count                  int64
 	sumR, sumG, sumB       int64
 	minR, maxR, minG, maxG int
 	minB, maxB             int
@@ -325,7 +361,7 @@ func makeRGBMedianCutPalette(rows [][]byte, info *ImageInfo, desired int) (*Colo
 
 func collectRGBHistogram(rows [][]byte, info *ImageInfo) []rgbHistPoint {
 	type rgbBin struct {
-		count            int
+		count            int64
 		sumR, sumG, sumB int64
 	}
 	bins := make(map[uint16]*rgbBin, rgbHistogramCapacity(info.Width, info.Height))
@@ -427,7 +463,7 @@ func splitRGBBox(box rgbColorBox) (rgbColorBox, rgbColorBox, bool) {
 	})
 
 	half := box.count / 2
-	acc := 0
+	var acc int64
 	split := 1
 	for i, p := range box.points {
 		acc += p.count
@@ -559,6 +595,7 @@ func levelValue(i, levels int) byte {
 }
 
 func quantizeNearest(rows, indexed [][]byte, info *ImageInfo, cm *Colormap, adjusted func(x, y int, p []int)) {
+	const maxQuantCache = 65536
 	cache := make(map[uint32]byte)
 	pixel := make([]int, 3)
 	if info.ColorSpace == ColorSpaceCMYK || info.ColorSpace == ColorSpaceYCCK {
@@ -594,7 +631,9 @@ func quantizeNearest(rows, indexed [][]byte, info *ImageInfo, cm *Colormap, adju
 				continue
 			}
 			idx := nearestRGB(pixel[0], pixel[1], pixel[2], cm)
-			cache[key] = idx
+			if len(cache) < maxQuantCache {
+				cache[key] = idx
+			}
 			out[x] = idx
 		}
 	}

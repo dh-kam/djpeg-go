@@ -80,6 +80,7 @@ func (d *Decoder) bufferRawDataOutput() error {
 	if linesPerIMCU <= 0 {
 		return fmt.Errorf("%w: invalid raw data iMCU row height %d", ErrInvalidOption, linesPerIMCU)
 	}
+	var bufferedBytes int64
 	for d.dec.OutputScanline() < d.dec.OutputHeight() {
 		internal, rows, err := d.dec.ReadRawDataRows(linesPerIMCU)
 		if err != nil {
@@ -87,6 +88,12 @@ func (d *Decoder) bufferRawDataOutput() error {
 		}
 		if rows == 0 {
 			break
+		}
+		for _, comp := range internal {
+			bufferedBytes += int64(len(comp.Pix))
+		}
+		if d.opts.MaxMemoryBytes > 0 && bufferedBytes > d.opts.MaxMemoryBytes {
+			return fmt.Errorf("%w: buffered raw data needs %d bytes, limit is %d", ErrMemoryLimit, bufferedBytes, d.opts.MaxMemoryBytes)
 		}
 		components := convertRawComponents(internal)
 		d.rawBufferedRows = append(d.rawBufferedRows, components)
@@ -155,6 +162,9 @@ func appendRawComponents(dst, rows []RawComponent) []RawComponent {
 // ReadCoefficients returns quantized DCT coefficient blocks for each component.
 // It mirrors libjpeg's jpeg_read_coefficients at the facade level.
 func (d *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
+	if err := d.ensureEngine(); err != nil {
+		return nil, err
+	}
 	if d.started {
 		return nil, fmt.Errorf("%w: ReadCoefficients must be called before StartDecompress", ErrInvalidOption)
 	}
@@ -183,7 +193,12 @@ func (d *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
 		return nil, wrapDecodeError("read coefficients", err)
 	}
 	out := make([]CoefficientComponent, len(internal))
+	var coefBytes int64
 	for i, comp := range internal {
+		coefBytes += int64(len(comp.Blocks)) * 128
+		if d.opts.MaxMemoryBytes > 0 && coefBytes > d.opts.MaxMemoryBytes {
+			return nil, fmt.Errorf("%w: coefficient output needs %d bytes, limit is %d", ErrMemoryLimit, coefBytes, d.opts.MaxMemoryBytes)
+		}
 		blocks := make([]CoefficientBlock, len(comp.Blocks))
 		for j, block := range comp.Blocks {
 			copy(blocks[j][:], block[:])

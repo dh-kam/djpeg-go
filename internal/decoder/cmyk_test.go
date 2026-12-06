@@ -93,14 +93,21 @@ func TestValidateUnsupportedFourComponentConversion(t *testing.T) {
 }
 
 func newFourComponentDecoder(jpegCS, outCS domain.ColorSpace) *Decoder {
+	outComps := 4
+	switch outCS {
+	case domain.CSGrayScale:
+		outComps = 1
+	case domain.CSRGB:
+		outComps = 3
+	}
 	d := &marker.Decompressor{
 		ImageWidth:               2,
 		ImageHeight:              1,
 		OutputWidth:              2,
 		OutputHeight:             1,
 		NumComponents:            4,
-		OutputComponents:         4,
-		OutColorComponents:       4,
+		OutputComponents:         outComps,
+		OutColorComponents:       outComps,
 		JPEGColorSpace:           jpegCS,
 		OutColorSpace:            outCS,
 		MaxHSampFactor:           1,

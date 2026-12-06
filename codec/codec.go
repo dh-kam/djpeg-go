@@ -1,34 +1,3 @@
-// Package codec provides a single polymorphic JPEG Decoder interface on top of
-// several interchangeable backends and a config-driven factory that can chain
-// them into an ordered fallback list.
-//
-// Backends:
-//
-//   - BackendDjpeg: the pure-Go libjpeg port in the parent package. It supports
-//     every djpeg.Option.
-//   - BackendStdlib: Go's image/jpeg, normalized into *djpeg.Raster.
-//
-// Everything here is pure Go: neither this package nor the root djpeg package
-// spawns external processes. (An ImageMagick based reference decoder exists
-// only as an internal test helper for rendering-parity checks and is
-// deliberately not reachable through this API.)
-//
-// All backends return the same normalized data:
-//
-//   - Gray8 for one-component images, RGB24 for three-component images and
-//     CMYK32 for four-component images (unless an output color space option
-//     selects another supported layout).
-//   - CMYK32 samples follow the libjpeg convention, i.e. the samples exactly as
-//     the JPEG encoder stored them. Adobe APP14 files store inverted CMYK
-//     (0 means full ink), and that polarity is preserved by every backend.
-//     image/jpeg normalizes Adobe polarity, so the stdlib backend converts it
-//     back; callers see identical sample semantics regardless of which backend
-//     produced the raster.
-//   - DecodeConfig metadata (SawAdobeMarker, AdobeTransform, InputComponents,
-//     ...) is consistent across backends.
-//
-// PDF specific post-processing (DeviceCMYK to RGB conversion, /Decode arrays,
-// ICC tone curves) is intentionally out of scope; it belongs to the caller.
 // Package codec is the recommended entry point for using djpeg-go as an SDK.
 //
 // It puts the pure-Go libjpeg port and Go's image/jpeg behind one Decoder
@@ -86,6 +55,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 
 	djpeg "github.com/dh-kam/djpeg-go"
 )
@@ -234,6 +204,9 @@ func (d *decoder) DecodeConfig(r io.Reader, opts ...djpeg.Option) (djpeg.Config,
 }
 
 func (d *decoder) DecodeRasterContext(ctx context.Context, r io.Reader, opts ...djpeg.Option) (*Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var res Result
 	err := d.run(ctx, r, func(src func() io.Reader) error {
 		return d.try(ctx, func(i int) error {
@@ -254,6 +227,9 @@ func (d *decoder) DecodeRasterContext(ctx context.Context, r io.Reader, opts ...
 }
 
 func (d *decoder) DecodeConfigContext(ctx context.Context, r io.Reader, opts ...djpeg.Option) (*ConfigResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var res ConfigResult
 	err := d.run(ctx, r, func(src func() io.Reader) error {
 		return d.try(ctx, func(i int) error {
@@ -271,7 +247,8 @@ func (d *decoder) DecodeConfigContext(ctx context.Context, r io.Reader, opts ...
 }
 
 // try runs attempt for each backend in order until one succeeds. With a single
-// backend its error is returned unchanged.
+// backend its error is returned unchanged. Caller policy errors (memory limit,
+// invalid options) fail immediately without falling back to another backend.
 func (d *decoder) try(ctx context.Context, attempt func(i int) error) error {
 	var errs []error
 	for i := range d.impls {
@@ -281,6 +258,9 @@ func (d *decoder) try(ctx context.Context, attempt func(i int) error) error {
 		err := attempt(i)
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, djpeg.ErrMemoryLimit) || errors.Is(err, djpeg.ErrInvalidOption) {
+			return err
 		}
 		if len(d.impls) == 1 {
 			return err
@@ -293,6 +273,9 @@ func (d *decoder) try(ctx context.Context, attempt func(i int) error) error {
 // run prepares the input and executes fn. fn receives a factory returning a
 // fresh reader over the full input for each backend attempt.
 func (d *decoder) run(ctx context.Context, r io.Reader, fn func(src func() io.Reader) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("codec: %w", err)
 	}
@@ -326,7 +309,7 @@ func (d *decoder) run(ctx context.Context, r io.Reader, fn func(src func() io.Re
 // readInput buffers r, stopping when ctx is done or the limit is exceeded.
 func readInput(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
 	var src io.Reader = ctxReader{ctx: ctx, r: r}
-	if limit > 0 {
+	if limit > 0 && limit < math.MaxInt64 {
 		src = io.LimitReader(src, limit+1)
 	}
 	data, err := io.ReadAll(src)

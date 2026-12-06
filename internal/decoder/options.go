@@ -58,6 +58,11 @@ func (dec *Decoder) SetInputColorSpace(space string) error {
 	switch strings.ToLower(strings.TrimSpace(space)) {
 	case "", "auto":
 		dec.inputColorSpace.clear()
+		if dec.headerParsed {
+			dec.d.JPEGColorSpace = dec.defaultJPEGColorSpace
+			dec.d.OutColorSpace = dec.defaultOutColorSpace
+			dec.applyOutputColorSpaceOverride()
+		}
 		return nil
 	case "gray", "grey", "grayscale", "greyscale":
 		cs = domain.CSGrayScale
@@ -78,6 +83,7 @@ func (dec *Decoder) SetInputColorSpace(space string) error {
 	}
 	dec.inputColorSpace.set(cs)
 	dec.applyInputColorSpaceOverride()
+	dec.applyOutputColorSpaceOverride()
 	return nil
 }
 
@@ -87,6 +93,17 @@ func (dec *Decoder) SetOutputColorSpace(space string) error {
 	switch strings.ToLower(strings.TrimSpace(space)) {
 	case "", "auto", "default":
 		dec.outputColorSpace.clear()
+		if dec.headerParsed {
+			if inCS, ok := dec.inputColorSpace.get(); ok {
+				if out, ok := domain.DefaultOutputColorSpace(inCS); ok {
+					dec.d.OutColorSpace = out
+				} else {
+					dec.d.OutColorSpace = dec.defaultOutColorSpace
+				}
+			} else {
+				dec.d.OutColorSpace = dec.defaultOutColorSpace
+			}
+		}
 		return nil
 	case "gray", "grey", "grayscale", "greyscale":
 		cs = domain.CSGrayScale
@@ -117,6 +134,9 @@ func (dec *Decoder) SetColorTransform(transform string) error {
 	switch strings.ToLower(strings.TrimSpace(transform)) {
 	case "", "auto", "default":
 		dec.colorTransform.clear()
+		if dec.headerParsed {
+			dec.d.ColorTransform = dec.defaultColorTransform
+		}
 		return nil
 	case "none", "0":
 		ct = domain.CTNone
@@ -181,6 +201,7 @@ func (dec *Decoder) SetMaxMemory(bytes int64) error {
 		return errors.New("jpeg: negative max memory")
 	}
 	dec.mem.limit = bytes
+	dec.d.MaxMarkerBytes = bytes
 	return nil
 }
 

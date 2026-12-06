@@ -39,10 +39,13 @@ jobs:
 
       - name: Calculate next tag
         id: bump
+        env:
+          INPUT_SEMVER: ${{ inputs.semver }}
+          INPUT_UPSTREAM_VERSION: ${{ inputs.upstream_version }}
         shell: bash
         run: |
           git fetch --tags --force
-          tag="$(scripts/bump-up.sh --semver "${{ inputs.semver }}" --upstream-version "${{ inputs.upstream_version }}")"
+          tag="$(scripts/bump-up.sh --semver "${INPUT_SEMVER}" --upstream-version "${INPUT_UPSTREAM_VERSION}")"
           if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
             echo "tag already exists: ${tag}" >&2
             exit 1
@@ -57,17 +60,20 @@ jobs:
         run: make test
 
       - name: Race detector
-        run: go test -race -count=1 . ./codec ./internal/decoder ./internal/entropy ./internal/render
+        run: go test -race -count=1 ./...
 
       - name: Build release binaries
+        env:
+          RELEASE_TAG: ${{ steps.bump.outputs.tag }}
+          INPUT_UPSTREAM_VERSION: ${{ inputs.upstream_version }}
         shell: bash
         run: |
           make clean
           make release \
-            VERSION="${{ steps.bump.outputs.tag }}" \
+            VERSION="${RELEASE_TAG}" \
             COMMIT="${GITHUB_SHA}" \
             DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            UPSTREAM_VERSION="${{ inputs.upstream_version }}"
+            UPSTREAM_VERSION="${INPUT_UPSTREAM_VERSION}"
 
       - name: Write checksums
         shell: bash
@@ -77,35 +83,42 @@ jobs:
           cat SHA256SUMS
 
       - name: Create and push tag
+        env:
+          RELEASE_TAG: ${{ steps.bump.outputs.tag }}
         shell: bash
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "${{ steps.bump.outputs.tag }}" -m "Release ${{ steps.bump.outputs.tag }}"
-          git push origin "${{ steps.bump.outputs.tag }}"
+          git tag -a "${RELEASE_TAG}" -m "Release ${RELEASE_TAG}"
+          git push origin "${RELEASE_TAG}"
 
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.bump.outputs.tag }}
+          INPUT_UPSTREAM_VERSION: ${{ inputs.upstream_version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         shell: bash
         run: |
           args=()
-          if [ "${{ inputs.prerelease }}" = "true" ]; then
+          if [ "${INPUT_PRERELEASE}" = "true" ]; then
             args+=(--prerelease)
           fi
-          gh release create "${{ steps.bump.outputs.tag }}" dist/* \
-            --title "${{ steps.bump.outputs.tag }}" \
+          gh release create "${RELEASE_TAG}" dist/* \
+            --title "${RELEASE_TAG}" \
             --generate-notes \
-            --notes "djpeg-go ${{ steps.bump.outputs.tag }} based on IJG libjpeg ${{ inputs.upstream_version }}. Go module: \`go get github.com/dh-kam/djpeg-go@${{ steps.bump.outputs.tag }}\`. Verify downloads with SHA256SUMS." \
+            --notes "djpeg-go ${RELEASE_TAG} based on IJG libjpeg ${INPUT_UPSTREAM_VERSION}. Go module: \`go get github.com/dh-kam/djpeg-go@${RELEASE_TAG}\`. Verify downloads with SHA256SUMS." \
             "${args[@]}"
 
       - name: Warm the Go module proxy
+        env:
+          RELEASE_TAG: ${{ steps.bump.outputs.tag }}
         shell: bash
         run: |
           # Makes the new version resolvable for `go get` right away.
           for i in 1 2 3; do
             if GOPROXY=https://proxy.golang.org GOFLAGS=-mod=mod \
-              go list -m "github.com/dh-kam/djpeg-go@${{ steps.bump.outputs.tag }}"; then
+              go list -m "github.com/dh-kam/djpeg-go@${RELEASE_TAG}"; then
               exit 0
             fi
             sleep 10

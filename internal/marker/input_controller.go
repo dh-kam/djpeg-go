@@ -22,13 +22,17 @@ func initialSetup(d *Decompressor) error {
 		return ErrImageTooBig
 	}
 
-	// Only 8 to 12 bits data precision are supported
+	// Only 8-bit sample precision is supported by this 8-bit decoder.
+	// Precision outside 8..12 is invalid JPEG; 9..12 is unsupported.
 	if d.DataPrecision < 8 || d.DataPrecision > 12 {
+		return ErrInvalidPrecision
+	}
+	if d.DataPrecision != 8 {
 		return ErrBadPrecision
 	}
 
 	// Check that number of components won't exceed internal array sizes
-	if d.NumComponents > domain.MaxComponents {
+	if d.NumComponents <= 0 || d.NumComponents > domain.MaxComponents || len(d.CompInfo) < d.NumComponents {
 		return ErrComponentCount
 	}
 
@@ -40,6 +44,9 @@ func initialSetup(d *Decompressor) error {
 		if compptr.HSampFactor <= 0 || compptr.HSampFactor > domain.MaxSampFactor ||
 			compptr.VSampFactor <= 0 || compptr.VSampFactor > domain.MaxSampFactor {
 			return ErrBadSampling
+		}
+		if compptr.QuantTblNo < 0 || compptr.QuantTblNo >= domain.NumQuantTbls {
+			return ErrBadDQTIndex
 		}
 		if compptr.HSampFactor > d.MaxHSampFactor {
 			d.MaxHSampFactor = compptr.HSampFactor
@@ -126,6 +133,10 @@ func initialSetup(d *Decompressor) error {
 		}
 	}
 
+	if d.BlockSize != domain.DCTSize {
+		return ErrUnsupported
+	}
+
 	// Initialize DCT scaled sizes to block_size
 	d.MinDCTHScaledSize = d.BlockSize
 	d.MinDCTVScaledSize = d.BlockSize
@@ -175,12 +186,42 @@ func initialSetup(d *Decompressor) error {
 		d.inputCtl.HasMultipleScans = false
 	}
 
+	// Initialize progressive coefficient bit tracking (-1 = not yet received).
+	if d.ProgressiveMode {
+		d.CoefBits = make([][]int, d.NumComponents)
+		for ci := 0; ci < d.NumComponents; ci++ {
+			bits := make([]int, domain.DCTSize2)
+			for i := range bits {
+				bits[i] = -1
+			}
+			d.CoefBits[ci] = bits
+		}
+	}
+
 	return nil
 }
 
 // perScanSetup does computations needed before processing a JPEG scan.
 // Ported from jdinput.c per_scan_setup().
 func perScanSetup(d *Decompressor) error {
+	if d.InputScanNumber > MaxScansInStream {
+		return ErrTooManyScans
+	}
+	if d.CompsInScan <= 0 || d.CompsInScan > domain.MaxCompsInScan {
+		return ErrComponentCount
+	}
+	for ci := 0; ci < d.CompsInScan; ci++ {
+		if d.CurCompInfo[ci] == nil {
+			return ErrBadComponentID
+		}
+	}
+
+	if d.ProgressiveMode {
+		if err := validateProgressiveScan(d); err != nil {
+			return err
+		}
+	}
+
 	if d.CompsInScan == 1 {
 		// Noninterleaved (single-component) scan
 		compptr := d.CurCompInfo[0]
@@ -259,6 +300,40 @@ func perScanSetup(d *Decompressor) error {
 	return nil
 }
 
+// validateProgressiveScan verifies SOS spectral selection and successive
+// approximation parameters (jdhuff.c / jdarith.c) and updates d.CoefBits.
+func validateProgressiveScan(d *Decompressor) error {
+	limSe := d.LimSe
+	if limSe <= 0 || limSe >= domain.DCTSize2 {
+		limSe = domain.DCTSize2 - 1
+	}
+	if d.Ss < 0 || d.Se < 0 || d.Ah < 0 || d.Al < 0 || d.Al > 13 || d.Ah > 13 {
+		return ErrBadProgression
+	}
+	if d.Ss == 0 {
+		if d.Se != 0 {
+			return ErrBadProgression
+		}
+	} else {
+		if d.Se < d.Ss || d.Se > limSe || d.CompsInScan != 1 {
+			return ErrBadProgression
+		}
+	}
+	if d.Ah != 0 && d.Ah-1 != d.Al {
+		return ErrBadProgression
+	}
+	for ci := 0; ci < d.CompsInScan; ci++ {
+		cidx := d.CurCompInfo[ci].ComponentIndex
+		if cidx >= 0 && cidx < len(d.CoefBits) {
+			bits := d.CoefBits[cidx]
+			for k := d.Ss; k <= d.Se && k < len(bits); k++ {
+				bits[k] = d.Al
+			}
+		}
+	}
+	return nil
+}
+
 // latchQuantTables saves a copy of the Q-table referenced by each component.
 // Ported from jdinput.c latch_quant_tables().
 func latchQuantTables(d *Decompressor) error {
@@ -289,6 +364,7 @@ func consumeMarkers(d *Decompressor) (int, error) {
 		return JPEGReachedEOI, nil
 	}
 
+	pseudoScans := 0
 	for {
 		val, err := readMarkers(d)
 		if err != nil {
@@ -297,6 +373,9 @@ func consumeMarkers(d *Decompressor) (int, error) {
 
 		switch val {
 		case JPEGReachedSOS:
+			if d.InputScanNumber > MaxScansInStream {
+				return JPEGSuspended, ErrTooManyScans
+			}
 			if ic.inheaders != 0 { // 1st SOS
 				if ic.inheaders == 1 {
 					if err := initialSetup(d); err != nil {
@@ -304,6 +383,10 @@ func consumeMarkers(d *Decompressor) (int, error) {
 					}
 				}
 				if d.CompsInScan == 0 { // pseudo SOS marker
+					pseudoScans++
+					if pseudoScans > MaxScansInStream {
+						return JPEGSuspended, ErrTooManyScans
+					}
 					ic.inheaders = 2
 					continue
 				}
@@ -313,6 +396,10 @@ func consumeMarkers(d *Decompressor) (int, error) {
 					return JPEGSuspended, ErrEOIExpected
 				}
 				if d.CompsInScan == 0 { // unexpected pseudo SOS marker
+					pseudoScans++
+					if pseudoScans > MaxScansInStream {
+						return JPEGSuspended, ErrTooManyScans
+					}
 					continue
 				}
 				// Start the input pass for this scan
@@ -395,46 +482,56 @@ func initInputController(d *Decompressor) {
 // Ported from jdinput.c jpeg_core_output_dimensions().
 func coreOutputDimensions(d *Decompressor) {
 	// Handle scaling by scale_num/scale_denom relative to block_size
-	scaleNum := int(d.ScaleNum)
-	scaleDenom := int(d.ScaleDenom)
 	blockSize := d.BlockSize
-
-	if blockSize == 0 {
+	if blockSize <= 0 {
 		blockSize = domain.DCTSize
 	}
+	scaleNum := uint64(d.ScaleNum)
+	scaleDenom := uint64(d.ScaleDenom)
+	bs64 := uint64(blockSize)
 
-	if scaleNum*blockSize <= scaleDenom {
-		d.OutputWidth = domain.JDivRoundUp(d.ImageWidth, blockSize)
-		d.OutputHeight = domain.JDivRoundUp(d.ImageHeight, blockSize)
-		d.MinDCTHScaledSize = 1
-		d.MinDCTVScaledSize = 1
+	var scale int
+	if scaleNum == 0 || scaleDenom == 0 {
+		scale = blockSize
 	} else {
-		// Determine the scale factor
-		for scale := 1; scale <= 16; scale++ {
-			if scaleNum*blockSize <= scaleDenom*scale {
-				d.OutputWidth = domain.JDivRoundUp(d.ImageWidth*scale, blockSize)
-				d.OutputHeight = domain.JDivRoundUp(d.ImageHeight*scale, blockSize)
-				d.MinDCTHScaledSize = scale
-				d.MinDCTVScaledSize = scale
+		// Compare scaleNum/scaleDenom against s/blockSize using overflow-safe
+		// float64/uint64 checks; cap at [1, 16].
+		const maxScale = 16
+		matched := false
+		for s := 1; s <= maxScale; s++ {
+			// Check scaleNum * blockSize <= scaleDenom * s without uint64 overflow.
+			if scaleNum <= (^uint64(0))/bs64 && scaleDenom <= (^uint64(0))/uint64(s) {
+				if scaleNum*bs64 <= scaleDenom*uint64(s) {
+					scale = s
+					matched = true
+					break
+				}
+			} else if float64(scaleNum)*float64(bs64) <= float64(scaleDenom)*float64(s) {
+				scale = s
+				matched = true
 				break
 			}
 		}
-		if d.OutputWidth == 0 || d.OutputHeight == 0 {
-			// Default to no scaling if nothing matched
-			d.OutputWidth = d.ImageWidth
-			d.OutputHeight = d.ImageHeight
-			d.MinDCTHScaledSize = blockSize
-			d.MinDCTVScaledSize = blockSize
+		if !matched {
+			scale = maxScale
 		}
 	}
+
+	d.OutputWidth = domain.JDivRoundUp(d.ImageWidth*scale, blockSize)
+	d.OutputHeight = domain.JDivRoundUp(d.ImageHeight*scale, blockSize)
+	d.MinDCTHScaledSize = scale
+	d.MinDCTVScaledSize = scale
 
 	// Recompute per-component IDCT scaling. IJG 9f scales chroma up in
 	// the IDCT when fancy upsampling is enabled so the upsampler can often
 	// run at 1:1.
-	for ci := 0; ci < d.NumComponents; ci++ {
+	for ci := 0; ci < d.NumComponents && ci < len(d.CompInfo); ci++ {
 		compptr := &d.CompInfo[ci]
+		if compptr.HSampFactor <= 0 || compptr.VSampFactor <= 0 {
+			continue
+		}
 		hSize := 1
-		if !d.RawDataOut {
+		if !d.RawDataOut && d.MaxHSampFactor > 0 {
 			threshold := domain.DCTSize / 2
 			if d.DoFancyUpsampling && !d.DisableChromaIDCTScaling {
 				threshold = domain.DCTSize
@@ -447,7 +544,7 @@ func coreOutputDimensions(d *Decompressor) {
 		compptr.DCHScaledSize = d.MinDCTHScaledSize * hSize
 
 		vSize := 1
-		if !d.RawDataOut {
+		if !d.RawDataOut && d.MaxVSampFactor > 0 {
 			threshold := domain.DCTSize / 2
 			if d.DoFancyUpsampling && !d.DisableChromaIDCTScaling {
 				threshold = domain.DCTSize
@@ -466,13 +563,17 @@ func coreOutputDimensions(d *Decompressor) {
 		}
 
 		compptr.MCUSampleWidth = compptr.MCUWidth * compptr.DCHScaledSize
-		compptr.DownsampledWidth = domain.JDivRoundUp(
-			d.ImageWidth*compptr.HSampFactor*compptr.DCHScaledSize,
-			d.MaxHSampFactor*d.BlockSize,
-		)
-		compptr.DownsampledHeight = domain.JDivRoundUp(
-			d.ImageHeight*compptr.VSampFactor*compptr.DCVScaledSize,
-			d.MaxVSampFactor*d.BlockSize,
-		)
+		if d.MaxHSampFactor > 0 {
+			compptr.DownsampledWidth = domain.JDivRoundUp(
+				d.ImageWidth*compptr.HSampFactor*compptr.DCHScaledSize,
+				d.MaxHSampFactor*blockSize,
+			)
+		}
+		if d.MaxVSampFactor > 0 {
+			compptr.DownsampledHeight = domain.JDivRoundUp(
+				d.ImageHeight*compptr.VSampFactor*compptr.DCVScaledSize,
+				d.MaxVSampFactor*blockSize,
+			)
+		}
 	}
 }

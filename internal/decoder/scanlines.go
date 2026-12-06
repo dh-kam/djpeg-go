@@ -13,7 +13,7 @@ func (dec *Decoder) ReadScanlines(scanlines [][]uint8) (int, error) {
 }
 
 func (dec *Decoder) readScanlines(_ *marker.Decompressor, scanlines [][]uint8) (int, error) {
-	if dec.d.GlobalState != marker.DStateScanning {
+	if dec.d.GlobalState != marker.DStateScanning || dec.renderer == nil {
 		return 0, marker.ErrBadState
 	}
 	if dec.d.OutputScanline >= dec.d.OutputHeight {
@@ -23,7 +23,9 @@ func (dec *Decoder) readScanlines(_ *marker.Decompressor, scanlines [][]uint8) (
 	rowsRead := 0
 	if !dec.allDecoded {
 		for dec.currentIMCURow < dec.totalIMCURows {
-			dec.decodeIMCURow()
+			if err := dec.decodeIMCURow(); err != nil {
+				return 0, err
+			}
 			dec.currentIMCURow++
 		}
 		dec.allDecoded = true
@@ -54,7 +56,10 @@ func (dec *Decoder) SkipScanlines(numLines int) (int, error) {
 	if numLines == 0 {
 		return 0, nil
 	}
-	stride := dec.d.OutputWidth * dec.d.OutputComponents
+	stride, err := checkedBufferLen(dec.d.OutputWidth, dec.d.OutputComponents)
+	if err != nil {
+		return 0, err
+	}
 	if stride <= 0 {
 		return 0, nil
 	}
@@ -64,7 +69,15 @@ func (dec *Decoder) SkipScanlines(numLines int) (int, error) {
 	if batchRows > maxBatchRows {
 		batchRows = maxBatchRows
 	}
-	buf := make([]byte, batchRows*stride)
+	bufLen, err := checkedBufferLen(batchRows, stride)
+	if err != nil {
+		return 0, err
+	}
+	if err := dec.reserveMemory(int64(bufLen), "skip scanlines buffer"); err != nil {
+		return 0, err
+	}
+	defer dec.mem.release(int64(bufLen))
+	buf := make([]byte, bufLen)
 	rows := make([][]byte, batchRows)
 	for i := range rows {
 		rows[i] = buf[i*stride : (i+1)*stride]
@@ -91,11 +104,8 @@ func (dec *Decoder) SkipScanlines(numLines int) (int, error) {
 func (dec *Decoder) FinishDecompress() error {
 	err := dec.d.FinishDecompress()
 	if err != nil {
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			dec.releaseDecodeBuffers()
-			return nil
-		}
-		if err.Error() == "jpeg: data source suspension" {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, marker.ErrSuspension) {
+			dec.d.Reset()
 			dec.releaseDecodeBuffers()
 			return nil
 		}
@@ -107,11 +117,15 @@ func (dec *Decoder) FinishDecompress() error {
 
 // ReleaseDecodeBuffers drops decoder-owned scratch buffers after callers finish reading output.
 func (dec *Decoder) ReleaseDecodeBuffers() {
+	if dec.d.GlobalState == marker.DStateScanning || dec.d.GlobalState == marker.DStateRawOK {
+		dec.d.GlobalState = marker.DStateStopping
+	}
 	dec.releaseDecodeBuffers()
 }
 
 func (dec *Decoder) releaseDecodeBuffers() {
 	dec.scanData = nil
+	dec.scanDataReserved = 0
 	dec.mcu = nil
 	dec.idct = nil
 	dec.outputBuf = [16]domain.BlockRow{}

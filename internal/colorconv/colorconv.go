@@ -63,12 +63,15 @@ func NewTablesFor(jpeg, out domain.ColorSpace, c Constants) *Tables {
 	t := &Tables{consts: c}
 	switch out {
 	case domain.CSGrayScale:
-		if jpeg == domain.CSRGB {
+		switch jpeg {
+		case domain.CSRGB, domain.CSBGRGB:
 			t.buildRGBYTables()
+		case domain.CSYCCK:
+			t.buildYCCTables()
 		}
 	case domain.CSRGB:
 		switch jpeg {
-		case domain.CSYCbCr:
+		case domain.CSYCbCr, domain.CSYCCK:
 			t.buildYCCTables()
 		case domain.CSBGYCC:
 			t.buildBigGamutYCCTables()
@@ -76,10 +79,6 @@ func NewTablesFor(jpeg, out domain.ColorSpace, c Constants) *Tables {
 	case domain.CSCMYK:
 		if jpeg == domain.CSYCCK {
 			t.buildYCCTables()
-		}
-	case domain.CSYCCK:
-		if jpeg == domain.CSCMYK {
-			t.buildRGBYTables()
 		}
 	}
 	return t

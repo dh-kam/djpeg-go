@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image/color"
 	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 )
@@ -352,9 +353,10 @@ func WithQuantizationMode(mode QuantizationMode) Option {
 // WithColormap requests palette-indexed output using an externally supplied
 // colormap, mirroring libjpeg's external-colormap quantization mode.
 func WithColormap(palette color.Palette) Option {
+	cloned := clonePalette(palette)
 	return func(opts *Options) {
 		opts.QuantizeColors = true
-		opts.Colormap = clonePalette(palette)
+		opts.Colormap = clonePalette(cloned)
 	}
 }
 
@@ -381,15 +383,18 @@ func WithBufferedImage() Option {
 }
 
 // WithOutputGamma sets libjpeg's output_gamma decompression parameter. A
-// positive value is required; the default is 1.0.
+// positive finite value is required; the default is 1.0. Note that, matching
+// libjpeg 9f's standard 8-bit decoder, output_gamma is recorded in Config and
+// Decoder.OutputGamma without altering sample values.
 func WithOutputGamma(gamma float64) Option {
 	return func(opts *Options) {
 		opts.OutputGamma = gamma
 	}
 }
 
-// WithBlockSmoothing controls libjpeg's do_block_smoothing parameter for
-// progressive output passes.
+// WithBlockSmoothing records libjpeg's do_block_smoothing parameter in Config
+// and Decoder.DoBlockSmoothing. Inter-block progressive smoothing is not
+// applied to output samples.
 func WithBlockSmoothing(enabled bool) Option {
 	return func(opts *Options) {
 		if enabled {
@@ -615,7 +620,20 @@ func optionsFromPointer(opts *Options) Options {
 	if opts == nil {
 		return Options{}
 	}
-	return *opts
+	out := *opts
+	if len(opts.SavedMarkers) > 0 {
+		out.SavedMarkers = append([]SavedMarkerOption(nil), opts.SavedMarkers...)
+	}
+	if len(opts.MarkerProcessors) > 0 {
+		out.MarkerProcessors = append([]MarkerProcessorOption(nil), opts.MarkerProcessors...)
+	}
+	if len(opts.markerHandlers) > 0 {
+		out.markerHandlers = append([]markerHandlerOption(nil), opts.markerHandlers...)
+	}
+	if opts.Colormap != nil {
+		out.Colormap = clonePalette(opts.Colormap)
+	}
+	return out
 }
 
 func (c ColorSpace) outputDecoderName() (string, error) {
@@ -663,8 +681,10 @@ func (o Options) scaleSize() (int, bool, error) {
 	if numerator <= 0 || denominator <= 0 {
 		return 0, false, fmt.Errorf("%w: scale must be positive", ErrInvalidOption)
 	}
+	lhsHi, lhsLo := bits.Mul64(uint64(numerator), 8)
 	for scale := 1; scale <= 16; scale++ {
-		if int64(numerator)*8 <= int64(denominator)*int64(scale) {
+		rhsHi, rhsLo := bits.Mul64(uint64(denominator), uint64(scale))
+		if lhsHi < rhsHi || (lhsHi == rhsHi && lhsLo <= rhsLo) {
 			return scale, scale != 8, nil
 		}
 	}
@@ -682,7 +702,7 @@ func scaledDimensions(width, height, scale int) (int, int, error) {
 		return 0, 0, nil
 	}
 	maxInt := int(^uint(0) >> 1)
-	if width > maxInt/scale || height > maxInt/scale {
+	if width > (maxInt-7)/scale || height > (maxInt-7)/scale {
 		return 0, 0, fmt.Errorf("%w: scaled dimensions overflow", ErrInvalidOption)
 	}
 	return divRoundUp(width*scale, 8), divRoundUp(height*scale, 8), nil

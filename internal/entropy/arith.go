@@ -45,16 +45,16 @@ func (d *ArithDecoder) InitPass(progressiveMode bool, compsInScan int,
 	entropy := &d.State
 
 	// Allocate and initialize statistics areas for each component
-	for ci := 0; ci < compsInScan; ci++ {
+	for ci := 0; ci < compsInScan && ci < len(compInfos) && ci < domain.MaxCompsInScan; ci++ {
 		compptr := compInfos[ci]
 
 		if !progressiveMode || (Ss == 0 && Ah == 0) {
 			tbl := compptr.DCTblNo
-			if entropy.DCStats[tbl] == nil {
-				entropy.DCStats[tbl] = make([]byte, DCStatBins)
-			} else {
-				for i := range entropy.DCStats[tbl] {
-					entropy.DCStats[tbl][i] = 0
+			if tbl >= 0 && tbl < domain.NumArithTbls {
+				if entropy.DCStats[tbl] == nil {
+					entropy.DCStats[tbl] = make([]byte, DCStatBins)
+				} else {
+					clear(entropy.DCStats[tbl])
 				}
 			}
 			entropy.LastDCVal[ci] = 0
@@ -62,11 +62,11 @@ func (d *ArithDecoder) InitPass(progressiveMode bool, compsInScan int,
 		}
 		if (!progressiveMode && limSe != 0) || (progressiveMode && Ss != 0) {
 			tbl := compptr.ACTblNo
-			if entropy.ACStats[tbl] == nil {
-				entropy.ACStats[tbl] = make([]byte, ACStatBins)
-			} else {
-				for i := range entropy.ACStats[tbl] {
-					entropy.ACStats[tbl][i] = 0
+			if tbl >= 0 && tbl < domain.NumArithTbls {
+				if entropy.ACStats[tbl] == nil {
+					entropy.ACStats[tbl] = make([]byte, ACStatBins)
+				} else {
+					clear(entropy.ACStats[tbl])
 				}
 			}
 		}
@@ -82,6 +82,9 @@ func (d *ArithDecoder) InitPass(progressiveMode bool, compsInScan int,
 // Returns 0 or 1 (binary decision).
 // Ported from arith_decode in jdarith.c.
 func (d *ArithDecoder) arithDecode(st []byte, src func() byte, unreadMarker *byte) int {
+	if len(st) == 0 {
+		return 0
+	}
 	e := &d.State
 
 	// Renormalization & data input per section D.2.6
@@ -95,14 +98,21 @@ func (d *ArithDecoder) arithDecode(st []byte, src func() byte, unreadMarker *byt
 			} else {
 				data = src()
 				if data == 0xFF {
-					for {
+					for fill := 0; fill < 1<<20; fill++ {
 						data = src()
 						if data != 0xFF {
 							break
 						}
 					}
-					if data == 0 {
-						data = 0xFF
+					if data == 0xFF {
+						*unreadMarker = 0xD9
+						data = 0
+					} else if data == 0 {
+						if *unreadMarker != 0 {
+							data = 0
+						} else {
+							data = 0xFF
+						}
 					} else {
 						*unreadMarker = data
 						data = 0
@@ -125,7 +135,11 @@ func (d *ArithDecoder) arithDecode(st []byte, src func() byte, unreadMarker *byt
 
 	// Fetch values from compact representation of Table D.3
 	sv := int(st[0])
-	qe := arithTab[sv&0x7F]
+	idx := sv & 0x7F
+	if idx >= len(arithTab) {
+		idx = 0
+	}
+	qe := arithTab[idx]
 	nl := byte(qe & 0xFF)
 	qe >>= 8
 	nm := byte(qe & 0xFF)
@@ -180,14 +194,27 @@ func (d *ArithDecoder) DecodeMCUSequential(
 	if entropy.Ct == -1 {
 		return true // if error, do nothing
 	}
+	if blocksInMCU < 0 || blocksInMCU > len(blocks) || blocksInMCU > len(mcuMembership) ||
+		limSe < 0 || limSe >= domain.DCTSize2 {
+		entropy.Ct = -1
+		return true
+	}
 
 	for blkn := 0; blkn < blocksInMCU; blkn++ {
 		block := &blocks[blkn]
 		ci := mcuMembership[blkn]
+		if ci < 0 || ci >= len(compInfos) || ci >= domain.MaxCompsInScan {
+			entropy.Ct = -1
+			return true
+		}
 		compptr := compInfos[ci]
 
 		// DC coefficient decoding
 		tbl := compptr.DCTblNo
+		if tbl < 0 || tbl >= domain.NumArithTbls || len(entropy.DCStats[tbl]) < DCStatBins {
+			entropy.Ct = -1
+			return true
+		}
 		st := entropy.DCStats[tbl][entropy.DCContext[ci]:]
 
 		if d.arithDecode(st, src, unreadMarker) == 0 {
@@ -243,6 +270,10 @@ func (d *ArithDecoder) DecodeMCUSequential(
 			continue
 		}
 		tbl = compptr.ACTblNo
+		if tbl < 0 || tbl >= domain.NumArithTbls || len(entropy.ACStats[tbl]) < ACStatBins {
+			entropy.Ct = -1
+			return true
+		}
 		k := 0
 
 		for k < limSe {
@@ -347,12 +378,24 @@ func (d *ArithDecoder) decodeMCUDCFirst(
 	if entropy.Ct == -1 {
 		return true
 	}
+	if Al < 0 || Al > 13 || blocksInMCU < 0 || blocksInMCU > len(blocks) || blocksInMCU > len(mcuMembership) {
+		entropy.Ct = -1
+		return true
+	}
 
 	for blkn := 0; blkn < blocksInMCU; blkn++ {
 		block := &blocks[blkn]
 		ci := mcuMembership[blkn]
+		if ci < 0 || ci >= len(compInfos) || ci >= domain.MaxCompsInScan {
+			entropy.Ct = -1
+			return true
+		}
 		compptr := compInfos[ci]
 		tbl := compptr.DCTblNo
+		if tbl < 0 || tbl >= domain.NumArithTbls || len(entropy.DCStats[tbl]) < DCStatBins {
+			entropy.Ct = -1
+			return true
+		}
 		st := entropy.DCStats[tbl][entropy.DCContext[ci]:]
 
 		if d.arithDecode(st, src, unreadMarker) == 0 {
@@ -422,9 +465,17 @@ func (d *ArithDecoder) decodeMCUACFirst(
 	if len(blocks) == 0 || len(compInfos) == 0 {
 		return true
 	}
+	if Ss <= 0 || Se < Ss || Se >= domain.DCTSize2 || Al < 0 || Al > 13 {
+		entropy.Ct = -1
+		return true
+	}
 
 	block := &blocks[0]
 	tbl := compInfos[0].ACTblNo
+	if tbl < 0 || tbl >= domain.NumArithTbls || len(entropy.ACStats[tbl]) < ACStatBins {
+		entropy.Ct = -1
+		return true
+	}
 	k := Ss - 1
 	for {
 		st := entropy.ACStats[tbl][3*k:]
@@ -493,6 +544,10 @@ func (d *ArithDecoder) decodeMCUDCRefine(
 	src func() byte,
 	unreadMarker *byte,
 ) bool {
+	if Al < 0 || Al > 13 || blocksInMCU < 0 || blocksInMCU > len(blocks) {
+		d.State.Ct = -1
+		return true
+	}
 	st := d.State.FixedBin[:]
 	p1 := domain.JCOEF(1 << uint(Al))
 	for blkn := 0; blkn < blocksInMCU; blkn++ {
@@ -517,9 +572,17 @@ func (d *ArithDecoder) decodeMCUACRefine(
 	if len(blocks) == 0 || len(compInfos) == 0 {
 		return true
 	}
+	if Ss <= 0 || Se < Ss || Se >= domain.DCTSize2 || Al < 0 || Al > 13 {
+		entropy.Ct = -1
+		return true
+	}
 
 	block := &blocks[0]
 	tbl := compInfos[0].ACTblNo
+	if tbl < 0 || tbl >= domain.NumArithTbls || len(entropy.ACStats[tbl]) < ACStatBins {
+		entropy.Ct = -1
+		return true
+	}
 	p1 := domain.JCOEF(1 << uint(Al))
 	m1 := -p1
 
@@ -578,18 +641,18 @@ func (d *ArithDecoder) decodeMCUACRefine(
 func (d *ArithDecoder) ResetStats(compsInScan int, compInfos []ArithComponent,
 	progressiveMode bool, Ss, Ah, limSe int) {
 	entropy := &d.State
-	for ci := 0; ci < compsInScan; ci++ {
+	for ci := 0; ci < compsInScan && ci < len(compInfos) && ci < domain.MaxCompsInScan; ci++ {
 		compptr := compInfos[ci]
 		if !progressiveMode || (Ss == 0 && Ah == 0) {
-			for i := range entropy.DCStats[compptr.DCTblNo] {
-				entropy.DCStats[compptr.DCTblNo][i] = 0
+			if tbl := compptr.DCTblNo; tbl >= 0 && tbl < domain.NumArithTbls {
+				clear(entropy.DCStats[tbl])
 			}
 			entropy.LastDCVal[ci] = 0
 			entropy.DCContext[ci] = 0
 		}
 		if (!progressiveMode && limSe != 0) || (progressiveMode && Ss != 0) {
-			for i := range entropy.ACStats[compptr.ACTblNo] {
-				entropy.ACStats[compptr.ACTblNo][i] = 0
+			if tbl := compptr.ACTblNo; tbl >= 0 && tbl < domain.NumArithTbls {
+				clear(entropy.ACStats[tbl])
 			}
 		}
 	}

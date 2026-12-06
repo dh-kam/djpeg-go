@@ -20,6 +20,7 @@ func (defaultStages) NewRenderer(d *marker.Decompressor, opts rendererOptions) r
 		MinDCTVScaledSize:        d.MinDCTVScaledSize,
 		FancyUpsampling:          opts.fancyUpsampling,
 		DisableChromaIDCTScaling: opts.disableChromaIDCTScaling,
+		SawAdobeMarker:           d.SawAdobeMarker,
 		CompInfo:                 make([]render.Component, d.NumComponents),
 	}
 	for i := range cfg.CompInfo {

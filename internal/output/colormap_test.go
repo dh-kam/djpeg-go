@@ -167,7 +167,11 @@ func TestReadPBMIntegerWithComment(t *testing.T) {
 // TestWriteBE16 tests the big-endian 16-bit write helper.
 func TestWriteBE16Helper(t *testing.T) {
 	var buf bytes.Buffer
-	writeBE16(&buf, 0x1234)
+	rw := &rleWriter{w: &buf}
+	rw.writeBE16(0x1234)
+	if rw.err != nil {
+		t.Fatalf("writeBE16 err: %v", rw.err)
+	}
 	if buf.Len() != 2 {
 		t.Fatalf("writeBE16: buf len = %d, want 2", buf.Len())
 	}

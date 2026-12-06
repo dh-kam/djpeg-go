@@ -44,11 +44,12 @@ func BuildIFastMultTable(quantVals [domain.DCTSize2]int32) *IFASTMultTable {
 	var tbl IFASTMultTable
 	const constBits = 14
 	const ifastScaleBits = 2
+	const shift = constBits - ifastScaleBits
+	const round = int32(1) << (shift - 1)
 	for i := 0; i < domain.DCTSize2; i++ {
 		// DESCALE(MULTIPLY16V16(q, aanscales[i]), CONST_BITS-IFAST_SCALE_BITS)
-		// = (q * aanscales[i]) >> (14 - 2) = (q * aanscales[i]) >> 12
 		product := int32(quantVals[i]) * int32(aanscales[i])
-		tbl[i] = int32(product >> (constBits - ifastScaleBits))
+		tbl[i] = (product + round) >> shift
 	}
 	return &tbl
 }
