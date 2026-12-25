@@ -45,8 +45,9 @@ type DerivedHuffTable struct {
 	// the input data stream. If the next Huffman code is no more
 	// than HuffLookahead bits long, we can obtain its length and
 	// the corresponding symbol directly from these tables.
-	LookNBits [1 << HuffLookahead]int   // # bits, or 0 if too long
-	LookSym   [1 << HuffLookahead]uint8 // symbol, or unused
+	LookNBits [1 << HuffLookahead]int    // # bits, or 0 if too long
+	LookSym   [1 << HuffLookahead]uint8  // symbol, or unused
+	lookFast  [1 << HuffLookahead]uint16 // packed (nbits<<8)|sym for single-load lookup
 }
 
 // BitReadWorkingState holds working bit-reading state within an MCU.

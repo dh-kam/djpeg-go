@@ -697,3 +697,111 @@ func TestHuffExtendBranchlessMatchesHuffExtend(t *testing.T) {
 		}
 	}
 }
+
+func TestFillBitBufferSWARMatchesByteByByte(t *testing.T) {
+	// Reference byte-by-byte fillBitBuffer behavior.
+	refFill := func(state *BitReadWorkingState, nbits int, unreadMarker *byte) bool {
+		const minGetBits = BitBufSize - 7
+		getBuffer := state.GetBuffer
+		bitsLeft := state.BitsLeft
+		data := state.NextInputByte
+		bytesInBuffer := state.BytesInBuffer
+		if *unreadMarker == 0 {
+			for bitsLeft < minGetBits {
+				if bytesInBuffer == 0 {
+					if bitsLeft > 0 && bitsLeft >= nbits {
+						break
+					}
+					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+					state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
+					return false
+				}
+				bytesInBuffer--
+				c := data[0]
+				data = data[1:]
+				if c == 0xFF {
+					for {
+						if bytesInBuffer == 0 {
+							if bitsLeft > 0 && bitsLeft >= nbits {
+								state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+								state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
+								return true
+							}
+							state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+							state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
+							return false
+						}
+						bytesInBuffer--
+						c = data[0]
+						data = data[1:]
+						if c != 0xFF {
+							break
+						}
+					}
+					if c == 0 {
+						c = 0xFF
+					} else {
+						*unreadMarker = c
+						break
+					}
+				}
+				getBuffer = (getBuffer << 8) | uint32(c)
+				bitsLeft += 8
+			}
+		}
+		if *unreadMarker != 0 && nbits > bitsLeft {
+			if bitsLeft < minGetBits {
+				getBuffer <<= uint(minGetBits - bitsLeft)
+				bitsLeft = minGetBits
+			}
+			if nbits > bitsLeft {
+				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+				state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
+				return false
+			}
+		}
+		state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+		state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
+		return true
+	}
+
+	patterns := [][]byte{
+		{0x00, 0x00, 0x00, 0x00, 0x11},
+		{0xFE, 0xFE, 0xFE, 0xFE, 0x22},
+		{0x80, 0x80, 0x80, 0x80, 0x33},
+		{0x01, 0x7F, 0x80, 0xFE, 0x44},
+		{0xFF, 0x00, 0x12, 0x34, 0x56},
+		{0x12, 0xFF, 0x00, 0x34, 0x56},
+		{0x12, 0x34, 0xFF, 0x00, 0x56},
+		{0x12, 0x34, 0x56, 0xFF, 0x00},
+		{0xFE, 0xFF, 0x00, 0xFE, 0x11},
+		{0x00, 0xFF, 0xFE, 0x00, 0x11},
+		{0x12, 0xFF, 0xD0, 0x34, 0x56},
+		{0x12, 0x34, 0xFF, 0xD9, 0x56},
+		{0x12, 0x34, 0x56},
+		{0xFF, 0xFF, 0x00, 0xAA, 0xBB},
+	}
+
+	for _, data := range patterns {
+		for initBits := 0; initBits <= 25; initBits++ {
+			for _, nbits := range []int{0, 1, 8, 15} {
+				a := BitReadWorkingState{
+					NextInputByte: data,
+					BytesInBuffer: len(data),
+					GetBuffer:     0x13579BDF,
+					BitsLeft:      initBits,
+				}
+				b := a
+				var ma, mb byte
+				okA := fillBitBuffer(&a, nbits, &ma)
+				okB := refFill(&b, nbits, &mb)
+				if okA != okB || ma != mb || a.GetBuffer != b.GetBuffer ||
+					a.BitsLeft != b.BitsLeft || a.BytesInBuffer != b.BytesInBuffer ||
+					len(a.NextInputByte) != len(b.NextInputByte) {
+					t.Fatalf("data=%x initBits=%d nbits=%d: got (%v, %+v, m=%x), want (%v, %+v, m=%x)",
+						data, initBits, nbits, okA, a, ma, okB, b, mb)
+				}
+			}
+		}
+	}
+}

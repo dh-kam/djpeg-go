@@ -1,6 +1,7 @@
 package djpeg
 
 import (
+	"context"
 	"fmt"
 	"image/color"
 	"math"
@@ -15,7 +16,7 @@ func (d *Decoder) SetIDCT(method IDCTMethod) error {
 	if err := d.ensureNotStarted("SetIDCT"); err != nil {
 		return err
 	}
-	if _, err := method.decoderName(); err != nil {
+	if _, err := method.domainMethod(); err != nil {
 		return err
 	}
 	d.opts.IDCT = method
@@ -69,7 +70,7 @@ func (d *Decoder) SetInputColorSpace(space InputColorSpace) error {
 	if err := d.ensureNotStarted("SetInputColorSpace"); err != nil {
 		return err
 	}
-	if _, err := space.decoderName(); err != nil {
+	if _, err := space.domainColorSpace(); err != nil {
 		return err
 	}
 	d.opts.InputColorSpace = space
@@ -83,7 +84,7 @@ func (d *Decoder) SetOutputColorSpace(space ColorSpace) error {
 	if err := d.ensureNotStarted("SetOutputColorSpace"); err != nil {
 		return err
 	}
-	if _, err := space.outputDecoderName(); err != nil {
+	if _, err := space.domainColorSpace(); err != nil {
 		return err
 	}
 	d.opts.OutputColorSpace = space
@@ -96,7 +97,7 @@ func (d *Decoder) SetColorTransform(transform ColorTransform) error {
 	if err := d.ensureNotStarted("SetColorTransform"); err != nil {
 		return err
 	}
-	if _, err := transform.decoderName(); err != nil {
+	if _, err := transform.domainTransform(); err != nil {
 		return err
 	}
 	d.opts.ColorTransform = transform
@@ -261,6 +262,15 @@ func (d *Decoder) SetProgressMonitor(monitor ProgressMonitor) {
 	d.opts.ProgressMonitor = monitor
 }
 
+// SetContext installs or replaces the context checked cooperatively during
+// decoding. Passing nil clears the context.
+func (d *Decoder) SetContext(ctx context.Context) {
+	d.opts.Context = ctx
+	if d.dec != nil {
+		d.dec.SetContext(ctx)
+	}
+}
+
 func (d *Decoder) materializeMarkerHandlers() {
 	if len(d.opts.markerHandlers) > 0 {
 		return
@@ -377,7 +387,7 @@ func (d *Decoder) applyOptions() error {
 			}
 		}
 	}
-	idct, err := d.opts.IDCT.decoderName()
+	idct, err := d.opts.IDCT.domainMethod()
 	if err != nil {
 		return err
 	}
@@ -389,11 +399,12 @@ func (d *Decoder) applyOptions() error {
 	if err != nil {
 		return err
 	}
-	inputColorSpace, err := d.opts.InputColorSpace.decoderName()
+	inputColorSpace, err := d.opts.InputColorSpace.domainColorSpace()
 	if err != nil {
 		return err
 	}
 
+	d.dec.SetContext(d.opts.Context)
 	d.dec.SetIDCTMethod(idct)
 	d.dec.SetFancyUpsampling(fancy)
 	d.dec.SetChromaIDCTScaling(chromaIDCTScaling)
@@ -404,14 +415,14 @@ func (d *Decoder) applyOptions() error {
 	if err := d.dec.SetInputColorSpace(inputColorSpace); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidOption, err)
 	}
-	colorTransform, err := d.opts.ColorTransform.decoderName()
+	colorTransform, err := d.opts.ColorTransform.domainTransform()
 	if err != nil {
 		return err
 	}
 	if err := d.dec.SetColorTransform(colorTransform); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidOption, err)
 	}
-	outputColorSpace, err := d.opts.OutputColorSpace.outputDecoderName()
+	outputColorSpace, err := d.opts.OutputColorSpace.domainColorSpace()
 	if err != nil {
 		return err
 	}

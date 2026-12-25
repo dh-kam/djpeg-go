@@ -1,7 +1,7 @@
 // Package decoder is the decoding use-case layer. It drives one decompression
-// session: it asks the marker package to parse the stream, selects the entropy
-// decoder, inverse DCT and color rendering stages for the parsed frame, and
-// serves scanlines, raw component rows or DCT coefficients to the facades.
+// session: it asks the frame parser port to parse the stream, selects the
+// entropy decoder, inverse DCT and color rendering stages for the parsed frame,
+// and serves scanlines, raw component rows or DCT coefficients to the facades.
 //
 // The file layout follows the stages of a session:
 //
@@ -18,20 +18,22 @@
 package decoder
 
 import (
-	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 
 	"github.com/dh-kam/djpeg-go/internal/domain"
-	"github.com/dh-kam/djpeg-go/internal/marker"
 )
 
 // Decoder holds all state for JPEG decoding.
 type Decoder struct {
-	d *marker.Decompressor
+	p   frameParser
+	ctx context.Context
 
+	scan             scanLayout
 	scanData         []byte
+	scanDataPoolPtr  *[]byte
 	scanDataReserved int64
 
 	mcu    mcuDecoder // entropy decoder of the current scan
@@ -46,9 +48,16 @@ type Decoder struct {
 
 	quantTables [][domain.DCTSize2]int32
 
-	renderer rowRenderer
+	renderer       rowRenderer
+	windowRenderer windowedRowRenderer
 
 	componentBuf [][][]byte
+	planeHeights []int
+
+	streaming         bool
+	streamLookahead   int
+	streamRowsPerIMCU int
+	outputHeight      int
 
 	rowGroupCtr    int
 	rowGroupsAvail int
@@ -60,7 +69,7 @@ type Decoder struct {
 	DisableChromaIDCTScaling bool
 
 	// Header-inferred defaults saved right after ReadHeader so resetting an
-	// override to "auto" restores the stream's original color metadata.
+	// override to auto restores the stream's original color metadata.
 	headerParsed          bool
 	defaultJPEGColorSpace domain.ColorSpace
 	defaultOutColorSpace  domain.ColorSpace
@@ -81,22 +90,24 @@ var (
 )
 
 func New(r io.Reader) *Decoder {
-	d := marker.NewDecompressor()
-	if r != nil {
-		if _, ok := r.(*bufio.Reader); !ok {
-			r = bufio.NewReaderSize(r, 8192)
-		}
+	return newWithStages(r, defaultStages{})
+}
+
+func newWithStages(r io.Reader, stages stageFactory) *Decoder {
+	p := stages.NewParser(r)
+	dec := &Decoder{
+		p:                 p,
+		idctMethod:        domain.IDCTISlow,
+		DoFancyUpsampling: true,
+		stages:            stages,
 	}
-	d.SetSource(r)
-	d.DoFancyUpsampling = true
-	dec := &Decoder{d: d, idctMethod: domain.IDCTISlow, DoFancyUpsampling: true, stages: defaultStages{}}
-	d.SetScanlineReader(dec.readScanlines)
+	p.SetScanlineReader(dec.readScanlines)
 	return dec
 }
 
 // Abort resets decompression state without destroying the decoder.
 func (dec *Decoder) Abort() {
-	dec.d.Abort()
+	dec.p.Abort()
 	dec.releaseDecodeBuffers()
 	dec.headerParsed = false
 	dec.defaultJPEGColorSpace = domain.CSUnknown
@@ -122,6 +133,13 @@ func (dec *Decoder) reserveMemory(bytes int64, purpose string) error {
 	return dec.mem.reserve(bytes, purpose)
 }
 
+func (dec *Decoder) checkContext() error {
+	if dec.ctx == nil {
+		return nil
+	}
+	return dec.ctx.Err()
+}
+
 func DecodeToRGB(r io.Reader) (pixels []byte, width, height, components int, err error) {
 	dec := New(r)
 	w, h, _, _, err := dec.ReadHeader()
@@ -143,8 +161,9 @@ func DecodeToRGB(r io.Reader) (pixels []byte, width, height, components int, err
 	}
 	pixels = make([]byte, totalBytes)
 	scanline := make([]byte, rowStride)
+	scanlineRows := [][]byte{scanline}
 	for y := 0; y < height; y++ {
-		n, err := dec.ReadScanlines([][]byte{scanline})
+		n, err := dec.ReadScanlines(scanlineRows)
 		if err != nil {
 			return nil, 0, 0, 0, err
 		}

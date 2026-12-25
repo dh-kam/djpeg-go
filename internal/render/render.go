@@ -62,8 +62,9 @@ type Renderer struct {
 	tables *colorconv.Tables
 	clamp  []byte
 
-	planes   [][][]byte // [component][row][column]
-	rowGroup int
+	planes       [][][]byte // [component][row][column]
+	planeHeights []int      // non-nil when planes are ring-buffered (logical heights)
+	rowGroup     int
 
 	vCbRow, vCrRow, vRRow, vKRow []int
 	vScratch                     []int
@@ -87,6 +88,18 @@ func New(cfg Config, tables *colorconv.Tables) *Renderer {
 // ([component][row][column]) into outputRow.
 func (rd *Renderer) Row(planes [][][]byte, rowGroup int, outputRow []byte) {
 	rd.planes = planes
+	rd.planeHeights = nil
+	rd.rowGroup = rowGroup
+	rd.convert(rd, outputRow)
+}
+
+// RowWindow renders output row number rowGroup from ring-buffered component
+// planes. For each component p, planes[p] holds a circular buffer of rows and
+// planeHeights[p] gives the full logical plane height so edge clamping matches
+// full-plane rendering identically.
+func (rd *Renderer) RowWindow(planes [][][]byte, planeHeights []int, rowGroup int, outputRow []byte) {
+	rd.planes = planes
+	rd.planeHeights = planeHeights
 	rd.rowGroup = rowGroup
 	rd.convert(rd, outputRow)
 }
@@ -248,12 +261,42 @@ func clampedRow(plane [][]byte, r int) []byte {
 	return plane[r]
 }
 
+// planeRow returns row r of component plane p, clamped to the logical plane
+// height and mapped modulo len(plane) when ring-buffered.
+func (rd *Renderer) planeRow(p, r int) []byte {
+	if p < 0 || p >= len(rd.planes) {
+		return nil
+	}
+	plane := rd.planes[p]
+	n := len(plane)
+	if n == 0 {
+		return nil
+	}
+	if r < 0 {
+		r = 0
+	}
+	if len(rd.planeHeights) > p {
+		logical := rd.planeHeights[p]
+		if logical <= 0 {
+			return nil
+		}
+		if r >= logical {
+			r = logical - 1
+		}
+		return plane[r%n]
+	}
+	if r >= n {
+		r = n - 1
+	}
+	return plane[r]
+}
+
 // copyLuma outputs the luma plane unchanged (grayscale output).
 func (rd *Renderer) copyLuma(out []byte) {
 	if len(rd.planes) == 0 {
 		return
 	}
-	src := clampedRow(rd.planes[0], rd.rowGroup)
+	src := rd.planeRow(0, rd.rowGroup)
 	n := rd.cfg.OutputWidth
 	if n > len(src) {
 		n = len(src)
@@ -288,7 +331,7 @@ func (rd *Renderer) grayToRGB(out []byte) {
 	if len(rd.planes) == 0 {
 		return
 	}
-	y := clampedRow(rd.planes[0], rd.rowGroup)
+	y := rd.planeRow(0, rd.rowGroup)
 	if len(y) == 0 {
 		return
 	}
@@ -350,14 +393,10 @@ func (rd *Renderer) putRGB(out []byte, col, y, cb, cr int) {
 // its hRatio x vRatio luma samples (all of 4:4:4, 4:2:2, 4:4:0, 4:2:0, 4:1:1
 // without the fancy filter).
 func (rd *Renderer) yccReplicateToRGB(out []byte) {
-	yRow := rd.rowGroup
-	if yRow >= len(rd.planes[0]) {
-		yRow = len(rd.planes[0]) - 1
-	}
-	yData := rd.planes[0][yRow]
+	yRow, yData := rd.lumaRow()
 	hRatio, vRatio := rd.hRatio, rd.vRatio
-	cbRow := clampedRow(rd.planes[1], yRow/vRatio)
-	crRow := clampedRow(rd.planes[2], yRow/vRatio)
+	cbRow := rd.planeRow(1, yRow/vRatio)
+	crRow := rd.planeRow(2, yRow/vRatio)
 	rd.replicateRow(out, yData, cbRow, crRow, hRatio)
 }
 
@@ -373,13 +412,74 @@ func (rd *Renderer) replicateRow(out, yData, cbRow, crRow []byte, hRatio int) {
 	t := rd.tables
 	crR, cbB, cbG, crG := t.CrR, t.CbB, t.CbG, t.CrG
 	clamp := rd.clamp
+	_, _, _, _ = crR[255], cbB[255], cbG[255], crG[255]
 	last := len(cbRow) - 1
 	if len(crRow)-1 < last {
 		last = len(crRow) - 1
 	}
 	yData = yData[:width]
 	out = out[:width*3]
+
+	// Specialized 1:1 path (4:4:4 and IJG 9f scaled-IDCT 4:2:0).
+	if hRatio == 1 && last >= width-1 {
+		cb := cbRow[:width]
+		cr := crRow[:width]
+		oi := 0
+		for px := 0; px < width; px++ {
+			y := int(yData[px]) + rlColorOffset
+			cbv := cb[px]
+			crv := cr[px]
+			out[oi] = clamp[y+crR[crv]]
+			out[oi+1] = clamp[y+((cbG[cbv]+crG[crv])>>16)]
+			out[oi+2] = clamp[y+cbB[cbv]]
+			oi += 3
+		}
+		return
+	}
+
+	// Specialized 2:1 path (4:2:0 / 4:2:2 nearest-neighbor upsampling).
+	if hRatio == 2 {
+		pairs := width >> 1
+		if pairs > 0 && last >= pairs-1 {
+			cb := cbRow[:pairs]
+			cr := crRow[:pairs]
+			oi := 0
+			px := 0
+			for c := 0; c < pairs; c++ {
+				cbv := cb[c]
+				crv := cr[c]
+				rOff := crR[crv] + rlColorOffset
+				gOff := ((cbG[cbv] + crG[crv]) >> 16) + rlColorOffset
+				bOff := cbB[cbv] + rlColorOffset
+				y0 := int(yData[px])
+				y1 := int(yData[px+1])
+				out[oi] = clamp[y0+rOff]
+				out[oi+1] = clamp[y0+gOff]
+				out[oi+2] = clamp[y0+bOff]
+				out[oi+3] = clamp[y1+rOff]
+				out[oi+4] = clamp[y1+gOff]
+				out[oi+5] = clamp[y1+bOff]
+				px += 2
+				oi += 6
+			}
+			if px < width {
+				cc := pairs
+				if cc > last {
+					cc = last
+				}
+				cbv := cbRow[cc]
+				crv := crRow[cc]
+				y := int(yData[px]) + rlColorOffset
+				out[oi] = clamp[y+crR[crv]]
+				out[oi+1] = clamp[y+((cbG[cbv]+crG[crv])>>16)]
+				out[oi+2] = clamp[y+cbB[cbv]]
+			}
+			return
+		}
+	}
+
 	px := 0
+	oi := 0
 	for c := 0; px < width; c++ {
 		cc := c
 		if cc > last {
@@ -395,10 +495,10 @@ func (rd *Renderer) replicateRow(out, yData, cbRow, crRow []byte, hRatio int) {
 		}
 		for ; px < end; px++ {
 			y := int(yData[px])
-			o := out[px*3 : px*3+3 : px*3+3]
-			o[0] = clamp[y+rOff]
-			o[1] = clamp[y+gOff]
-			o[2] = clamp[y+bOff]
+			out[oi] = clamp[y+rOff]
+			out[oi+1] = clamp[y+gOff]
+			out[oi+2] = clamp[y+bOff]
+			oi += 3
 		}
 	}
 }
@@ -407,14 +507,13 @@ func (rd *Renderer) replicateRow(out, yData, cbRow, crRow []byte, hRatio int) {
 // the rows that exist: libjpeg replicates the first and last real row for the
 // context above the image and below it.
 func (rd *Renderer) chromaRow(p int, r int) []byte {
-	plane := rd.planes[p]
 	if last := rd.cfg.CompInfo[p].DownsampledHeight - 1; last >= 0 && r > last {
 		r = last
 	}
 	if r < 0 {
 		r = 0
 	}
-	return clampedRow(plane, r)
+	return rd.planeRow(p, r)
 }
 
 // scratchChroma returns the two reusable upsampled-chroma rows of length n.
@@ -435,28 +534,60 @@ func (rd *Renderer) emitUpsampled(out []byte, yData []byte, cbUp, crUp []int) {
 	t := rd.tables
 	crR, cbB, cbG, crG := t.CrR, t.CbB, t.CbG, t.CrG
 	clamp := rd.clamp
+	_, _, _, _ = crR[255], cbB[255], cbG[255], crG[255]
 	last := len(cbUp) - 1
 	if len(crUp)-1 < last {
 		last = len(crUp) - 1
 	}
 	yData = yData[:width]
 	out = out[:width*3]
+	if last >= width-1 {
+		cbUp = cbUp[:width]
+		crUp = crUp[:width]
+		oi := 0
+		for col := 0; col < width; col++ {
+			cb, cr := cbUp[col], crUp[col]
+			y := int(yData[col]) + rlColorOffset
+			out[oi] = clamp[y+crR[cr]]
+			out[oi+1] = clamp[y+((cbG[cb]+crG[cr])>>16)]
+			out[oi+2] = clamp[y+cbB[cb]]
+			oi += 3
+		}
+		return
+	}
+	oi := 0
 	for col := 0; col < width; col++ {
 		u := col
 		if u > last {
 			u = last
 		}
 		cb, cr := cbUp[u], crUp[u]
-		y := int(yData[col])
-		o := out[col*3 : col*3+3 : col*3+3]
-		o[0] = clamp[y+crR[cr]+rlColorOffset]
-		o[1] = clamp[y+((cbG[cb]+crG[cr])>>16)+rlColorOffset]
-		o[2] = clamp[y+cbB[cb]+rlColorOffset]
+		y := int(yData[col]) + rlColorOffset
+		out[oi] = clamp[y+crR[cr]]
+		out[oi+1] = clamp[y+((cbG[cb]+crG[cr])>>16)]
+		out[oi+2] = clamp[y+cbB[cb]]
+		oi += 3
 	}
 }
 
 func (rd *Renderer) lumaRow() (yRow int, yData []byte) {
+	if len(rd.planes) == 0 || len(rd.planes[0]) == 0 {
+		return 0, nil
+	}
 	yRow = rd.rowGroup
+	if yRow < 0 {
+		yRow = 0
+	}
+	if len(rd.planeHeights) > 0 {
+		logical := rd.planeHeights[0]
+		if logical <= 0 {
+			return 0, nil
+		}
+		if yRow >= logical {
+			yRow = logical - 1
+		}
+		return yRow, rd.planes[0][yRow%len(rd.planes[0])]
+	}
 	if yRow >= len(rd.planes[0]) {
 		yRow = len(rd.planes[0]) - 1
 	}
@@ -836,7 +967,7 @@ func (rd *Renderer) upsampleComponentToInt(componentIndex, outputRow int, dst []
 	if comp.DownsampledHeight > 0 && srcRowIndex >= comp.DownsampledHeight {
 		srcRowIndex = comp.DownsampledHeight - 1
 	}
-	srcRow := clampedRow(buf, srcRowIndex)
+	srcRow := rd.planeRow(componentIndex, srcRowIndex)
 	if len(srcRow) == 0 {
 		for i := range dst {
 			dst[i] = 0

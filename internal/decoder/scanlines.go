@@ -5,22 +5,55 @@ import (
 	"io"
 
 	"github.com/dh-kam/djpeg-go/internal/domain"
-	"github.com/dh-kam/djpeg-go/internal/marker"
 )
 
 func (dec *Decoder) ReadScanlines(scanlines [][]uint8) (int, error) {
-	return dec.d.ReadScanlines(scanlines)
+	return dec.p.ReadScanlines(scanlines)
 }
 
-func (dec *Decoder) readScanlines(_ *marker.Decompressor, scanlines [][]uint8) (int, error) {
-	if dec.d.GlobalState != marker.DStateScanning || dec.renderer == nil {
-		return 0, marker.ErrBadState
+func (dec *Decoder) readScanlines(scanlines [][]uint8) (int, error) {
+	if err := dec.checkContext(); err != nil {
+		return 0, err
 	}
-	if dec.d.OutputScanline >= dec.d.OutputHeight {
+	if dec.p.State() != parserStateScanning || dec.renderer == nil {
+		return 0, errBadState
+	}
+	scanline := dec.p.OutputScanline()
+	outputHeight := dec.outputHeight
+	if scanline >= outputHeight {
 		return 0, nil
 	}
 	maxLines := len(scanlines)
 	rowsRead := 0
+	if dec.streaming {
+		for rowsRead < maxLines && scanline < outputHeight {
+			needIMCURow := scanline/dec.streamRowsPerIMCU + dec.streamLookahead
+			if needIMCURow >= dec.totalIMCURows {
+				needIMCURow = dec.totalIMCURows - 1
+			}
+			for dec.currentIMCURow <= needIMCURow {
+				if err := dec.decodeIMCURow(); err != nil {
+					if rowsRead > 0 {
+						dec.p.AdvanceOutputScanline(rowsRead)
+					}
+					return rowsRead, err
+				}
+				dec.currentIMCURow++
+			}
+			dec.windowRenderer.RowWindow(dec.componentBuf, dec.planeHeights, scanline, scanlines[rowsRead])
+			rowsRead++
+			scanline++
+		}
+		if rowsRead > 0 {
+			dec.p.AdvanceOutputScanline(rowsRead)
+		}
+		if dec.currentIMCURow >= dec.totalIMCURows && !dec.allDecoded {
+			dec.allDecoded = true
+			dec.mcu = nil
+			dec.releaseScanData()
+		}
+		return rowsRead, nil
+	}
 	if !dec.allDecoded {
 		for dec.currentIMCURow < dec.totalIMCURows {
 			if err := dec.decodeIMCURow(); err != nil {
@@ -29,14 +62,19 @@ func (dec *Decoder) readScanlines(_ *marker.Decompressor, scanlines [][]uint8) (
 			dec.currentIMCURow++
 		}
 		dec.allDecoded = true
+		dec.mcu = nil
+		dec.releaseScanData()
 		dec.rowGroupCtr = 0
-		dec.rowGroupsAvail = dec.d.OutputHeight
+		dec.rowGroupsAvail = outputHeight
 	}
-	for rowsRead < maxLines && dec.d.OutputScanline < dec.d.OutputHeight {
+	for rowsRead < maxLines && scanline < outputHeight {
 		dec.renderer.Row(dec.componentBuf, dec.rowGroupCtr, scanlines[rowsRead])
 		rowsRead++
-		dec.d.OutputScanline++
+		scanline++
 		dec.rowGroupCtr++
+	}
+	if rowsRead > 0 {
+		dec.p.AdvanceOutputScanline(rowsRead)
 	}
 	return rowsRead, nil
 }
@@ -46,17 +84,18 @@ func (dec *Decoder) SkipScanlines(numLines int) (int, error) {
 	if numLines < 0 {
 		return 0, errors.New("jpeg: negative scanline count")
 	}
-	if dec.d.GlobalState != marker.DStateScanning {
-		return 0, marker.ErrBadState
+	if dec.p.State() != parserStateScanning {
+		return 0, errBadState
 	}
-	remaining := dec.d.OutputHeight - dec.d.OutputScanline
+	info := dec.p.FrameInfo()
+	remaining := info.OutputHeight - info.OutputScanline
 	if numLines > remaining {
 		numLines = remaining
 	}
 	if numLines == 0 {
 		return 0, nil
 	}
-	stride, err := checkedBufferLen(dec.d.OutputWidth, dec.d.OutputComponents)
+	stride, err := checkedBufferLen(info.OutputWidth, info.OutputComponents)
 	if err != nil {
 		return 0, err
 	}
@@ -85,6 +124,9 @@ func (dec *Decoder) SkipScanlines(numLines int) (int, error) {
 
 	skipped := 0
 	for skipped < numLines {
+		if err := dec.checkContext(); err != nil {
+			return skipped, err
+		}
 		want := numLines - skipped
 		if want > batchRows {
 			want = batchRows
@@ -102,10 +144,10 @@ func (dec *Decoder) SkipScanlines(numLines int) (int, error) {
 }
 
 func (dec *Decoder) FinishDecompress() error {
-	err := dec.d.FinishDecompress()
+	err := dec.p.FinishDecompress()
 	if err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, marker.ErrSuspension) {
-			dec.d.Reset()
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, errSuspension) {
+			dec.p.Reset()
 			dec.releaseDecodeBuffers()
 			return nil
 		}
@@ -117,22 +159,28 @@ func (dec *Decoder) FinishDecompress() error {
 
 // ReleaseDecodeBuffers drops decoder-owned scratch buffers after callers finish reading output.
 func (dec *Decoder) ReleaseDecodeBuffers() {
-	if dec.d.GlobalState == marker.DStateScanning || dec.d.GlobalState == marker.DStateRawOK {
-		dec.d.GlobalState = marker.DStateStopping
+	if st := dec.p.State(); st == parserStateScanning || st == parserStateRawOK {
+		dec.p.SetState(parserStateStopping)
 	}
 	dec.releaseDecodeBuffers()
 }
 
 func (dec *Decoder) releaseDecodeBuffers() {
-	dec.scanData = nil
-	dec.scanDataReserved = 0
+	dec.scan = scanLayout{}
 	dec.mcu = nil
+	dec.releaseScanData()
 	dec.idct = nil
 	dec.outputBuf = [16]domain.BlockRow{}
 	dec.blocks = nil
 	dec.quantTables = nil
 	dec.renderer = nil
+	dec.windowRenderer = nil
 	dec.componentBuf = nil
+	dec.planeHeights = nil
+	dec.streaming = false
+	dec.streamLookahead = 0
+	dec.streamRowsPerIMCU = 0
+	dec.outputHeight = 0
 	dec.rowGroupCtr = 0
 	dec.rowGroupsAvail = 0
 	dec.currentIMCURow = 0

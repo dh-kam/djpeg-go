@@ -58,25 +58,25 @@ var (
 // rangeLimitGet clamps val into [0, RangeMask] and maps it through the
 // post-IDCT range-limit table without modulo wraparound.
 func rangeLimitGet(rl *RangeLimitTable, val int) domain.JSAMPLE {
+	if uint(val) <= domain.RangeMask {
+		return rl[val]
+	}
 	if val < 0 {
 		return 0
 	}
-	if val > domain.RangeMask {
-		return domain.MaxJSample
-	}
-	return rl[val]
+	return domain.MaxJSample
 }
 
 // rangeLimitGet64 is the int64 counterpart of rangeLimitGet, preventing
 // truncation overflows on 32-bit targets with 16-bit quantization tables.
 func rangeLimitGet64(rl *RangeLimitTable, val int64) domain.JSAMPLE {
+	if uint64(val) <= domain.RangeMask {
+		return rl[val]
+	}
 	if val < 0 {
 		return 0
 	}
-	if val > domain.RangeMask {
-		return domain.MaxJSample
-	}
-	return rl[val]
+	return domain.MaxJSample
 }
 
 // rangeLimitFloat clamps a floating-point range-limit index safely before
@@ -95,6 +95,9 @@ func rangeLimitFloat(rl *RangeLimitTable, val float64) domain.JSAMPLE {
 // coefficients using the accurate integer (ISLOW) method.
 func IDCTISlowImpl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable,
 	outputBuf []domain.BlockRow, outputCol int, rangeLimit *RangeLimitTable) {
+
+	_ = coefBlock[domain.DCTSize2-1]
+	_ = outputBuf[domain.DCTSize-1]
 
 	var workspace [domain.DCTSize2]int64
 
@@ -178,6 +181,7 @@ func IDCTISlowImpl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable,
 	// Pass 2: process rows from work array, store into output array.
 	for ctr := 0; ctr < domain.DCTSize; ctr++ {
 		outptr := outputBuf[ctr][outputCol:]
+		_ = outptr[7]
 		wsptr := ctr * domain.DCTSize
 
 		// Add range center and fudge factor.

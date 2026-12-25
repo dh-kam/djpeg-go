@@ -5,20 +5,19 @@ import (
 	"fmt"
 
 	"github.com/dh-kam/djpeg-go/internal/domain"
-	"github.com/dh-kam/djpeg-go/internal/marker"
 )
 
 func (dec *Decoder) renderCoefficientComponents(components []CoefficientComponent) error {
-	d := dec.d
-	if len(dec.componentBuf) < d.NumComponents {
+	numComps := dec.p.FrameInfo().NumComponents
+	if len(dec.componentBuf) < numComps {
 		return errors.New("jpeg: missing progressive component buffer")
 	}
 	for ci, coefficients := range components {
-		if ci >= d.NumComponents || ci >= len(dec.componentBuf) {
+		if ci >= numComps || ci >= len(dec.componentBuf) {
 			continue
 		}
-		comp := &d.CompInfo[ci]
-		if !comp.ComponentNeeded {
+		comp, ok := dec.p.Component(ci)
+		if !ok || !comp.ComponentNeeded {
 			continue
 		}
 		compBuf := dec.componentBuf[ci]
@@ -32,13 +31,16 @@ func (dec *Decoder) renderCoefficientComponents(components []CoefficientComponen
 	return nil
 }
 
-func (dec *Decoder) renderCoefficientComponent(comp *marker.ComponentInfo, coefficients CoefficientComponent, compBuf [][]byte, tableIndex int) error {
-	dctRows := comp.DCVScaledSize
-	dctCols := comp.DCHScaledSize
+func (dec *Decoder) renderCoefficientComponent(comp Component, coefficients CoefficientComponent, compBuf [][]byte, tableIndex int) error {
+	dctRows := comp.DCTVScaledSize
+	dctCols := comp.DCTHScaledSize
 	if dctRows <= 0 || dctRows > len(dec.outputBuf) || dctCols <= 0 {
 		return fmt.Errorf("%w: invalid progressive IDCT size %dx%d", ErrDecodeFailed, dctCols, dctRows)
 	}
 	for blockY := 0; blockY < coefficients.HeightInBlocks; blockY++ {
+		if err := dec.checkContext(); err != nil {
+			return err
+		}
 		rowOffset := blockY * dctRows
 		if rowOffset >= len(compBuf) {
 			break
@@ -70,12 +72,11 @@ func (dec *Decoder) renderCoefficientComponent(comp *marker.ComponentInfo, coeff
 }
 
 func (dec *Decoder) routeBlocks(blocks []domain.Block, mcuCol int) {
-	d := dec.d
 	blkIdx := 0
 
-	for ci := 0; ci < d.CompsInScan; ci++ {
-		comp := d.CurCompInfo[ci]
-		if comp == nil {
+	for ci := 0; ci < dec.scan.CompsInScan; ci++ {
+		comp := &dec.scan.Comps[ci]
+		if !comp.Valid {
 			continue
 		}
 		if !comp.ComponentNeeded {
@@ -87,7 +88,7 @@ func (dec *Decoder) routeBlocks(blocks []domain.Block, mcuCol int) {
 			continue
 		}
 		usefulWidth := comp.MCUWidth
-		if mcuCol == d.MCUsPerRow-1 {
+		if mcuCol == dec.scan.MCUsPerRow-1 {
 			usefulWidth = comp.LastColWidth
 		}
 		startCol := mcuCol * comp.MCUSampleWidth
@@ -99,17 +100,41 @@ func (dec *Decoder) routeBlocks(blocks []domain.Block, mcuCol int) {
 			blkIdx += comp.MCUBlocks
 			continue
 		}
-		rowOffset := dec.currentIMCURow * comp.MCUHeight * comp.DCVScaledSize
+		stepRows := comp.MCUHeight * dctSize
+		rowOffset := dec.currentIMCURow * stepRows
+		streaming := dec.streaming
+		slotBase := 0
+		logicalRows := numRows
+		if streaming {
+			if comp.ComponentIndex < len(dec.planeHeights) {
+				logicalRows = dec.planeHeights[comp.ComponentIndex]
+			}
+			if numRows != stepRows {
+				slotBase = rowOffset % numRows
+			}
+		}
 
 		for yIndex := 0; yIndex < comp.MCUHeight; yIndex++ {
 			outputBuf := dec.outputBuf[:dctSize]
-			for row := 0; row < dctSize; row++ {
-				bufRow := rowOffset + yIndex*dctSize + row
-				if bufRow < numRows {
-					outputBuf[row] = compBuf[bufRow]
-				} else {
-					// Replicate the last valid row.
-					outputBuf[row] = compBuf[numRows-1]
+			if streaming && rowOffset+(yIndex+1)*dctSize <= logicalRows && slotBase+(yIndex+1)*dctSize <= numRows {
+				base := slotBase + yIndex*dctSize
+				for row := 0; row < dctSize; row++ {
+					outputBuf[row] = compBuf[base+row]
+				}
+			} else {
+				for row := 0; row < dctSize; row++ {
+					bufRow := rowOffset + yIndex*dctSize + row
+					if streaming {
+						if bufRow >= logicalRows {
+							bufRow = logicalRows - 1
+						}
+						outputBuf[row] = compBuf[bufRow%numRows]
+					} else if bufRow < numRows {
+						outputBuf[row] = compBuf[bufRow]
+					} else {
+						// Replicate the last valid row.
+						outputBuf[row] = compBuf[numRows-1]
+					}
 				}
 			}
 			outputCol := startCol

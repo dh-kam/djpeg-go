@@ -215,3 +215,32 @@ func TestConcurrentDecode(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCooperativeCancelStopsDjpegWithoutFallback(t *testing.T) {
+	data := readTestFile(t, "random100/img_001.jpg")
+	for _, backends := range [][]Backend{
+		{BackendDjpeg},
+		{BackendDjpeg, BackendStdlib},
+	} {
+		d, err := NewDecoder(Config{Backends: backends})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		var lastRow int64
+		_, err = d.DecodeRasterContext(ctx, bytes.NewReader(data), djpeg.WithProgressMonitor(func(p djpeg.Progress) {
+			lastRow = p.PassCounter
+			if p.PassCounter >= 16 {
+				cancel()
+			}
+		}))
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("%v: err = %v, want context.Canceled", backends, err)
+		}
+		// Ensure cooperative cancellation stopped early rather than running all 443 rows.
+		if lastRow > 64 {
+			t.Fatalf("%v: expected early abort, reached row %d", backends, lastRow)
+		}
+	}
+}

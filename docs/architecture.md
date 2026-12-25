@@ -29,6 +29,7 @@ flowchart TD
   codec --> root
   codec --> portable
   portable --> root
+  portable --> domain
   cli --> root
   cli --> output
   root --> decoder
@@ -81,17 +82,11 @@ coefficient output), `reconstruct.go` (blocks to planes), `scanlines.go`
 
 | Principle | How it shows up | Where it is enforced or proven |
 |---|---|---|
-| Single responsibility | One stage per package (`marker`, `entropy`, `idct`, `render`, `colorconv`, `output`). The session is split by concern: `scandata.go` (segment extraction), `budget.go` (`memoryBudget`), `options.go` (typed `override[T]`), `reconstruct.go`, `scanlines.go`. Color-space rules (`ChromaNeeded`, `ConversionSupported`, `DefaultOutputColorSpace`) live in `domain`, not in the session. `render` picks its row conversion once (`selectConverter`) instead of branching per row. | `internal/render`, `internal/domain`, `internal/decoder/budget_test.go` |
-| Open/closed | New entropy coders, IDCTs or renderers are added by implementing a port and selecting it in the stage factory. `output.Register` adds a writer format; `codec`'s `backendFactories` table adds a backend. Neither factory function changes. | `internal/decoder/stages_test.go` swaps the transform, entropy and render stages; `output` registry test |
+| Single responsibility | One stage per package (`marker`, `entropy`, `idct`, `render`, `colorconv`, `output`). The session is split by concern: `scandata.go` (segment extraction), `budget.go` (`memoryBudget`), `options.go` (typed `override[T]` using `domain` enums), `reconstruct.go`, `scanlines.go`. Color-space rules (`InferJPEGColorSpace`, `ChromaNeeded`, `ConversionSupported`, `DefaultOutputColorSpace`) live in `domain`, shared by `marker` and `portable`. `render` picks its row conversion once (`selectConverter`) instead of branching per row. | `internal/render`, `internal/domain`, `internal/decoder/budget_test.go` |
+| Open/closed | New parsers, entropy coders, IDCTs or renderers are added by implementing a port and selecting it in the stage factory. `output.Register` adds a writer format; `codec`'s `backendFactories` table adds a backend. Neither factory function changes. | `internal/decoder/stages_test.go` swaps the parser, transform, entropy and render stages; `output` registry test |
 | Liskov substitution | All entropy decoders (sequential/progressive Huffman, arithmetic) satisfy one `mcuDecoder` contract (`Start`, `DecodeMCU`) and are interchangeable inside a scan loop; every `blockTransformer` method produces the same sample layout. | golden test over every coding process; `stages_test.go` |
-| Interface segregation | The session's ports have one or two methods each (`mcuDecoder`, `blockTransformer`, `rowRenderer`). The public `Decoder` talks to its session through eight role interfaces (`headerEngine`, `scanlineEngine`, `rawEngine`, ...), composed into `engine`. `codec.Decoder` stays small. | `engine.go`, `engine_internal_test.go` |
-| Dependency inversion | `internal/decoder` defines the ports (`ports.go`) and depends on them; only the `stage_*.go` files import the adapter packages and the public `Decoder` receives its session through the `engine` interface (`newEngine`). | `archtest.TestSessionCoreDependsOnPortsNotAdapters` |
-
-Known limit: the session still reads the parser's `marker.Decompressor`, a
-libjpeg-style shared state record, directly. Hiding it behind a frame
-interface would mean splitting parser state from decoding parameters across
-roughly 150 access sites; it is the next step if the parser ever needs to be
-replaceable.
+| Interface segregation | The session's ports have focused contracts (`frameParser`, `mcuDecoder`, `blockTransformer`, `rowRenderer`, optional `windowedRowRenderer`). The public `Decoder` talks to its session through eight role interfaces (`headerEngine`, `scanlineEngine`, `rawEngine`, ...), composed into `engine`. `codec.Decoder` stays small. | `engine.go`, `engine_internal_test.go` |
+| Dependency inversion | `internal/decoder` defines all stage ports (`ports.go`) and depends only on them; only the `stage_*.go` files import the adapter packages (including `internal/marker`), and the public `Decoder` receives its session through the `engine` interface (`newEngine`). | `archtest.TestSessionCoreDependsOnPortsNotAdapters` |
 
 ## Verification strategy
 

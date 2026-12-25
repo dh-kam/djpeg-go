@@ -2,11 +2,11 @@ package decoder
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"testing"
 
 	"github.com/dh-kam/djpeg-go/internal/domain"
-	"github.com/dh-kam/djpeg-go/internal/marker"
 )
 
 // These tests exercise the stage ports: the session must work with any
@@ -74,7 +74,7 @@ func TestSessionUsesTheTransformPort(t *testing.T) {
 // surface through the session.
 type failingEntropyStages struct{ defaultStages }
 
-func (failingEntropyStages) NewMCUDecoder(*marker.Decompressor) (mcuDecoder, error) {
+func (failingEntropyStages) NewMCUDecoder(frameParser) (mcuDecoder, error) {
 	return nil, errFakeEntropy
 }
 
@@ -106,7 +106,7 @@ func (c constantRenderer) Row(_ [][][]byte, _ int, out []byte) {
 
 type constantRenderStages struct{ defaultStages }
 
-func (constantRenderStages) NewRenderer(*marker.Decompressor, rendererOptions) rowRenderer {
+func (constantRenderStages) NewRenderer(frameParser, rendererOptions) rowRenderer {
 	return constantRenderer{v: 77}
 }
 
@@ -115,5 +115,57 @@ func TestSessionUsesTheRenderPort(t *testing.T) {
 		if v != 77 {
 			t.Fatalf("sample %d = %d, want the renderer's 77", i, v)
 		}
+	}
+}
+
+// recordingParser wraps a real parser to verify the session interacts through
+// the frameParser port rather than a concrete marker.Decompressor.
+type recordingParser struct {
+	frameParser
+	readHeaderCalls int
+}
+
+func (rp *recordingParser) ReadHeader(requireImage bool) (int, error) {
+	rp.readHeaderCalls++
+	return rp.frameParser.ReadHeader(requireImage)
+}
+
+type recordingParserStages struct {
+	defaultStages
+	last *recordingParser
+}
+
+func (s *recordingParserStages) NewParser(r io.Reader) frameParser {
+	rp := &recordingParser{frameParser: s.defaultStages.NewParser(r)}
+	s.last = rp
+	return rp
+}
+
+func (s *recordingParserStages) NewMCUDecoder(p frameParser) (mcuDecoder, error) {
+	if rp, ok := p.(*recordingParser); ok {
+		return s.defaultStages.NewMCUDecoder(rp.frameParser)
+	}
+	return s.defaultStages.NewMCUDecoder(p)
+}
+
+func TestSessionUsesTheParserPort(t *testing.T) {
+	data, err := os.ReadFile("../../tests/testdata/gray_8x8.jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stages := &recordingParserStages{}
+	dec := newWithStages(bytes.NewReader(data), stages)
+	if _, _, _, _, err := dec.ReadHeader(); err != nil {
+		t.Fatalf("ReadHeader: %v", err)
+	}
+	if stages.last == nil || stages.last.readHeaderCalls != 1 {
+		t.Fatalf("expected ReadHeader through parser port once, got %v", stages.last)
+	}
+	if err := dec.StartDecompress(); err != nil {
+		t.Fatalf("StartDecompress: %v", err)
+	}
+	row := make([]byte, dec.OutputWidth()*dec.OutputComponents())
+	if n, err := dec.ReadScanlines([][]byte{row}); err != nil || n != 1 {
+		t.Fatalf("ReadScanlines = %d, %v", n, err)
 	}
 }

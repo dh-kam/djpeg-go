@@ -44,7 +44,7 @@ var allowed = map[string][]string{
 	// facades
 	".":                 {"internal/decoder", "internal/domain", "internal/marker", "internal/output"},
 	"codec":             {".", "internal/portable"},
-	"internal/portable": {"."},
+	"internal/portable": {".", "internal/domain"},
 	"internal/djpegcli": {".", "internal/output"},
 	"cmd/djpeg":         {"internal/djpegcli"},
 
@@ -182,8 +182,8 @@ func TestDomainStaysPure(t *testing.T) {
 	}
 }
 
-// The session core depends on the entropy, IDCT and rendering stages only
-// through the interfaces in internal/decoder/ports.go. Only the stage_*.go
+// The session core depends on the parser, entropy, IDCT and rendering stages
+// only through the interfaces in internal/decoder/ports.go. Only the stage_*.go
 // files, which implement those interfaces, may import the adapter packages.
 func TestSessionCoreDependsOnPortsNotAdapters(t *testing.T) {
 	root := moduleRoot(t)
@@ -193,6 +193,7 @@ func TestSessionCoreDependsOnPortsNotAdapters(t *testing.T) {
 		t.Fatal(err)
 	}
 	forbidden := map[string]bool{
+		modulePath + "/internal/marker":    true,
 		modulePath + "/internal/entropy":   true,
 		modulePath + "/internal/idct":      true,
 		modulePath + "/internal/render":    true,

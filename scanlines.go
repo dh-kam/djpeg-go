@@ -6,6 +6,11 @@ import (
 
 // ReadScanlines reads decoded scanlines into caller-provided row buffers.
 func (d *Decoder) ReadScanlines(rows [][]byte) (int, error) {
+	if d.opts.Context != nil {
+		if err := d.opts.Context.Err(); err != nil {
+			return 0, wrapDecodeError("read scanlines", err)
+		}
+	}
 	if d.opts.RawDataOut {
 		return 0, fmt.Errorf("%w: raw data output requires ReadRawData", ErrInvalidOption)
 	}

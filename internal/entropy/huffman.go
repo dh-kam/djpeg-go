@@ -1,6 +1,7 @@
 package entropy
 
 import (
+	"encoding/binary"
 	"errors"
 	"github.com/dh-kam/djpeg-go/internal/domain"
 )
@@ -94,6 +95,7 @@ func MakeDerivedHuffTableForClass(htbl *domain.HuffTable, isDC bool) (*DerivedHu
 	// then iterate through short codes and fill in entries.
 	for i := range dtbl.LookNBits {
 		dtbl.LookNBits[i] = 0
+		dtbl.lookFast[i] = 0
 	}
 
 	p = 0
@@ -102,9 +104,12 @@ func MakeDerivedHuffTableForClass(htbl *domain.HuffTable, isDC bool) (*DerivedHu
 			// l = current code length, p = its index in huffCode & HuffVal.
 			// Generate left-justified code followed by all possible bit sequences.
 			lookBits := int(huffCode[p]) << (HuffLookahead - l)
+			sym := htbl.HuffVal[p]
+			packed := uint16(l)<<8 | uint16(sym)
 			for ctr := 1 << (HuffLookahead - l); ctr > 0; ctr-- {
 				dtbl.LookNBits[lookBits] = l
-				dtbl.LookSym[lookBits] = htbl.HuffVal[p]
+				dtbl.LookSym[lookBits] = sym
+				dtbl.lookFast[lookBits] = packed
 				lookBits++
 			}
 			p++
@@ -115,12 +120,9 @@ func MakeDerivedHuffTableForClass(htbl *domain.HuffTable, isDC bool) (*DerivedHu
 }
 
 // fillBitBuffer loads up the bit buffer to a depth of at least nbits.
-// Returns the updated state and true on success, or false if suspension
-// (in which case the state may be partially updated).
+// Returns true on success, or false if suspension (in which case the state may
+// be partially updated).
 // Ported from jpeg_fill_bit_buffer in jdhuff.c.
-//
-// Optimized: reads up to 4 bytes at a time when no 0xFF markers are present,
-// reducing per-byte overhead in the common case.
 func fillBitBuffer(state *BitReadWorkingState, nbits int, unreadMarker *byte) bool {
 	const minGetBits = BitBufSize - 7 // 25 for 32-bit buffer
 
@@ -131,6 +133,50 @@ func fillBitBuffer(state *BitReadWorkingState, nbits int, unreadMarker *byte) bo
 	bytesInBuffer := state.BytesInBuffer
 
 	if *unreadMarker == 0 {
+		// Fast multi-byte refill when enough bytes remain and none is 0xFF.
+		// Reads the exact same number of bytes (1..4) as the byte loop below so
+		// bit-buffer and stream state stay bit-for-bit identical.
+		if bitsLeft < minGetBits && bytesInBuffer >= 4 {
+			switch {
+			case bitsLeft == 0:
+				v := binary.BigEndian.Uint32(data)
+				if ((^v - 0x01010101) & v & 0x80808080) == 0 {
+					state.GetBuffer = v
+					state.BitsLeft = 32
+					state.NextInputByte = data[4:]
+					state.BytesInBuffer = bytesInBuffer - 4
+					return true
+				}
+			case bitsLeft <= 8:
+				v3 := binary.BigEndian.Uint32(data) >> 8
+				if ((^v3 - 0x00010101) & v3 & 0x00808080) == 0 {
+					state.GetBuffer = (getBuffer << 24) | v3
+					state.BitsLeft = bitsLeft + 24
+					state.NextInputByte = data[3:]
+					state.BytesInBuffer = bytesInBuffer - 3
+					return true
+				}
+			case bitsLeft <= 16:
+				v2 := uint32(binary.BigEndian.Uint16(data))
+				if ((^v2 - 0x00000101) & v2 & 0x00008080) == 0 {
+					state.GetBuffer = (getBuffer << 16) | v2
+					state.BitsLeft = bitsLeft + 16
+					state.NextInputByte = data[2:]
+					state.BytesInBuffer = bytesInBuffer - 2
+					return true
+				}
+			default: // 17 <= bitsLeft <= 24
+				b0 := data[0]
+				if b0 != 0xFF {
+					state.GetBuffer = (getBuffer << 8) | uint32(b0)
+					state.BitsLeft = bitsLeft + 8
+					state.NextInputByte = data[1:]
+					state.BytesInBuffer = bytesInBuffer - 1
+					return true
+				}
+			}
+		}
+
 		for bitsLeft < minGetBits {
 			if bytesInBuffer == 0 {
 				if bitsLeft > 0 && bitsLeft >= nbits {
@@ -351,32 +397,58 @@ func DecodeMCUSequential(
 
 	// If we've run out of data, leave the MCU set to zeroes
 	if !*insufficientData {
-		// The bit buffer lives in locals for the whole MCU; it is written back
-		// to state only around calls into the slow paths, which read it there.
+		// The bit buffer and input cursor live in locals for the whole MCU;
+		// they are written back to state only around slow paths and on exit.
 		getBuffer := permState.GetBuffer
 		bitsLeft := permState.BitsLeft
+		data := state.NextInputByte
+		bytesInBuffer := state.BytesInBuffer
 		state.GetBuffer = getBuffer
 		state.BitsLeft = bitsLeft
 
 		saved := *savedState // copy
+		naturalOrder := domain.NaturalOrder
+		_ = naturalOrder[domain.DCTSize2+15]
 
 		for blkn := 0; blkn < blocksInMCU; blkn++ {
 			block := &blocks[blkn]
 			htbl := dcTables[blkn]
 			if htbl == nil {
+				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+				state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
 				return false
 			}
 
 			// Section F.2.2.1: decode the DC coefficient difference
+			if bitsLeft < HuffLookahead && *unreadMarker == 0 && bytesInBuffer >= 4 {
+				if bitsLeft == 0 {
+					v := binary.BigEndian.Uint32(data)
+					if ((^v - 0x01010101) & v & 0x80808080) == 0 {
+						getBuffer = v
+						bitsLeft = 32
+						data = data[4:]
+						bytesInBuffer -= 4
+					}
+				} else {
+					v3 := binary.BigEndian.Uint32(data) >> 8
+					if ((^v3 - 0x00010101) & v3 & 0x00808080) == 0 {
+						getBuffer = (getBuffer << 24) | v3
+						bitsLeft += 24
+						data = data[3:]
+						bytesInBuffer -= 3
+					}
+				}
+			}
 			var s int
 			if bitsLeft >= HuffLookahead {
-				look := (getBuffer >> uint(bitsLeft-HuffLookahead)) & 0xFF
-				if nb := int(htbl.LookNBits[look]); nb != 0 {
+				entry := htbl.lookFast[(getBuffer>>uint(bitsLeft-HuffLookahead))&0xFF]
+				if nb := int(entry >> 8); nb != 0 {
 					bitsLeft -= nb
-					s = int(htbl.LookSym[look])
+					s = int(entry & 0xFF)
 				} else {
 					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-					sym, err := HuffDecodeFast(state, htbl, unreadMarker)
+					state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
+					sym, err := huffDecode(state, htbl, HuffLookahead+1, unreadMarker)
 					if err != nil {
 						if err != ErrHuffBadCode {
 							return false
@@ -384,10 +456,12 @@ func DecodeMCUSequential(
 						sym = 0
 					}
 					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+					data, bytesInBuffer = state.NextInputByte, state.BytesInBuffer
 					s = sym
 				}
 			} else {
 				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+				state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
 				sym, err := HuffDecodeFast(state, htbl, unreadMarker)
 				if err != nil {
 					if err != ErrHuffBadCode {
@@ -396,28 +470,65 @@ func DecodeMCUSequential(
 					sym = 0
 				}
 				getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+				data, bytesInBuffer = state.NextInputByte, state.BytesInBuffer
 				s = sym
 			}
 
 			var r int
 			if s > 15 {
+				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+				state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
 				return false
 			}
 			if s != 0 {
 				if bitsLeft < s {
-					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-					if !fillBitBuffer(state, s, unreadMarker) || state.BitsLeft < s {
-						return false
+					if *unreadMarker == 0 && bytesInBuffer >= 4 {
+						switch {
+						case bitsLeft == 0:
+							v := binary.BigEndian.Uint32(data)
+							if ((^v - 0x01010101) & v & 0x80808080) == 0 {
+								getBuffer = v
+								bitsLeft = 32
+								data = data[4:]
+								bytesInBuffer -= 4
+							}
+						case bitsLeft <= 8:
+							v3 := binary.BigEndian.Uint32(data) >> 8
+							if ((^v3 - 0x00010101) & v3 & 0x00808080) == 0 {
+								getBuffer = (getBuffer << 24) | v3
+								bitsLeft += 24
+								data = data[3:]
+								bytesInBuffer -= 3
+							}
+						default: // 9 <= bitsLeft <= 14
+							v2 := uint32(binary.BigEndian.Uint16(data))
+							if ((^v2 - 0x00000101) & v2 & 0x00008080) == 0 {
+								getBuffer = (getBuffer << 16) | v2
+								bitsLeft += 16
+								data = data[2:]
+								bytesInBuffer -= 2
+							}
+						}
 					}
-					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+					if bitsLeft < s {
+						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+						state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
+						if !fillBitBuffer(state, s, unreadMarker) || state.BitsLeft < s {
+							return false
+						}
+						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+						data, bytesInBuffer = state.NextInputByte, state.BytesInBuffer
+					}
 				}
 				r = int((getBuffer >> uint(bitsLeft-s)) & uint32((1<<uint(s))-1))
 				bitsLeft -= s
-				s = HuffExtend(r, s)
+				s = huffExtendBranchless(r, s)
 			}
 
 			ci := mcuMembership[blkn]
 			if ci < 0 || ci >= len(saved.LastDCVal) {
+				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+				state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
 				return false
 			}
 			s += saved.LastDCVal[ci]
@@ -427,17 +538,40 @@ func DecodeMCUSequential(
 			// Section F.2.2.2: decode the AC coefficients
 			htbl = acTables[blkn]
 			if htbl == nil {
+				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+				state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
 				return false
 			}
+			acLook := &htbl.lookFast
 			for k := 1; k < domain.DCTSize2; k++ {
+				if bitsLeft < HuffLookahead && *unreadMarker == 0 && bytesInBuffer >= 4 {
+					if bitsLeft == 0 {
+						v := binary.BigEndian.Uint32(data)
+						if ((^v - 0x01010101) & v & 0x80808080) == 0 {
+							getBuffer = v
+							bitsLeft = 32
+							data = data[4:]
+							bytesInBuffer -= 4
+						}
+					} else {
+						v3 := binary.BigEndian.Uint32(data) >> 8
+						if ((^v3 - 0x00010101) & v3 & 0x00808080) == 0 {
+							getBuffer = (getBuffer << 24) | v3
+							bitsLeft += 24
+							data = data[3:]
+							bytesInBuffer -= 3
+						}
+					}
+				}
 				if bitsLeft >= HuffLookahead {
-					look := (getBuffer >> uint(bitsLeft-HuffLookahead)) & 0xFF
-					if nb := int(htbl.LookNBits[look]); nb != 0 {
+					entry := acLook[(getBuffer>>uint(bitsLeft-HuffLookahead))&0xFF]
+					if nb := int(entry >> 8); nb != 0 {
 						bitsLeft -= nb
-						s = int(htbl.LookSym[look])
+						s = int(entry & 0xFF)
 					} else {
 						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-						sym, err := HuffDecodeFast(state, htbl, unreadMarker)
+						state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
+						sym, err := huffDecode(state, htbl, HuffLookahead+1, unreadMarker)
 						if err != nil {
 							if err != ErrHuffBadCode {
 								return false
@@ -445,10 +579,12 @@ func DecodeMCUSequential(
 							sym = 0
 						}
 						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+						data, bytesInBuffer = state.NextInputByte, state.BytesInBuffer
 						s = sym
 					}
 				} else {
 					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+					state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
 					sym, err := HuffDecodeFast(state, htbl, unreadMarker)
 					if err != nil {
 						if err != ErrHuffBadCode {
@@ -457,6 +593,7 @@ func DecodeMCUSequential(
 						sym = 0
 					}
 					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+					data, bytesInBuffer = state.NextInputByte, state.BytesInBuffer
 					s = sym
 				}
 
@@ -466,18 +603,50 @@ func DecodeMCUSequential(
 				if s != 0 {
 					k += r
 					if bitsLeft < s {
-						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-						if !fillBitBuffer(state, s, unreadMarker) || state.BitsLeft < s {
-							return false
+						if *unreadMarker == 0 && bytesInBuffer >= 4 {
+							switch {
+							case bitsLeft == 0:
+								v := binary.BigEndian.Uint32(data)
+								if ((^v - 0x01010101) & v & 0x80808080) == 0 {
+									getBuffer = v
+									bitsLeft = 32
+									data = data[4:]
+									bytesInBuffer -= 4
+								}
+							case bitsLeft <= 8:
+								v3 := binary.BigEndian.Uint32(data) >> 8
+								if ((^v3 - 0x00010101) & v3 & 0x00808080) == 0 {
+									getBuffer = (getBuffer << 24) | v3
+									bitsLeft += 24
+									data = data[3:]
+									bytesInBuffer -= 3
+								}
+							default: // 9 <= bitsLeft <= 14
+								v2 := uint32(binary.BigEndian.Uint16(data))
+								if ((^v2 - 0x00000101) & v2 & 0x00008080) == 0 {
+									getBuffer = (getBuffer << 16) | v2
+									bitsLeft += 16
+									data = data[2:]
+									bytesInBuffer -= 2
+								}
+							}
 						}
-						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+						if bitsLeft < s {
+							state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+							state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
+							if !fillBitBuffer(state, s, unreadMarker) || state.BitsLeft < s {
+								return false
+							}
+							getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+							data, bytesInBuffer = state.NextInputByte, state.BytesInBuffer
+						}
 					}
 					r = int((getBuffer >> uint(bitsLeft-s)) & uint32((1<<uint(s))-1))
 					bitsLeft -= s
 					s = huffExtendBranchless(r, s)
 					// Output coefficient in natural order.
 					// Extra entries in domain.NaturalOrder save us if k >= domain.DCTSize2.
-					block[domain.NaturalOrder[k]] = domain.JCOEF(s)
+					block[naturalOrder[k]] = domain.JCOEF(s)
 				} else {
 					if r != 15 {
 						break // End of block
@@ -489,6 +658,7 @@ func DecodeMCUSequential(
 
 		// Completed MCU, update state
 		state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+		state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
 		permState.GetBuffer = getBuffer
 		permState.BitsLeft = bitsLeft
 		*savedState = saved

@@ -211,3 +211,109 @@ func TestReplicateRowMatchesPerPixelConversion(t *testing.T) {
 		}
 	}
 }
+
+func TestRowWindowMatchesFullPlane(t *testing.T) {
+	rnd := rand.New(rand.NewSource(42))
+	cases := []struct {
+		name          string
+		width, height int
+		hSamp, vSamp  int
+		fancy         bool
+		ringSlots     int
+		rowsPerIMCU   int
+		chromaStep    int
+		lumaStep      int
+	}{
+		{"420_fancy_odd", 37, 49, 2, 2, true, 3, 16, 8, 16},
+		{"420_nearest_odd", 37, 49, 2, 2, false, 1, 16, 8, 16},
+		{"440_fancy_odd", 29, 35, 1, 2, true, 3, 16, 8, 16},
+		{"422_fancy_odd", 31, 25, 2, 1, true, 1, 8, 8, 8},
+		{"444_odd", 23, 27, 1, 1, true, 1, 8, 8, 8},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cw := (tc.width + tc.hSamp - 1) / tc.hSamp
+			ch := (tc.height + tc.vSamp - 1) / tc.vSamp
+			totalIMCU := (tc.height + tc.rowsPerIMCU - 1) / tc.rowsPerIMCU
+			lumaRows := totalIMCU * tc.lumaStep
+			chromaRows := totalIMCU * tc.chromaStep
+
+			full := [][][]byte{
+				make([][]byte, lumaRows),
+				make([][]byte, chromaRows),
+				make([][]byte, chromaRows),
+			}
+			for r := 0; r < lumaRows; r++ {
+				row := make([]byte, tc.width+16)
+				for i := range row {
+					row[i] = byte(rnd.Intn(256))
+				}
+				full[0][r] = row
+			}
+			for p := 1; p <= 2; p++ {
+				for r := 0; r < chromaRows; r++ {
+					row := make([]byte, cw+16)
+					for i := range row {
+						row[i] = byte(rnd.Intn(256))
+					}
+					full[p][r] = row
+				}
+			}
+
+			cfg := Config{
+				JPEGColorSpace: domain.CSYCbCr, OutColorSpace: domain.CSRGB,
+				NumComponents: 3, OutputComponents: 3, OutputWidth: tc.width,
+				MaxHSampFactor: tc.hSamp, MaxVSampFactor: tc.vSamp,
+				MinDCTHScaledSize: 8, MinDCTVScaledSize: 8,
+				FancyUpsampling: tc.fancy,
+				CompInfo: []Component{
+					{HSampFactor: tc.hSamp, VSampFactor: tc.vSamp, DCHScaledSize: 8, DCVScaledSize: 8, DownsampledWidth: tc.width, DownsampledHeight: tc.height},
+					{HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8, DownsampledWidth: cw, DownsampledHeight: ch},
+					{HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8, DownsampledWidth: cw, DownsampledHeight: ch},
+				},
+			}
+			tb := colorconv.NewTablesFor(cfg.JPEGColorSpace, cfg.OutColorSpace, colorconv.ConstantsTurbo)
+			rdFull := New(cfg, tb)
+			rdWin := New(cfg, tb)
+
+			ring := [][][]byte{
+				make([][]byte, tc.ringSlots*tc.lumaStep),
+				make([][]byte, tc.ringSlots*tc.chromaStep),
+				make([][]byte, tc.ringSlots*tc.chromaStep),
+			}
+			heights := []int{lumaRows, chromaRows, chromaRows}
+			lookahead := 0
+			if tc.ringSlots == 3 {
+				lookahead = 1
+			}
+			decoded := 0
+			want := make([]byte, tc.width*3)
+			got := make([]byte, tc.width*3)
+
+			for y := 0; y < tc.height; y++ {
+				need := y/tc.rowsPerIMCU + lookahead
+				if need >= totalIMCU {
+					need = totalIMCU - 1
+				}
+				for decoded <= need {
+					for r := 0; r < tc.lumaStep; r++ {
+						gr := decoded*tc.lumaStep + r
+						ring[0][gr%len(ring[0])] = full[0][gr]
+					}
+					for p := 1; p <= 2; p++ {
+						for r := 0; r < tc.chromaStep; r++ {
+							gr := decoded*tc.chromaStep + r
+							ring[p][gr%len(ring[p])] = full[p][gr]
+						}
+					}
+					decoded++
+				}
+				rdFull.Row(full, y, want)
+				rdWin.RowWindow(ring, heights, y, got)
+				if !bytes.Equal(got, want) {
+					t.Fatalf("row %d differs between RowWindow and full-plane Row", y)
+				}
+			}
+		})
+	}
+}

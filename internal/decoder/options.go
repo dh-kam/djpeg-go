@@ -1,19 +1,27 @@
 package decoder
 
 import (
+	"context"
 	"errors"
-	"strings"
 
 	"github.com/dh-kam/djpeg-go/internal/domain"
-	"github.com/dh-kam/djpeg-go/internal/marker"
 )
 
-func (dec *Decoder) SetIDCTMethod(method string) {
+// SetContext configures an optional context checked cooperatively during
+// decoding. A nil or non-cancellable context clears cancellation checking so
+// hot loops incur no overhead.
+func (dec *Decoder) SetContext(ctx context.Context) {
+	if ctx == nil || ctx.Done() == nil {
+		dec.ctx = nil
+		return
+	}
+	dec.ctx = ctx
+}
+
+func (dec *Decoder) SetIDCTMethod(method domain.IDCTMethod) {
 	switch method {
-	case "fast":
-		dec.idctMethod = domain.IDCTIFast
-	case "float":
-		dec.idctMethod = domain.IDCTFloat
+	case domain.IDCTIFast, domain.IDCTFloat:
+		dec.idctMethod = method
 	default:
 		dec.idctMethod = domain.IDCTISlow
 	}
@@ -21,178 +29,117 @@ func (dec *Decoder) SetIDCTMethod(method string) {
 
 func (dec *Decoder) SetFancyUpsampling(fancy bool) {
 	dec.DoFancyUpsampling = fancy
-	dec.d.DoFancyUpsampling = fancy
+	dec.p.SetDoFancyUpsampling(fancy)
 }
 
 func (dec *Decoder) SetChromaIDCTScaling(enabled bool) {
 	dec.DisableChromaIDCTScaling = !enabled
-	dec.d.DisableChromaIDCTScaling = !enabled
+	dec.p.SetDisableChromaIDCTScaling(!enabled)
 }
 
 // SetRawDataOut configures libjpeg-style raw_data_out mode.
 func (dec *Decoder) SetRawDataOut(enabled bool) {
-	dec.d.RawDataOut = enabled
+	dec.p.SetRawDataOut(enabled)
 }
 
 // SetScale configures libjpeg's scale_num and scale_denom parameters.
 func (dec *Decoder) SetScale(numerator, denominator uint) {
-	dec.d.ScaleNum = numerator
-	dec.d.ScaleDenom = denominator
+	dec.p.SetScale(numerator, denominator)
 }
 
 // SetOutputGamma configures libjpeg's output_gamma parameter.
 func (dec *Decoder) SetOutputGamma(gamma float64) {
-	dec.d.OutputGamma = gamma
+	dec.p.SetOutputGamma(gamma)
 }
 
 // SetBlockSmoothing configures libjpeg's do_block_smoothing parameter.
 func (dec *Decoder) SetBlockSmoothing(enabled bool) {
-	dec.d.DoBlockSmoothing = enabled
+	dec.p.SetBlockSmoothing(enabled)
 }
 
 // SetInputColorSpace overrides the JPEG sample colorspace inferred from
-// markers and component IDs. It is intended for containers such as PDF that
-// carry colorspace metadata outside the JPEG stream.
-func (dec *Decoder) SetInputColorSpace(space string) error {
-	var cs domain.ColorSpace
-	switch strings.ToLower(strings.TrimSpace(space)) {
-	case "", "auto":
+// markers and component IDs. Passing domain.CSUnknown resets to the
+// header-inferred default.
+func (dec *Decoder) SetInputColorSpace(space domain.ColorSpace) error {
+	switch space {
+	case domain.CSUnknown:
 		dec.inputColorSpace.clear()
 		if dec.headerParsed {
-			dec.d.JPEGColorSpace = dec.defaultJPEGColorSpace
-			dec.d.OutColorSpace = dec.defaultOutColorSpace
+			dec.p.SetJPEGColorSpace(dec.defaultJPEGColorSpace)
+			dec.p.SetOutColorSpace(dec.defaultOutColorSpace)
 			dec.applyOutputColorSpaceOverride()
 		}
 		return nil
-	case "gray", "grey", "grayscale", "greyscale":
-		cs = domain.CSGrayScale
-	case "rgb":
-		cs = domain.CSRGB
-	case "ycbcr", "ycc":
-		cs = domain.CSYCbCr
-	case "cmyk":
-		cs = domain.CSCMYK
-	case "ycck":
-		cs = domain.CSYCCK
-	case "bgrgb", "bg-rgb", "big-gamut-rgb":
-		cs = domain.CSBGRGB
-	case "bgycc", "bg-ycc", "bgycbcr", "bg-ycbcr", "big-gamut-ycc", "big-gamut-ycbcr":
-		cs = domain.CSBGYCC
+	case domain.CSGrayScale, domain.CSRGB, domain.CSYCbCr, domain.CSCMYK, domain.CSYCCK, domain.CSBGRGB, domain.CSBGYCC:
+		dec.inputColorSpace.set(space)
+		dec.applyInputColorSpaceOverride()
+		dec.applyOutputColorSpaceOverride()
+		return nil
 	default:
 		return errors.New("jpeg: unsupported input colorspace")
 	}
-	dec.inputColorSpace.set(cs)
-	dec.applyInputColorSpaceOverride()
-	dec.applyOutputColorSpaceOverride()
-	return nil
 }
 
-// SetOutputColorSpace forces the decoded output colorspace.
-func (dec *Decoder) SetOutputColorSpace(space string) error {
-	var cs domain.ColorSpace
-	switch strings.ToLower(strings.TrimSpace(space)) {
-	case "", "auto", "default":
+// SetOutputColorSpace forces the decoded output colorspace. Passing
+// domain.CSUnknown resets to the default output color space.
+func (dec *Decoder) SetOutputColorSpace(space domain.ColorSpace) error {
+	switch space {
+	case domain.CSUnknown:
 		dec.outputColorSpace.clear()
 		if dec.headerParsed {
 			if inCS, ok := dec.inputColorSpace.get(); ok {
 				if out, ok := domain.DefaultOutputColorSpace(inCS); ok {
-					dec.d.OutColorSpace = out
+					dec.p.SetOutColorSpace(out)
 				} else {
-					dec.d.OutColorSpace = dec.defaultOutColorSpace
+					dec.p.SetOutColorSpace(dec.defaultOutColorSpace)
 				}
 			} else {
-				dec.d.OutColorSpace = dec.defaultOutColorSpace
+				dec.p.SetOutColorSpace(dec.defaultOutColorSpace)
 			}
 		}
 		return nil
-	case "gray", "grey", "grayscale", "greyscale":
-		cs = domain.CSGrayScale
-	case "rgb":
-		cs = domain.CSRGB
-	case "ycbcr", "ycc":
-		cs = domain.CSYCbCr
-	case "cmyk":
-		cs = domain.CSCMYK
-	case "ycck":
-		cs = domain.CSYCCK
-	case "bgrgb", "bg-rgb", "big-gamut-rgb":
-		cs = domain.CSBGRGB
-	case "bgycc", "bg-ycc", "bgycbcr", "bg-ycbcr", "big-gamut-ycc", "big-gamut-ycbcr":
-		cs = domain.CSBGYCC
+	case domain.CSGrayScale, domain.CSRGB, domain.CSYCbCr, domain.CSCMYK, domain.CSYCCK, domain.CSBGRGB, domain.CSBGYCC:
+		dec.outputColorSpace.set(space)
+		dec.applyOutputColorSpaceOverride()
+		return nil
 	default:
 		return errors.New("jpeg: unsupported output colorspace")
 	}
-	dec.outputColorSpace.set(cs)
-	dec.applyOutputColorSpaceOverride()
-	return nil
 }
 
 // SetColorTransform overrides the inverse color transform inferred from the
-// stream metadata.
-func (dec *Decoder) SetColorTransform(transform string) error {
-	var ct domain.ColorTransform
-	switch strings.ToLower(strings.TrimSpace(transform)) {
-	case "", "auto", "default":
+// stream metadata. Passing domain.CTAuto resets to the header-inferred value.
+func (dec *Decoder) SetColorTransform(transform domain.ColorTransform) error {
+	switch transform {
+	case domain.CTAuto:
 		dec.colorTransform.clear()
 		if dec.headerParsed {
-			dec.d.ColorTransform = dec.defaultColorTransform
+			dec.p.SetColorTransform(dec.defaultColorTransform)
 		}
 		return nil
-	case "none", "0":
-		ct = domain.CTNone
-	case "subtract-green", "subtractgreen", "rgb1", "1":
-		ct = domain.CTSubtractGreen
+	case domain.CTNone, domain.CTSubtractGreen:
+		dec.colorTransform.set(transform)
+		dec.applyColorTransformOverride()
+		return nil
 	default:
 		return errors.New("jpeg: unsupported color transform")
 	}
-	dec.colorTransform.set(ct)
-	dec.applyColorTransformOverride()
-	return nil
 }
 
 // SaveMarkers configures APPn or COM marker retention before ReadHeader.
 func (dec *Decoder) SaveMarkers(markerCode int, lengthLimit uint) error {
-	if markerCode != marker.M_COM && (markerCode < marker.M_APP0 || markerCode > marker.M_APP15) {
-		return errors.New("jpeg: unsupported marker save code")
-	}
-	dec.d.SaveMarkers(markerCode, lengthLimit)
-	return nil
+	return dec.p.SaveMarkers(markerCode, lengthLimit)
 }
 
 // SetMarkerProcessor configures APPn or COM marker callback processing before
 // ReadHeader.
 func (dec *Decoder) SetMarkerProcessor(markerCode int, processor func(SavedMarker) error) error {
-	if markerCode != marker.M_COM && (markerCode < marker.M_APP0 || markerCode > marker.M_APP15) {
-		return errors.New("jpeg: unsupported marker processor code")
-	}
-	if processor == nil {
-		return errors.New("jpeg: nil marker processor")
-	}
-	dec.d.SetMarkerDataProcessor(markerCode, func(code int, originalLength uint, data []byte) error {
-		payload := make([]byte, len(data))
-		copy(payload, data)
-		return processor(SavedMarker{
-			Code:           code,
-			OriginalLength: originalLength,
-			Data:           payload,
-		})
-	})
-	return nil
+	return dec.p.SetMarkerProcessor(markerCode, processor)
 }
 
 // SavedMarkers returns a copy of markers retained while reading the header.
 func (dec *Decoder) SavedMarkers() []SavedMarker {
-	var out []SavedMarker
-	for cur := dec.d.MarkerList; cur != nil; cur = cur.Next {
-		data := make([]byte, len(cur.Data))
-		copy(data, cur.Data)
-		out = append(out, SavedMarker{
-			Code:           int(cur.Marker),
-			OriginalLength: cur.OriginalLength,
-			Data:           data,
-		})
-	}
-	return out
+	return dec.p.SavedMarkers()
 }
 
 // SetMaxMemory sets an approximate upper bound for decoder-owned buffers.
@@ -201,7 +148,7 @@ func (dec *Decoder) SetMaxMemory(bytes int64) error {
 		return errors.New("jpeg: negative max memory")
 	}
 	dec.mem.limit = bytes
-	dec.d.MaxMarkerBytes = bytes
+	dec.p.SetMaxMarkerBytes(bytes)
 	return nil
 }
 
@@ -220,20 +167,20 @@ func (dec *Decoder) applyInputColorSpaceOverride() {
 	if !ok {
 		return
 	}
-	dec.d.JPEGColorSpace = cs
+	dec.p.SetJPEGColorSpace(cs)
 	if out, ok := domain.DefaultOutputColorSpace(cs); ok {
-		dec.d.OutColorSpace = out
+		dec.p.SetOutColorSpace(out)
 	}
 }
 
 func (dec *Decoder) applyOutputColorSpaceOverride() {
 	if cs, ok := dec.outputColorSpace.get(); ok {
-		dec.d.OutColorSpace = cs
+		dec.p.SetOutColorSpace(cs)
 	}
 }
 
 func (dec *Decoder) applyColorTransformOverride() {
 	if ct, ok := dec.colorTransform.get(); ok {
-		dec.d.ColorTransform = ct
+		dec.p.SetColorTransform(ct)
 	}
 }

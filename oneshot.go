@@ -48,6 +48,12 @@ func DecodeRasterWithOptions(r io.Reader, opts *Options) (*Raster, error) {
 		return nil, fmt.Errorf("%w: raw data output requires DecodeRawComponents or Decoder.ReadRawData", ErrInvalidOption)
 	}
 	dec := newDecoderWithOptions(r, options)
+	finished := false
+	defer func() {
+		if !finished {
+			dec.Abort()
+		}
+	}()
 	if _, err := dec.ReadHeader(); err != nil {
 		return nil, err
 	}
@@ -77,9 +83,10 @@ func DecodeRasterWithOptions(r io.Reader, opts *Options) (*Raster, error) {
 			return nil, fmt.Errorf("%w: buffered image output suspended", ErrInvalidOption)
 		}
 	}
+	rowSlice := make([][]byte, 1)
 	for y := 0; y < cfg.Height; y++ {
-		row := raster.Pix[y*raster.Stride : y*raster.Stride+raster.Stride]
-		n, err := dec.ReadScanlines([][]byte{row})
+		rowSlice[0] = raster.Pix[y*raster.Stride : y*raster.Stride+raster.Stride]
+		n, err := dec.ReadScanlines(rowSlice)
 		if err != nil {
 			return nil, err
 		}
@@ -97,6 +104,7 @@ func DecodeRasterWithOptions(r io.Reader, opts *Options) (*Raster, error) {
 	if err := dec.Finish(); err != nil {
 		return nil, err
 	}
+	finished = true
 	return raster, nil
 }
 
@@ -117,6 +125,12 @@ func DecodeRawComponentsWithOptions(r io.Reader, opts *Options) ([]RawComponent,
 	options := optionsFromPointer(opts)
 	options.RawDataOut = true
 	dec := newDecoderWithOptions(r, options)
+	finished := false
+	defer func() {
+		if !finished {
+			dec.Abort()
+		}
+	}()
 	if _, err := dec.ReadHeader(); err != nil {
 		return nil, Config{}, err
 	}
@@ -145,6 +159,7 @@ func DecodeRawComponentsWithOptions(r io.Reader, opts *Options) ([]RawComponent,
 	if err := dec.FinishDecompress(); err != nil {
 		return nil, Config{}, err
 	}
+	finished = true
 	return components, cfg, nil
 }
 
@@ -162,6 +177,7 @@ func DecodeCoefficientsWithOptions(r io.Reader, opts *Options) ([]CoefficientCom
 		return nil, Config{}, fmt.Errorf("%w: source reader must not be nil", ErrInvalidOption)
 	}
 	dec := newDecoderWithOptions(r, optionsFromPointer(opts))
+	defer dec.Abort()
 	cfg, err := dec.ReadHeader()
 	if err != nil {
 		return nil, Config{}, err

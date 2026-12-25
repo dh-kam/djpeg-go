@@ -458,8 +458,9 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 
 	// Read and write scanlines
 	scanline := make([]byte, rowStride)
+	scanlineRows := [][]byte{scanline}
 	for y := 0; y < outputHeight; y++ {
-		n, err := dec.ReadScanlines([][]byte{scanline})
+		n, err := dec.ReadScanlines(scanlineRows)
 		if err != nil {
 			return fmt.Errorf("reading scanline %d: %w", y, err)
 		}

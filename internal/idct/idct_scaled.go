@@ -157,6 +157,9 @@ func IDCTScaledISlowImpl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable, out
 
 // IDCT16x16Impl performs IJG's 16x16 scaled ISLOW IDCT.
 func IDCT16x16Impl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable, outputBuf []domain.BlockRow, outputCol int, rangeLimit *RangeLimitTable) {
+	_ = coefBlock[domain.DCTSize2-1]
+	_ = outputBuf[15]
+
 	var workspace [8 * 16]int64
 
 	const (
@@ -167,6 +170,34 @@ func IDCT16x16Impl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable, outputBuf
 	for ctr := 0; ctr < 8; ctr++ {
 		inptr := ctr
 		wsptr := ctr
+
+		// Shortcut when all AC terms in this column are zero.
+		if coefBlock[inptr+domain.DCTSize*1] == 0 &&
+			coefBlock[inptr+domain.DCTSize*2] == 0 &&
+			coefBlock[inptr+domain.DCTSize*3] == 0 &&
+			coefBlock[inptr+domain.DCTSize*4] == 0 &&
+			coefBlock[inptr+domain.DCTSize*5] == 0 &&
+			coefBlock[inptr+domain.DCTSize*6] == 0 &&
+			coefBlock[inptr+domain.DCTSize*7] == 0 {
+			dcval := (int64(coefBlock[inptr]) * int64(quantptr[ctr])) << islowPass1Bits
+			workspace[wsptr+8*0] = dcval
+			workspace[wsptr+8*1] = dcval
+			workspace[wsptr+8*2] = dcval
+			workspace[wsptr+8*3] = dcval
+			workspace[wsptr+8*4] = dcval
+			workspace[wsptr+8*5] = dcval
+			workspace[wsptr+8*6] = dcval
+			workspace[wsptr+8*7] = dcval
+			workspace[wsptr+8*8] = dcval
+			workspace[wsptr+8*9] = dcval
+			workspace[wsptr+8*10] = dcval
+			workspace[wsptr+8*11] = dcval
+			workspace[wsptr+8*12] = dcval
+			workspace[wsptr+8*13] = dcval
+			workspace[wsptr+8*14] = dcval
+			workspace[wsptr+8*15] = dcval
+			continue
+		}
 
 		tmp0 := int64(coefBlock[inptr+domain.DCTSize*0]) * int64(quantptr[domain.DCTSize*0+ctr])
 		tmp0 <<= islowConstBits
@@ -256,13 +287,38 @@ func IDCT16x16Impl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable, outputBuf
 
 	for ctr := 0; ctr < 16; ctr++ {
 		wsptr := ctr * 8
-		outptr := outputBuf[ctr]
-		outIdx := outputCol
+		outptr := outputBuf[ctr][outputCol:]
+		_ = outptr[15]
 
-		tmp0 := workspace[wsptr] +
+		dcBase := workspace[wsptr] +
 			((int64(domain.RangeCenter) << (islowPass1Bits + 3)) +
 				(int64(1) << (islowPass1Bits + 2)))
-		tmp0 <<= islowConstBits
+
+		if workspace[wsptr+1] == 0 && workspace[wsptr+2] == 0 &&
+			workspace[wsptr+3] == 0 && workspace[wsptr+4] == 0 &&
+			workspace[wsptr+5] == 0 && workspace[wsptr+6] == 0 &&
+			workspace[wsptr+7] == 0 {
+			dcval := rangeLimitGet64(rangeLimit, dcBase>>(islowPass1Bits+3))
+			outptr[0] = dcval
+			outptr[1] = dcval
+			outptr[2] = dcval
+			outptr[3] = dcval
+			outptr[4] = dcval
+			outptr[5] = dcval
+			outptr[6] = dcval
+			outptr[7] = dcval
+			outptr[8] = dcval
+			outptr[9] = dcval
+			outptr[10] = dcval
+			outptr[11] = dcval
+			outptr[12] = dcval
+			outptr[13] = dcval
+			outptr[14] = dcval
+			outptr[15] = dcval
+			continue
+		}
+
+		tmp0 := dcBase << islowConstBits
 
 		z1 := workspace[wsptr+4]
 		tmp1 := z1 * fix16_1_306562965
@@ -328,21 +384,21 @@ func IDCT16x16Impl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable, outputBuf
 		tmp10 += z2
 		tmp11 += z2
 
-		outptr[outIdx+0] = rangeLimitGet64(rangeLimit, (tmp20+tmp0)>>pass2Shift)
-		outptr[outIdx+15] = rangeLimitGet64(rangeLimit, (tmp20-tmp0)>>pass2Shift)
-		outptr[outIdx+1] = rangeLimitGet64(rangeLimit, (tmp21+tmp1)>>pass2Shift)
-		outptr[outIdx+14] = rangeLimitGet64(rangeLimit, (tmp21-tmp1)>>pass2Shift)
-		outptr[outIdx+2] = rangeLimitGet64(rangeLimit, (tmp22+tmp2)>>pass2Shift)
-		outptr[outIdx+13] = rangeLimitGet64(rangeLimit, (tmp22-tmp2)>>pass2Shift)
-		outptr[outIdx+3] = rangeLimitGet64(rangeLimit, (tmp23+tmp3)>>pass2Shift)
-		outptr[outIdx+12] = rangeLimitGet64(rangeLimit, (tmp23-tmp3)>>pass2Shift)
-		outptr[outIdx+4] = rangeLimitGet64(rangeLimit, (tmp24+tmp10)>>pass2Shift)
-		outptr[outIdx+11] = rangeLimitGet64(rangeLimit, (tmp24-tmp10)>>pass2Shift)
-		outptr[outIdx+5] = rangeLimitGet64(rangeLimit, (tmp25+tmp11)>>pass2Shift)
-		outptr[outIdx+10] = rangeLimitGet64(rangeLimit, (tmp25-tmp11)>>pass2Shift)
-		outptr[outIdx+6] = rangeLimitGet64(rangeLimit, (tmp26+tmp12)>>pass2Shift)
-		outptr[outIdx+9] = rangeLimitGet64(rangeLimit, (tmp26-tmp12)>>pass2Shift)
-		outptr[outIdx+7] = rangeLimitGet64(rangeLimit, (tmp27+tmp13)>>pass2Shift)
-		outptr[outIdx+8] = rangeLimitGet64(rangeLimit, (tmp27-tmp13)>>pass2Shift)
+		outptr[0] = rangeLimitGet64(rangeLimit, (tmp20+tmp0)>>pass2Shift)
+		outptr[15] = rangeLimitGet64(rangeLimit, (tmp20-tmp0)>>pass2Shift)
+		outptr[1] = rangeLimitGet64(rangeLimit, (tmp21+tmp1)>>pass2Shift)
+		outptr[14] = rangeLimitGet64(rangeLimit, (tmp21-tmp1)>>pass2Shift)
+		outptr[2] = rangeLimitGet64(rangeLimit, (tmp22+tmp2)>>pass2Shift)
+		outptr[13] = rangeLimitGet64(rangeLimit, (tmp22-tmp2)>>pass2Shift)
+		outptr[3] = rangeLimitGet64(rangeLimit, (tmp23+tmp3)>>pass2Shift)
+		outptr[12] = rangeLimitGet64(rangeLimit, (tmp23-tmp3)>>pass2Shift)
+		outptr[4] = rangeLimitGet64(rangeLimit, (tmp24+tmp10)>>pass2Shift)
+		outptr[11] = rangeLimitGet64(rangeLimit, (tmp24-tmp10)>>pass2Shift)
+		outptr[5] = rangeLimitGet64(rangeLimit, (tmp25+tmp11)>>pass2Shift)
+		outptr[10] = rangeLimitGet64(rangeLimit, (tmp25-tmp11)>>pass2Shift)
+		outptr[6] = rangeLimitGet64(rangeLimit, (tmp26+tmp12)>>pass2Shift)
+		outptr[9] = rangeLimitGet64(rangeLimit, (tmp26-tmp12)>>pass2Shift)
+		outptr[7] = rangeLimitGet64(rangeLimit, (tmp27+tmp13)>>pass2Shift)
+		outptr[8] = rangeLimitGet64(rangeLimit, (tmp27-tmp13)>>pass2Shift)
 	}
 }

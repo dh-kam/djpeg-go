@@ -3,16 +3,17 @@ package decoder
 import (
 	"errors"
 	"fmt"
-
-	"github.com/dh-kam/djpeg-go/internal/marker"
 )
 
 // ReadRawData returns decoded downsampled component planes. It requires
 // raw_data_out mode and advances OutputScanline to the end of the image,
 // matching an all-at-once jpeg_read_raw_data facade.
 func (dec *Decoder) ReadRawData() ([]RawComponent, error) {
-	if dec.d.GlobalState != marker.DStateRawOK {
-		return nil, marker.ErrBadState
+	if err := dec.checkContext(); err != nil {
+		return nil, err
+	}
+	if dec.p.State() != parserStateRawOK {
+		return nil, errBadState
 	}
 	if !dec.allDecoded {
 		for dec.currentIMCURow < dec.totalIMCURows {
@@ -24,11 +25,12 @@ func (dec *Decoder) ReadRawData() ([]RawComponent, error) {
 		dec.allDecoded = true
 	}
 
-	out, err := dec.rawComponentsForIMCURows(0, dec.d.TotalIMCURows)
+	info := dec.p.FrameInfo()
+	out, err := dec.rawComponentsForIMCURows(0, info.TotalIMCURows)
 	if err != nil {
 		return nil, err
 	}
-	dec.d.OutputScanline = dec.d.OutputHeight
+	dec.p.SetOutputScanline(info.OutputHeight)
 	return out, nil
 }
 
@@ -36,22 +38,26 @@ func (dec *Decoder) ReadRawData() ([]RawComponent, error) {
 // planes. It mirrors a single jpeg_read_raw_data call and returns the number
 // of output scanlines consumed.
 func (dec *Decoder) ReadRawDataRows(maxLines int) ([]RawComponent, int, error) {
-	if dec.d.GlobalState != marker.DStateRawOK {
-		return nil, 0, marker.ErrBadState
+	if err := dec.checkContext(); err != nil {
+		return nil, 0, err
+	}
+	if dec.p.State() != parserStateRawOK {
+		return nil, 0, errBadState
 	}
 	linesPerIMCU := dec.RawDataLinesPerIMCURow()
 	if maxLines < linesPerIMCU {
 		return nil, 0, errors.New("jpeg: raw data buffer too small")
 	}
-	if dec.d.OutputScanline >= dec.d.OutputHeight || dec.currentIMCURow >= dec.totalIMCURows {
+	info := dec.p.FrameInfo()
+	if info.OutputScanline >= info.OutputHeight || dec.currentIMCURow >= dec.totalIMCURows {
 		return nil, 0, nil
 	}
 
 	// For a single-component sequential scan with VSampFactor > 1, each scan
 	// MCU row covers one block row while one iMCU row covers VSampFactor rows.
 	scanRowsPerIMCU := 1
-	if dec.d.CompsInScan == 1 && dec.d.NumComponents == 1 && dec.d.CurCompInfo[0] != nil {
-		c0 := dec.d.CurCompInfo[0]
+	if dec.scan.CompsInScan == 1 && info.NumComponents == 1 && dec.scan.Comps[0].Valid {
+		c0 := &dec.scan.Comps[0]
 		if c0.MCUHeight > 0 && c0.VSampFactor > c0.MCUHeight {
 			scanRowsPerIMCU = c0.VSampFactor / c0.MCUHeight
 		}
@@ -74,7 +80,7 @@ func (dec *Decoder) ReadRawDataRows(maxLines int) ([]RawComponent, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	dec.d.OutputScanline += linesPerIMCU
+	dec.p.AdvanceOutputScanline(linesPerIMCU)
 	return out, linesPerIMCU, nil
 }
 
@@ -86,20 +92,21 @@ func (dec *Decoder) rawComponentsForIMCURows(startIMCURow, endIMCURow int) ([]Ra
 		if i >= len(dec.componentBuf) {
 			continue
 		}
-		markerComp := dec.d.Component(i)
-		if markerComp == nil {
-			continue
-		}
 		rows := dec.componentBuf[i]
 		if len(rows) == 0 || len(rows[0]) == 0 {
 			continue
 		}
-		vFactor := markerComp.VSampFactor
+		vFactor := comp.VSampFactor
 		if vFactor <= 0 {
-			vFactor = markerComp.MCUHeight
+			for s := 0; s < dec.scan.CompsInScan; s++ {
+				if dec.scan.Comps[s].Valid && dec.scan.Comps[s].ComponentIndex == i {
+					vFactor = dec.scan.Comps[s].MCUHeight
+					break
+				}
+			}
 		}
-		rowStart := startIMCURow * vFactor * markerComp.DCVScaledSize
-		rowEnd := endIMCURow * vFactor * markerComp.DCVScaledSize
+		rowStart := startIMCURow * vFactor * comp.DCTVScaledSize
+		rowEnd := endIMCURow * vFactor * comp.DCTVScaledSize
 		if rowStart < 0 {
 			rowStart = 0
 		}

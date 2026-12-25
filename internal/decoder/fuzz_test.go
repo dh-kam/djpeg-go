@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"os"
 	"testing"
+
+	"github.com/dh-kam/djpeg-go/internal/domain"
 )
 
 // FuzzFullDecode tests that full JPEG decoding does not panic on arbitrary input.
@@ -386,10 +388,18 @@ func TestDecoderArithmeticSequentialHighTableSelector(t *testing.T) {
 
 // TestDecodeWithIDCTMethods tests decoding with different IDCT methods.
 func TestDecodeWithIDCTMethods(t *testing.T) {
-	methods := []string{"slow", "fast", "float", "unknown"}
+	methods := []struct {
+		name   string
+		method domain.IDCTMethod
+	}{
+		{"slow", domain.IDCTISlow},
+		{"fast", domain.IDCTIFast},
+		{"float", domain.IDCTFloat},
+		{"unknown", domain.IDCTMethod(99)},
+	}
 
-	for _, method := range methods {
-		t.Run(method, func(t *testing.T) {
+	for _, tc := range methods {
+		t.Run(tc.name, func(t *testing.T) {
 			f, err := os.Open(testFixture("test_gray.jpg"))
 			if err != nil {
 				t.Skip("test_gray.jpg not available:", err)
@@ -397,7 +407,7 @@ func TestDecodeWithIDCTMethods(t *testing.T) {
 			defer f.Close()
 
 			dec := New(f)
-			dec.SetIDCTMethod(method)
+			dec.SetIDCTMethod(tc.method)
 
 			w, h, _, _, err := dec.ReadHeader()
 			if err != nil {
@@ -432,10 +442,17 @@ func TestDecodeWithIDCTMethods(t *testing.T) {
 
 // TestDecodeColorWithIDCTMethods tests color JPEG decoding with different IDCT methods.
 func TestDecodeColorWithIDCTMethods(t *testing.T) {
-	methods := []string{"slow", "fast", "float"}
+	methods := []struct {
+		name   string
+		method domain.IDCTMethod
+	}{
+		{"slow", domain.IDCTISlow},
+		{"fast", domain.IDCTIFast},
+		{"float", domain.IDCTFloat},
+	}
 
-	for _, method := range methods {
-		t.Run(method, func(t *testing.T) {
+	for _, tc := range methods {
+		t.Run(tc.name, func(t *testing.T) {
 			f, err := os.Open(testFixture("test_color.jpg"))
 			if err != nil {
 				t.Skip("test_color.jpg not available:", err)
@@ -443,7 +460,7 @@ func TestDecodeColorWithIDCTMethods(t *testing.T) {
 			defer f.Close()
 
 			dec := New(f)
-			dec.SetIDCTMethod(method)
+			dec.SetIDCTMethod(tc.method)
 
 			w, h, _, _, err := dec.ReadHeader()
 			if err != nil {
@@ -478,10 +495,17 @@ func TestDecodeColorWithIDCTMethods(t *testing.T) {
 
 // TestDecode420WithIDCTMethods tests 4:2:0 JPEG decoding with different IDCT methods.
 func TestDecode420WithIDCTMethods(t *testing.T) {
-	methods := []string{"slow", "fast", "float"}
+	methods := []struct {
+		name   string
+		method domain.IDCTMethod
+	}{
+		{"slow", domain.IDCTISlow},
+		{"fast", domain.IDCTIFast},
+		{"float", domain.IDCTFloat},
+	}
 
-	for _, method := range methods {
-		t.Run(method, func(t *testing.T) {
+	for _, tc := range methods {
+		t.Run(tc.name, func(t *testing.T) {
 			f, err := os.Open(testFixture("test_420.jpg"))
 			if err != nil {
 				t.Skip("test_420.jpg not available:", err)
@@ -489,7 +513,7 @@ func TestDecode420WithIDCTMethods(t *testing.T) {
 			defer f.Close()
 
 			dec := New(f)
-			dec.SetIDCTMethod(method)
+			dec.SetIDCTMethod(tc.method)
 
 			w, h, _, _, err := dec.ReadHeader()
 			if err != nil {

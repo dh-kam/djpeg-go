@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/dh-kam/djpeg-go/internal/domain"
 	"github.com/dh-kam/djpeg-go/internal/testutil"
 )
 
@@ -411,10 +412,10 @@ func TestSetIDCTMethod(t *testing.T) {
 	dec := New(r)
 
 	// Test all methods don't panic
-	dec.SetIDCTMethod("slow")
-	dec.SetIDCTMethod("fast")
-	dec.SetIDCTMethod("float")
-	dec.SetIDCTMethod("unknown") // should default to islow
+	dec.SetIDCTMethod(domain.IDCTISlow)
+	dec.SetIDCTMethod(domain.IDCTIFast)
+	dec.SetIDCTMethod(domain.IDCTFloat)
+	dec.SetIDCTMethod(domain.IDCTMethod(99)) // should default to islow
 }
 
 func TestDecodeBuiltJPEGGrayscale(t *testing.T) {
@@ -525,10 +526,17 @@ func TestDecodeBuiltJPEGAllIDCTMethods(t *testing.T) {
 		SetPattern("solid")
 	jpegData := b.Build()
 
-	for _, method := range []string{"slow", "fast", "float"} {
-		t.Run(method, func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method domain.IDCTMethod
+	}{
+		{"slow", domain.IDCTISlow},
+		{"fast", domain.IDCTIFast},
+		{"float", domain.IDCTFloat},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			dec := New(bytes.NewReader(jpegData))
-			dec.SetIDCTMethod(method)
+			dec.SetIDCTMethod(tc.method)
 
 			w, h, _, _, err := dec.ReadHeader()
 			if err != nil {
@@ -562,17 +570,17 @@ func TestDecodeBuiltJPEGAllIDCTMethods(t *testing.T) {
 			}
 
 			// For ISLOW, compare against expected values
-			if method == "slow" || method == "unknown" {
+			if tc.method == domain.IDCTISlow {
 				expected := b.ExpectedPixels()
 				cmp := testutil.NewPixelComparator(expected, allPixels, w, h, 1)
-				report := testutil.GenerateAccuracyReport(cmp, fmt.Sprintf("built_gray_%s", method), w, h, 1)
+				report := testutil.GenerateAccuracyReport(cmp, fmt.Sprintf("built_gray_%s", tc.name), w, h, 1)
 				t.Log(report.String())
 				if cmp.MaxDiff() > 2 {
 					t.Errorf("ISLOW max diff = %d, want <= 2", cmp.MaxDiff())
 				}
 			} else {
 				// For IFAST and Float, just verify output exists and log
-				t.Logf("Method %s: output sample[0] = %d, total = %d bytes", method, allPixels[0], len(allPixels))
+				t.Logf("Method %s: output sample[0] = %d, total = %d bytes", tc.name, allPixels[0], len(allPixels))
 			}
 		})
 	}

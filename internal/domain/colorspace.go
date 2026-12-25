@@ -15,9 +15,12 @@ const (
 )
 
 // ColorTransform selects an inverse transform for RGB-style data.
+// CTAuto is a sentinel used by callers to clear an explicit override and use
+// the stream's inferred transform.
 type ColorTransform int
 
 const (
+	CTAuto          ColorTransform = -1
 	CTNone          ColorTransform = 0
 	CTSubtractGreen ColorTransform = 1
 )

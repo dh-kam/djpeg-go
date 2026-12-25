@@ -2,6 +2,7 @@ package djpeg_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"image"
 	"image/color"
@@ -182,5 +183,45 @@ func TestMalformedJPEGClassifiedAsErrInvalidJPEG(t *testing.T) {
 	}
 	if _, err := djpeg.DecodeRaster(bytes.NewReader(dupSOF)); !errors.Is(err, djpeg.ErrInvalidJPEG) {
 		t.Fatalf("dupSOF err = %v, want ErrInvalidJPEG", err)
+	}
+}
+
+func TestWithContextCancelsCooperatively(t *testing.T) {
+	data := readRootFixture(t, "random100/img_001.jpg")
+
+	// Already-cancelled context fails immediately without classifying as ErrInvalidJPEG.
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if _, err := djpeg.DecodeRaster(bytes.NewReader(data), djpeg.WithContext(preCtx)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled err = %v, want context.Canceled", err)
+	} else if errors.Is(err, djpeg.ErrInvalidJPEG) || errors.Is(err, djpeg.ErrUnsupported) {
+		t.Fatalf("context cancel misclassified as JPEG error: %v", err)
+	}
+
+	// Cancel mid-decode after 16 scanlines; decoder must stop well before the end.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var seenRows int64
+	_, err := djpeg.DecodeRaster(
+		bytes.NewReader(data),
+		djpeg.WithContext(ctx),
+		djpeg.WithProgressMonitor(func(p djpeg.Progress) {
+			seenRows = p.PassCounter
+			if p.PassCounter >= 16 {
+				cancel()
+			}
+		}),
+	)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("mid-decode cancel err = %v, want context.Canceled", err)
+	}
+	if seenRows > 32 {
+		t.Fatalf("decoded %d rows after cancelling at row 16", seenRows)
+	}
+
+	// Progressive JPEG also honours cancellation.
+	prog := readRootFixture(t, "behavior/prog_420.jpg")
+	if _, err := djpeg.DecodeRaster(bytes.NewReader(prog), djpeg.WithContext(preCtx)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("progressive pre-cancelled err = %v, want context.Canceled", err)
 	}
 }

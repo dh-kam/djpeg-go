@@ -1,6 +1,7 @@
 package djpeg
 
 import (
+	"context"
 	"io"
 
 	internaldecoder "github.com/dh-kam/djpeg-go/internal/decoder"
@@ -55,12 +56,13 @@ type coefficientEngine interface {
 type optionEngine interface {
 	SetBlockSmoothing(enabled bool)
 	SetChromaIDCTScaling(enabled bool)
-	SetColorTransform(transform string) error
+	SetColorTransform(transform domain.ColorTransform) error
+	SetContext(ctx context.Context)
 	SetFancyUpsampling(fancy bool)
-	SetIDCTMethod(method string)
-	SetInputColorSpace(space string) error
+	SetIDCTMethod(method domain.IDCTMethod)
+	SetInputColorSpace(space domain.ColorSpace) error
 	SetMaxMemory(bytes int64) error
-	SetOutputColorSpace(space string) error
+	SetOutputColorSpace(space domain.ColorSpace) error
 	SetOutputGamma(gamma float64)
 	SetRawDataOut(enabled bool)
 	SetScale(numerator, denominator uint)

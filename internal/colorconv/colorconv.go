@@ -57,31 +57,61 @@ func NewTables(jpeg, out domain.ColorSpace) *Tables {
 	return NewTablesFor(jpeg, out, ConstantsIJG)
 }
 
+var (
+	sharedEmptyTables = &Tables{}
+	sharedYCCIJG      = buildTables(ConstantsIJG, false, false)
+	sharedYCCTurbo    = buildTables(ConstantsTurbo, false, false)
+	sharedBGYCC       = buildTables(ConstantsIJG, true, false)
+	sharedRGBY        = buildTables(ConstantsIJG, false, true)
+)
+
+func buildTables(c Constants, bigGamut, rgbY bool) *Tables {
+	t := &Tables{consts: c}
+	switch {
+	case rgbY:
+		t.buildRGBYTables()
+	case bigGamut:
+		t.buildBigGamutYCCTables()
+	default:
+		t.buildYCCTables()
+	}
+	return t
+}
+
 // NewTablesFor is NewTables with an explicit choice of YCbCr coefficients.
+// The returned Tables are immutable and shared across decoders.
 func NewTablesFor(jpeg, out domain.ColorSpace, c Constants) *Tables {
 	jpeg, out = domain.NormalizeConversion(jpeg, out)
-	t := &Tables{consts: c}
 	switch out {
 	case domain.CSGrayScale:
 		switch jpeg {
 		case domain.CSRGB, domain.CSBGRGB:
-			t.buildRGBYTables()
+			return sharedRGBY
 		case domain.CSYCCK:
-			t.buildYCCTables()
+			if c == ConstantsTurbo {
+				return sharedYCCTurbo
+			}
+			return sharedYCCIJG
 		}
 	case domain.CSRGB:
 		switch jpeg {
 		case domain.CSYCbCr, domain.CSYCCK:
-			t.buildYCCTables()
+			if c == ConstantsTurbo {
+				return sharedYCCTurbo
+			}
+			return sharedYCCIJG
 		case domain.CSBGYCC:
-			t.buildBigGamutYCCTables()
+			return sharedBGYCC
 		}
 	case domain.CSCMYK:
 		if jpeg == domain.CSYCCK {
-			t.buildYCCTables()
+			if c == ConstantsTurbo {
+				return sharedYCCTurbo
+			}
+			return sharedYCCIJG
 		}
 	}
-	return t
+	return sharedEmptyTables
 }
 
 // buildYCCTables builds the standard YCbCr to RGB tables:

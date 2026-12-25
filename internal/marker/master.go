@@ -13,9 +13,9 @@ type decompMaster struct {
 	// (for color quantization mode switching)
 }
 
-// prepareRangeLimitTable allocates and fills in the sample_range_limit table.
-// Ported from jdmaster.c prepare_range_limit_table().
-func prepareRangeLimitTable(d *Decompressor) {
+// sharedRangeLimit is the read-only sample_range_limit table shared across
+// decompressors (jdmaster.c prepare_range_limit_table).
+var sharedRangeLimit = func() []uint8 {
 	const (
 		maxJSample  = 255
 		rangeCenter = (maxJSample + 1) / 2 // 128
@@ -25,23 +25,25 @@ func prepareRangeLimitTable(d *Decompressor) {
 	tableSize := 2*(maxJSample+1) + maxJSample + 1
 	table := make([]uint8, tableSize)
 
-	// First segment: limit[x] = 0 for x < 0
-	// (already zero from make)
-
-	// Offset so table[0] corresponds to index -rangeCenter
-	// We'll store the slice starting from index rangeCenter
 	offset := rangeCenter
-	d.SampleRangeLimit = table[offset:]
+	limit := table[offset:]
 
 	// Main part: limit[x] = x for 0..maxJSample
 	for i := 0; i <= maxJSample; i++ {
-		d.SampleRangeLimit[i] = uint8(i)
+		limit[i] = uint8(i)
 	}
 
 	// End: limit[x] = maxJSample for x > maxJSample
 	for i := maxJSample + 1; i <= maxJSample+rangeCenter; i++ {
-		d.SampleRangeLimit[i] = maxJSample
+		limit[i] = maxJSample
 	}
+	return limit
+}()
+
+// prepareRangeLimitTable attaches the sample_range_limit table.
+// Ported from jdmaster.c prepare_range_limit_table().
+func prepareRangeLimitTable(d *Decompressor) {
+	d.SampleRangeLimit = sharedRangeLimit
 }
 
 // CalcOutputDimensions computes output image dimensions for full decompression.
@@ -136,70 +138,18 @@ func FinishOutputPass(d *Decompressor) {
 // defaultDecompressParms sets default decompression parameters.
 // Ported from jdapimin.c default_decompress_parms().
 func defaultDecompressParms(d *Decompressor) {
-	switch d.NumComponents {
-	case 1:
-		d.JPEGColorSpace = domain.CSGrayScale
-		d.OutColorSpace = domain.CSGrayScale
-
-	case 3:
-		cid0 := d.CompInfo[0].ComponentID
-		cid1 := d.CompInfo[1].ComponentID
-		cid2 := d.CompInfo[2].ComponentID
-
-		if cid0 == 0x01 && cid1 == 0x02 && cid2 == 0x03 {
-			d.JPEGColorSpace = domain.CSYCbCr
-		} else if cid0 == 0x01 && cid1 == 0x22 && cid2 == 0x23 {
-			d.JPEGColorSpace = domain.CSBGYCC
-		} else if cid0 == 0x52 && cid1 == 0x47 && cid2 == 0x42 {
-			d.JPEGColorSpace = domain.CSRGB // ASCII 'R', 'G', 'B'
-		} else if cid0 == 0x72 && cid1 == 0x67 && cid2 == 0x62 {
-			d.JPEGColorSpace = domain.CSBGRGB // ASCII 'r', 'g', 'b'
-		} else if d.SawJFIFMarker {
-			d.JPEGColorSpace = domain.CSYCbCr
-		} else if d.SawAdobeMarker {
-			switch d.AdobeTransform {
-			case 0:
-				d.JPEGColorSpace = domain.CSRGB
-			case 1:
-				d.JPEGColorSpace = domain.CSYCbCr
-			default:
-				d.JPEGColorSpace = domain.CSYCbCr
-			}
-		} else {
-			d.JPEGColorSpace = domain.CSYCbCr
+	var compIDsBuf [4]int
+	var compIDs []int
+	if d.NumComponents > 0 && d.NumComponents <= len(compIDsBuf) && d.NumComponents <= len(d.CompInfo) {
+		for i := 0; i < d.NumComponents; i++ {
+			compIDsBuf[i] = d.CompInfo[i].ComponentID
 		}
-		if out, ok := domain.DefaultOutputColorSpace(d.JPEGColorSpace); ok {
-			d.OutColorSpace = out
-		} else {
-			d.OutColorSpace = domain.CSRGB
-		}
-
-	case 4:
-		cid0 := d.CompInfo[0].ComponentID
-		cid1 := d.CompInfo[1].ComponentID
-		cid2 := d.CompInfo[2].ComponentID
-		cid3 := d.CompInfo[3].ComponentID
-
-		if cid0 == 0x01 && cid1 == 0x02 && cid2 == 0x03 && cid3 == 0x04 {
-			d.JPEGColorSpace = domain.CSYCCK
-		} else if cid0 == 0x43 && cid1 == 0x4D && cid2 == 0x59 && cid3 == 0x4B {
-			d.JPEGColorSpace = domain.CSCMYK // ASCII 'C', 'M', 'Y', 'K'
-		} else if d.SawAdobeMarker {
-			switch d.AdobeTransform {
-			case 0:
-				d.JPEGColorSpace = domain.CSCMYK
-			case 2:
-				d.JPEGColorSpace = domain.CSYCCK
-			default:
-				d.JPEGColorSpace = domain.CSYCCK
-			}
-		} else {
-			d.JPEGColorSpace = domain.CSCMYK
-		}
-		d.OutColorSpace = domain.CSCMYK
-
-	default:
-		d.JPEGColorSpace = domain.CSUnknown
+		compIDs = compIDsBuf[:d.NumComponents]
+	}
+	d.JPEGColorSpace = domain.InferJPEGColorSpace(compIDs, d.SawJFIFMarker, d.SawAdobeMarker, d.AdobeTransform)
+	if out, ok := domain.DefaultOutputColorSpace(d.JPEGColorSpace); ok {
+		d.OutColorSpace = out
+	} else {
 		d.OutColorSpace = domain.CSUnknown
 	}
 

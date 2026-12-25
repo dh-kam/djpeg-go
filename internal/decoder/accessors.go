@@ -1,9 +1,6 @@
 package decoder
 
-import (
-	"github.com/dh-kam/djpeg-go/internal/domain"
-	"github.com/dh-kam/djpeg-go/internal/marker"
-)
+import "github.com/dh-kam/djpeg-go/internal/domain"
 
 // ScanParameters describes the current SOS/per-scan decoder parameters.
 type ScanParameters struct {
@@ -18,162 +15,125 @@ type ScanParameters struct {
 	LimitingSpectralEnd int
 }
 
-func (dec *Decoder) OutputWidth() int { return dec.d.OutputWidth }
+func (dec *Decoder) OutputWidth() int { return dec.p.FrameInfo().OutputWidth }
 
-func (dec *Decoder) OutputHeight() int { return dec.d.OutputHeight }
+func (dec *Decoder) OutputHeight() int { return dec.p.FrameInfo().OutputHeight }
 
-func (dec *Decoder) OutputComponents() int { return dec.d.OutputComponents }
+func (dec *Decoder) OutputComponents() int { return dec.p.FrameInfo().OutputComponents }
 
-func (dec *Decoder) OutputScanline() int { return dec.d.OutputScanline }
+func (dec *Decoder) OutputScanline() int { return dec.p.OutputScanline() }
 
-func (dec *Decoder) OutColorSpace() domain.ColorSpace { return dec.d.OutColorSpace }
+func (dec *Decoder) OutColorSpace() domain.ColorSpace { return dec.p.FrameInfo().OutColorSpace }
 
-func (dec *Decoder) JPEGColorSpace() domain.ColorSpace { return dec.d.JPEGColorSpace }
+func (dec *Decoder) JPEGColorSpace() domain.ColorSpace { return dec.p.FrameInfo().JPEGColorSpace }
 
-func (dec *Decoder) RawDataOut() bool { return dec.d.RawDataOut }
+func (dec *Decoder) RawDataOut() bool { return dec.p.FrameInfo().RawDataOut }
 
-func (dec *Decoder) OutputGamma() float64 { return dec.d.OutputGamma }
+func (dec *Decoder) OutputGamma() float64 { return dec.p.FrameInfo().OutputGamma }
 
-func (dec *Decoder) DoBlockSmoothing() bool { return dec.d.DoBlockSmoothing }
+func (dec *Decoder) DoBlockSmoothing() bool { return dec.p.FrameInfo().DoBlockSmoothing }
 
-func (dec *Decoder) ImageWidth() int { return dec.d.ImageWidth }
+func (dec *Decoder) ImageWidth() int { return dec.p.FrameInfo().ImageWidth }
 
-func (dec *Decoder) ImageHeight() int { return dec.d.ImageHeight }
+func (dec *Decoder) ImageHeight() int { return dec.p.FrameInfo().ImageHeight }
 
-func (dec *Decoder) NumComponents() int { return dec.d.NumComponents }
+func (dec *Decoder) NumComponents() int { return dec.p.FrameInfo().NumComponents }
 
-func (dec *Decoder) DataPrecision() int { return dec.d.DataPrecision }
+func (dec *Decoder) DataPrecision() int { return dec.p.FrameInfo().DataPrecision }
 
-func (dec *Decoder) MaxHSampFactor() int { return dec.d.MaxHSampFactor }
+func (dec *Decoder) MaxHSampFactor() int { return dec.p.FrameInfo().MaxHSampFactor }
 
-func (dec *Decoder) MaxVSampFactor() int { return dec.d.MaxVSampFactor }
+func (dec *Decoder) MaxVSampFactor() int { return dec.p.FrameInfo().MaxVSampFactor }
 
-func (dec *Decoder) MinDCTHScaledSize() int { return dec.d.MinDCTHScaledSize }
+func (dec *Decoder) MinDCTHScaledSize() int { return dec.p.FrameInfo().MinDCTHScaledSize }
 
-func (dec *Decoder) MinDCTVScaledSize() int { return dec.d.MinDCTVScaledSize }
+func (dec *Decoder) MinDCTVScaledSize() int { return dec.p.FrameInfo().MinDCTVScaledSize }
 
-func (dec *Decoder) BlockSize() int { return dec.d.BlockSize }
+func (dec *Decoder) BlockSize() int { return dec.p.FrameInfo().BlockSize }
 
-func (dec *Decoder) ScaleNum() uint { return dec.d.ScaleNum }
+func (dec *Decoder) ScaleNum() uint { return dec.p.FrameInfo().ScaleNum }
 
-func (dec *Decoder) ScaleDenom() uint { return dec.d.ScaleDenom }
+func (dec *Decoder) ScaleDenom() uint { return dec.p.FrameInfo().ScaleDenom }
 
-func (dec *Decoder) IsBaseline() bool { return dec.d.IsBaselineJPEG() }
+func (dec *Decoder) IsBaseline() bool { return dec.p.FrameInfo().Baseline }
 
-func (dec *Decoder) IsProgressive() bool { return dec.d.IsProgressive() }
+func (dec *Decoder) IsProgressive() bool { return dec.p.FrameInfo().Progressive }
 
-func (dec *Decoder) IsArithmetic() bool { return dec.d.ArithCodeFlag }
+func (dec *Decoder) IsArithmetic() bool { return dec.p.FrameInfo().Arithmetic }
 
-func (dec *Decoder) InputComplete() bool { return dec.d.InputComplete() }
+func (dec *Decoder) InputComplete() bool { return dec.p.FrameInfo().InputComplete }
 
-func (dec *Decoder) HasMultipleScans() bool { return dec.d.HasMultipleScans() }
+func (dec *Decoder) HasMultipleScans() bool { return dec.p.FrameInfo().HasMultipleScans }
 
-func (dec *Decoder) InputScanNumber() int { return dec.d.InputScanNumber }
+func (dec *Decoder) InputScanNumber() int { return dec.p.FrameInfo().InputScanNumber }
 
-func (dec *Decoder) OutputScanNumber() int { return dec.d.OutputScanNumber }
+func (dec *Decoder) OutputScanNumber() int { return dec.p.FrameInfo().OutputScanNumber }
 
-func (dec *Decoder) RecommendedOutputBufferHeight() int { return dec.d.RecOutbufHeight }
+func (dec *Decoder) RecommendedOutputBufferHeight() int { return dec.p.FrameInfo().RecOutbufHeight }
 
 // RawDataLinesPerIMCURow returns the max_lines value required for one
 // jpeg_read_raw_data call.
 func (dec *Decoder) RawDataLinesPerIMCURow() int {
-	return dec.d.MaxVSampFactor * dec.d.MinDCTVScaledSize
+	info := dec.p.FrameInfo()
+	return info.MaxVSampFactor * info.MinDCTVScaledSize
 }
 
 func (dec *Decoder) CalcOutputDimensions() {
 	dec.applyInputColorSpaceOverride()
 	dec.applyOutputColorSpaceOverride()
 	dec.applyColorTransformOverride()
-	dec.d.DoFancyUpsampling = dec.DoFancyUpsampling
-	dec.d.DisableChromaIDCTScaling = dec.DisableChromaIDCTScaling
-	marker.CalcOutputDimensions(dec.d)
+	dec.p.SetDoFancyUpsampling(dec.DoFancyUpsampling)
+	dec.p.SetDisableChromaIDCTScaling(dec.DisableChromaIDCTScaling)
+	dec.p.CalcOutputDimensions()
 }
 
 func (dec *Decoder) JFIFInfo() (saw bool, major, minor, densityUnit uint8, xDensity, yDensity uint16) {
-	return dec.d.SawJFIFMarker,
-		dec.d.JFIFMajorVersion,
-		dec.d.JFIFMinorVersion,
-		dec.d.DensityUnit,
-		dec.d.XDensity,
-		dec.d.YDensity
+	return dec.p.JFIFInfo()
 }
 
 func (dec *Decoder) AdobeInfo() (saw bool, transform uint8) {
-	return dec.d.SawAdobeMarker, dec.d.AdobeTransform
+	return dec.p.AdobeInfo()
 }
 
 func (dec *Decoder) RestartInterval() uint {
-	return dec.d.RestartInterval
+	return dec.p.FrameInfo().RestartInterval
 }
 
 func (dec *Decoder) CCIR601Sampling() bool {
-	return dec.d.CCIR601Sampling
+	return dec.p.FrameInfo().CCIR601Sampling
 }
 
 func (dec *Decoder) ScanParameters() ScanParameters {
+	sl := dec.p.ScanLayout()
 	return ScanParameters{
-		ComponentsInScan:    dec.d.CompsInScan,
-		MCUsPerRow:          dec.d.MCUsPerRow,
-		MCURowsInScan:       dec.d.MCURowsInScan,
-		BlocksInMCU:         dec.d.BlocksInMCU,
-		SpectralStart:       dec.d.Ss,
-		SpectralEnd:         dec.d.Se,
-		ApproxHigh:          dec.d.Ah,
-		ApproxLow:           dec.d.Al,
-		LimitingSpectralEnd: dec.d.LimSe,
+		ComponentsInScan:    sl.CompsInScan,
+		MCUsPerRow:          sl.MCUsPerRow,
+		MCURowsInScan:       sl.MCURowsInScan,
+		BlocksInMCU:         sl.BlocksInMCU,
+		SpectralStart:       sl.Ss,
+		SpectralEnd:         sl.Se,
+		ApproxHigh:          sl.Ah,
+		ApproxLow:           sl.Al,
+		LimitingSpectralEnd: sl.LimSe,
 	}
 }
 
 func (dec *Decoder) ArithmeticConditioningTable(index int) (dcL, dcU, acK uint8, ok bool) {
-	if index < 0 || index >= domain.NumArithTbls {
-		return 0, 0, 0, false
-	}
-	return dec.d.ArithDCL[index], dec.d.ArithDCU[index], dec.d.ArithACK[index], true
+	return dec.p.ArithmeticConditioningTable(index)
 }
 
 func (dec *Decoder) ArithmeticConditioningTables() (dcL, dcU, acK [domain.NumArithTbls]uint8) {
-	return dec.d.ArithDCL, dec.d.ArithDCU, dec.d.ArithACK
+	return dec.p.ArithmeticConditioningTables()
 }
 
 func (dec *Decoder) Components() []Component {
-	out := make([]Component, 0, dec.d.NumComponents)
-	for i := 0; i < dec.d.NumComponents; i++ {
-		comp := dec.d.Component(i)
-		if comp == nil {
-			continue
-		}
-		out = append(out, Component{
-			ID:                     comp.ComponentID,
-			Index:                  comp.ComponentIndex,
-			HSampFactor:            comp.HSampFactor,
-			VSampFactor:            comp.VSampFactor,
-			QuantizationTableIndex: comp.QuantTblNo,
-			DCHuffmanTableIndex:    comp.DCTblNo,
-			ACHuffmanTableIndex:    comp.ACTblNo,
-			WidthInBlocks:          comp.WidthInBlocks,
-			HeightInBlocks:         comp.HeightInBlocks,
-			DownsampledWidth:       comp.DownsampledWidth,
-			DownsampledHeight:      comp.DownsampledHeight,
-			DCTHScaledSize:         comp.DCHScaledSize,
-			DCTVScaledSize:         comp.DCVScaledSize,
-			ComponentNeeded:        comp.ComponentNeeded,
-		})
-	}
-	return out
+	return dec.p.Components()
 }
 
 func (dec *Decoder) QuantizationTable(index int) (values [64]uint16, sent bool, ok bool) {
-	table := dec.d.GetQuantTable(index)
-	if table == nil {
-		return values, false, false
-	}
-	return table.QuantVal, table.SentTable, true
+	return dec.p.QuantizationTable(index)
 }
 
 func (dec *Decoder) HuffmanTable(index int, dc bool) (bits [17]uint8, values [256]uint8, sent bool, ok bool) {
-	table := dec.d.GetHuffTable(index, dc)
-	if table == nil {
-		return bits, values, false, false
-	}
-	return table.Bits, table.HuffVal, table.SentTable, true
+	return dec.p.HuffmanTable(index, dc)
 }

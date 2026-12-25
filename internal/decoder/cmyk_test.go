@@ -18,7 +18,7 @@ func TestUpsampleAndConvertCMYKPassthrough(t *testing.T) {
 	}
 
 	out := make([]byte, 8)
-	dec.renderer = dec.stages.NewRenderer(dec.d, rendererOptions{fancyUpsampling: dec.DoFancyUpsampling, disableChromaIDCTScaling: dec.DisableChromaIDCTScaling})
+	dec.renderer = dec.stages.NewRenderer(dec.p, rendererOptions{fancyUpsampling: dec.DoFancyUpsampling, disableChromaIDCTScaling: dec.DisableChromaIDCTScaling})
 	dec.renderer.Row(dec.componentBuf, dec.rowGroupCtr, out)
 
 	want := []byte{10, 30, 50, 70, 20, 40, 60, 80}
@@ -37,7 +37,7 @@ func TestUpsampleAndConvertYCCKToCMYK(t *testing.T) {
 	}
 
 	out := make([]byte, 8)
-	dec.renderer = dec.stages.NewRenderer(dec.d, rendererOptions{fancyUpsampling: dec.DoFancyUpsampling, disableChromaIDCTScaling: dec.DisableChromaIDCTScaling})
+	dec.renderer = dec.stages.NewRenderer(dec.p, rendererOptions{fancyUpsampling: dec.DoFancyUpsampling, disableChromaIDCTScaling: dec.DisableChromaIDCTScaling})
 	dec.renderer.Row(dec.componentBuf, dec.rowGroupCtr, out)
 
 	want := []byte{127, 127, 127, 17, 127, 127, 127, 18}
@@ -56,7 +56,7 @@ func TestUpsampleAndConvertYCCKToRGB(t *testing.T) {
 	}
 
 	out := make([]byte, 6)
-	dec.renderer = dec.stages.NewRenderer(dec.d, rendererOptions{fancyUpsampling: dec.DoFancyUpsampling, disableChromaIDCTScaling: dec.DisableChromaIDCTScaling})
+	dec.renderer = dec.stages.NewRenderer(dec.p, rendererOptions{fancyUpsampling: dec.DoFancyUpsampling, disableChromaIDCTScaling: dec.DisableChromaIDCTScaling})
 	dec.renderer.Row(dec.componentBuf, dec.rowGroupCtr, out)
 
 	want := []byte{128, 128, 128, 63, 63, 63}
@@ -75,7 +75,7 @@ func TestUpsampleAndConvertCMYKToGray(t *testing.T) {
 	}
 
 	out := make([]byte, 2)
-	dec.renderer = dec.stages.NewRenderer(dec.d, rendererOptions{fancyUpsampling: dec.DoFancyUpsampling, disableChromaIDCTScaling: dec.DisableChromaIDCTScaling})
+	dec.renderer = dec.stages.NewRenderer(dec.p, rendererOptions{fancyUpsampling: dec.DoFancyUpsampling, disableChromaIDCTScaling: dec.DisableChromaIDCTScaling})
 	dec.renderer.Row(dec.componentBuf, dec.rowGroupCtr, out)
 
 	want := []byte{76, 150}
@@ -86,7 +86,7 @@ func TestUpsampleAndConvertCMYKToGray(t *testing.T) {
 
 func TestValidateUnsupportedFourComponentConversion(t *testing.T) {
 	dec := newFourComponentDecoder(domain.CSCMYK, domain.CSRGB)
-	dec.d.OutColorSpace = domain.CSYCCK
+	dec.p.SetOutColorSpace(domain.CSYCCK)
 	if err := dec.validateColorConversion(); err == nil {
 		t.Fatal("expected unsupported conversion error")
 	}
@@ -129,7 +129,7 @@ func newFourComponentDecoder(jpegCS, outCS domain.ColorSpace) *Decoder {
 		}
 	}
 	dec := &Decoder{
-		d:      d,
+		p:      &markerParser{d: d},
 		stages: defaultStages{},
 	}
 	return dec

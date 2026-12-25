@@ -8,6 +8,7 @@ import (
 	"io"
 
 	djpeg "github.com/dh-kam/djpeg-go"
+	"github.com/dh-kam/djpeg-go/internal/domain"
 )
 
 // Info is the subset of JPEG header metadata the non-djpeg backends need.
@@ -171,43 +172,32 @@ func (i *Info) parseAdobe(p []byte) {
 	i.adobeTransform = p[11]
 }
 
-// inputColorSpace mirrors libjpeg's default_decompress_parms() inference as
-// implemented by the pure-Go decoder.
+// inputColorSpace mirrors libjpeg's default_decompress_parms() inference via
+// the shared domain heuristic.
 func (i *Info) inputColorSpace() djpeg.ColorSpace {
-	c := i.Components
-	switch len(c) {
-	case 1:
+	var idsBuf [4]int
+	var ids []int
+	if len(i.Components) <= len(idsBuf) {
+		for idx, c := range i.Components {
+			idsBuf[idx] = int(c.id)
+		}
+		ids = idsBuf[:len(i.Components)]
+	}
+	switch domain.InferJPEGColorSpace(ids, i.sawJFIF, i.SawAdobe, i.adobeTransform) {
+	case domain.CSGrayScale:
 		return djpeg.ColorSpaceGray
-	case 3:
-		switch {
-		case c[0].id == 0x01 && c[1].id == 0x02 && c[2].id == 0x03:
-			return djpeg.ColorSpaceYCbCr
-		case c[0].id == 0x01 && c[1].id == 0x22 && c[2].id == 0x23:
-			return djpeg.ColorSpaceBigGamutYCbCr
-		case c[0].id == 'R' && c[1].id == 'G' && c[2].id == 'B':
-			return djpeg.ColorSpaceRGB
-		case c[0].id == 'r' && c[1].id == 'g' && c[2].id == 'b':
-			return djpeg.ColorSpaceBigGamutRGB
-		case i.sawJFIF:
-			return djpeg.ColorSpaceYCbCr
-		case i.SawAdobe && i.adobeTransform == 0:
-			return djpeg.ColorSpaceRGB
-		default:
-			return djpeg.ColorSpaceYCbCr
-		}
-	case 4:
-		switch {
-		case c[0].id == 0x01 && c[1].id == 0x02 && c[2].id == 0x03 && c[3].id == 0x04:
-			return djpeg.ColorSpaceYCCK
-		case c[0].id == 'C' && c[1].id == 'M' && c[2].id == 'Y' && c[3].id == 'K':
-			return djpeg.ColorSpaceCMYK
-		case i.SawAdobe && i.adobeTransform == 0:
-			return djpeg.ColorSpaceCMYK
-		case i.SawAdobe:
-			return djpeg.ColorSpaceYCCK
-		default:
-			return djpeg.ColorSpaceCMYK
-		}
+	case domain.CSRGB:
+		return djpeg.ColorSpaceRGB
+	case domain.CSYCbCr:
+		return djpeg.ColorSpaceYCbCr
+	case domain.CSCMYK:
+		return djpeg.ColorSpaceCMYK
+	case domain.CSYCCK:
+		return djpeg.ColorSpaceYCCK
+	case domain.CSBGRGB:
+		return djpeg.ColorSpaceBigGamutRGB
+	case domain.CSBGYCC:
+		return djpeg.ColorSpaceBigGamutYCbCr
 	default:
 		return djpeg.ColorSpaceUnknown
 	}

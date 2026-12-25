@@ -89,3 +89,47 @@ func DefaultOutputColorSpace(in ColorSpace) (ColorSpace, bool) {
 		return CSUnknown, false
 	}
 }
+
+// InferJPEGColorSpace infers the JPEG sample color space from SOF component IDs
+// and JFIF/Adobe APP14 marker presence, matching libjpeg's
+// default_decompress_parms() heuristic.
+func InferJPEGColorSpace(compIDs []int, sawJFIF, sawAdobe bool, adobeTransform uint8) ColorSpace {
+	switch len(compIDs) {
+	case 1:
+		return CSGrayScale
+	case 3:
+		cid0, cid1, cid2 := compIDs[0], compIDs[1], compIDs[2]
+		switch {
+		case cid0 == 0x01 && cid1 == 0x02 && cid2 == 0x03:
+			return CSYCbCr
+		case cid0 == 0x01 && cid1 == 0x22 && cid2 == 0x23:
+			return CSBGYCC
+		case cid0 == 'R' && cid1 == 'G' && cid2 == 'B':
+			return CSRGB
+		case cid0 == 'r' && cid1 == 'g' && cid2 == 'b':
+			return CSBGRGB
+		case sawJFIF:
+			return CSYCbCr
+		case sawAdobe && adobeTransform == 0:
+			return CSRGB
+		default:
+			return CSYCbCr
+		}
+	case 4:
+		cid0, cid1, cid2, cid3 := compIDs[0], compIDs[1], compIDs[2], compIDs[3]
+		switch {
+		case cid0 == 0x01 && cid1 == 0x02 && cid2 == 0x03 && cid3 == 0x04:
+			return CSYCCK
+		case cid0 == 'C' && cid1 == 'M' && cid2 == 'Y' && cid3 == 'K':
+			return CSCMYK
+		case sawAdobe && adobeTransform == 0:
+			return CSCMYK
+		case sawAdobe:
+			return CSYCCK
+		default:
+			return CSCMYK
+		}
+	default:
+		return CSUnknown
+	}
+}

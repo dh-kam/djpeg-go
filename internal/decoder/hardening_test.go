@@ -69,8 +69,8 @@ func TestReadScanDataHandlesFillBytesBeforeEOI(t *testing.T) {
 	if !bytes.Equal(dec.scanData, []byte{0x12, 0x34}) {
 		t.Fatalf("scanData = %x, want 1234", dec.scanData)
 	}
-	if dec.d.UnreadMarker != marker.M_EOI {
-		t.Fatalf("UnreadMarker = 0x%x, want 0x%x", dec.d.UnreadMarker, marker.M_EOI)
+	if dec.p.UnreadMarker() != marker.M_EOI {
+		t.Fatalf("UnreadMarker = 0x%x, want 0x%x", dec.p.UnreadMarker(), marker.M_EOI)
 	}
 }
 
@@ -167,8 +167,14 @@ func TestSingleComponentVSamp2DecodesAllRows(t *testing.T) {
 	if err := dec.StartDecompress(); err != nil {
 		t.Fatalf("StartDecompress: %v", err)
 	}
-	if len(dec.componentBuf[0]) < 16 {
-		t.Fatalf("componentBuf[0] rows = %d, want >= 16", len(dec.componentBuf[0]))
+	if !dec.streaming {
+		t.Fatalf("expected streaming mode for single-component sequential JPEG")
+	}
+	if len(dec.planeHeights) == 0 || dec.planeHeights[0] < 16 {
+		t.Fatalf("planeHeights[0] = %v, want >= 16", dec.planeHeights)
+	}
+	if len(dec.componentBuf[0]) != 8 {
+		t.Fatalf("streaming componentBuf[0] rows = %d, want 8 (1 MCU row)", len(dec.componentBuf[0]))
 	}
 	row := make([]byte, 16)
 	for y := 0; y < 16; y++ {
@@ -286,21 +292,21 @@ func TestColorSpaceAutoResetAndPrecedence(t *testing.T) {
 	origIn := dec.JPEGColorSpace()
 	origOut := dec.OutColorSpace()
 
-	if err := dec.SetOutputColorSpace("gray"); err != nil {
+	if err := dec.SetOutputColorSpace(domain.CSGrayScale); err != nil {
 		t.Fatal(err)
 	}
 	// Setting input color space must not clobber explicit output color space.
-	if err := dec.SetInputColorSpace("rgb"); err != nil {
+	if err := dec.SetInputColorSpace(domain.CSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if dec.OutColorSpace() != domain.CSGrayScale {
 		t.Fatalf("OutColorSpace = %v, want CSGrayScale", dec.OutColorSpace())
 	}
-	// Resetting both to "auto" restores header-inferred defaults.
-	if err := dec.SetInputColorSpace("auto"); err != nil {
+	// Resetting both to auto (CSUnknown) restores header-inferred defaults.
+	if err := dec.SetInputColorSpace(domain.CSUnknown); err != nil {
 		t.Fatal(err)
 	}
-	if err := dec.SetOutputColorSpace("auto"); err != nil {
+	if err := dec.SetOutputColorSpace(domain.CSUnknown); err != nil {
 		t.Fatal(err)
 	}
 	if dec.JPEGColorSpace() != origIn || dec.OutColorSpace() != origOut {
@@ -380,7 +386,7 @@ func TestFinishDecompressEOFResetsState(t *testing.T) {
 	if err := dec.FinishDecompress(); err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("FinishDecompress: %v", err)
 	}
-	if dec.d.GlobalState != marker.DStateStart {
-		t.Fatalf("GlobalState = %d, want DStateStart (%d)", dec.d.GlobalState, marker.DStateStart)
+	if dec.p.State() != parserStateStart {
+		t.Fatalf("State = %d, want parserStateStart (%d)", dec.p.State(), parserStateStart)
 	}
 }

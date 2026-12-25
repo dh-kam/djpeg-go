@@ -38,12 +38,14 @@
 //   - DecodeConfig metadata (SawAdobeMarker, AdobeTransform, InputComponents,
 //     ...) is consistent across backends.
 //
-// Cancellation: the decoders themselves are not interruptible. When the
-// context can be cancelled, the input is buffered (reads stop as soon as the
-// context is done), the decode runs on a separate goroutine, and a cancelled
-// call returns ctx.Err() immediately; the abandoned decode finishes in the
-// background and its result is discarded. The caller's reader is never touched
-// after the call returns.
+// Cancellation: BackendDjpeg checks ctx cooperatively while parsing, reading
+// scan data, decoding MCU rows and rendering scanlines, so cancelled calls stop
+// in-flight decoding promptly without leaving background work behind.
+// BackendStdlib wraps Go's non-interruptible image/jpeg; when a cancellable
+// context is used with a non-cooperative backend, the input is buffered (reads
+// stop as soon as the context is done), the decode runs on a separate goroutine
+// and a cancelled call returns ctx.Err() immediately. In all cases the caller's
+// reader is never touched after the call returns.
 //
 // PDF specific post-processing (DeviceCMYK to RGB conversion, /Decode arrays,
 // ICC tone curves) is intentionally out of scope; it belongs to the caller.
@@ -154,6 +156,13 @@ type backendImpl interface {
 	DecodeConfig(r io.Reader, opts ...djpeg.Option) (djpeg.Config, error)
 }
 
+// contextBackend is implemented by backends that check ctx cooperatively
+// during decoding so cancelled calls abort in-flight work cleanly.
+type contextBackend interface {
+	DecodeRasterContext(ctx context.Context, r io.Reader, opts ...djpeg.Option) (*djpeg.Raster, error)
+	DecodeConfigContext(ctx context.Context, r io.Reader, opts ...djpeg.Option) (djpeg.Config, error)
+}
+
 // backendFactories maps each known backend to its constructor. Supporting a
 // new backend means adding an entry here and implementing backendImpl; neither
 // Validate nor NewDecoder changes. The table is deliberately unexported so
@@ -210,7 +219,15 @@ func (d *decoder) DecodeRasterContext(ctx context.Context, r io.Reader, opts ...
 	var res Result
 	err := d.run(ctx, r, func(src func() io.Reader) error {
 		return d.try(ctx, func(i int) error {
-			raster, err := d.impls[i].DecodeRaster(src(), opts...)
+			var (
+				raster *djpeg.Raster
+				err    error
+			)
+			if cb, ok := d.impls[i].(contextBackend); ok {
+				raster, err = cb.DecodeRasterContext(ctx, src(), opts...)
+			} else {
+				raster, err = d.impls[i].DecodeRaster(src(), opts...)
+			}
 			if err == nil && raster == nil {
 				err = errNoImage
 			}
@@ -233,7 +250,15 @@ func (d *decoder) DecodeConfigContext(ctx context.Context, r io.Reader, opts ...
 	var res ConfigResult
 	err := d.run(ctx, r, func(src func() io.Reader) error {
 		return d.try(ctx, func(i int) error {
-			cfg, err := d.impls[i].DecodeConfig(src(), opts...)
+			var (
+				cfg djpeg.Config
+				err error
+			)
+			if cb, ok := d.impls[i].(contextBackend); ok {
+				cfg, err = cb.DecodeConfigContext(ctx, src(), opts...)
+			} else {
+				cfg, err = d.impls[i].DecodeConfig(src(), opts...)
+			}
 			if err == nil {
 				res = ConfigResult{Config: cfg, Backend: d.names[i]}
 			}
@@ -260,6 +285,12 @@ func (d *decoder) try(ctx context.Context, attempt func(i int) error) error {
 			return nil
 		}
 		if errors.Is(err, djpeg.ErrMemoryLimit) || errors.Is(err, djpeg.ErrInvalidOption) {
+			return err
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if cerr := ctx.Err(); cerr != nil {
+				return fmt.Errorf("codec: %w", cerr)
+			}
 			return err
 		}
 		if len(d.impls) == 1 {
@@ -293,7 +324,7 @@ func (d *decoder) run(ctx context.Context, r io.Reader, fn func(src func() io.Re
 		return err
 	}
 	src := func() io.Reader { return bytes.NewReader(data) }
-	if !cancellable {
+	if !cancellable || d.allCooperative() {
 		return fn(src)
 	}
 	done := make(chan error, 1)
@@ -304,6 +335,15 @@ func (d *decoder) run(ctx context.Context, r io.Reader, fn func(src func() io.Re
 	case <-ctx.Done():
 		return fmt.Errorf("codec: %w", ctx.Err())
 	}
+}
+
+func (d *decoder) allCooperative() bool {
+	for _, impl := range d.impls {
+		if _, ok := impl.(contextBackend); !ok {
+			return false
+		}
+	}
+	return len(d.impls) > 0
 }
 
 // readInput buffers r, stopping when ctx is done or the limit is exceeded.

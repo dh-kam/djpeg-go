@@ -1,6 +1,7 @@
 package djpeg
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image/color"
@@ -8,6 +9,8 @@ import (
 	"math/bits"
 	"strconv"
 	"strings"
+
+	"github.com/dh-kam/djpeg-go/internal/domain"
 )
 
 // Public sentinel errors returned by the package.
@@ -49,6 +52,7 @@ type Options struct {
 	OutputGamma       float64
 	BlockSmoothing    BlockSmoothingMode
 	ProgressMonitor   ProgressMonitor
+	Context           context.Context
 }
 
 // SavedMarkerOption configures marker data retention during ReadHeader.
@@ -295,6 +299,16 @@ func WithRGBOutput() Option {
 func WithMaxMemory(bytes int64) Option {
 	return func(opts *Options) {
 		opts.MaxMemoryBytes = bytes
+	}
+}
+
+// WithContext configures an optional context checked cooperatively during
+// decompression. When the context is cancelled or times out, decoding stops
+// promptly at the next scan chunk, MCU row or scanline boundary and returns
+// the context error.
+func WithContext(ctx context.Context) Option {
+	return func(opts *Options) {
+		opts.Context = ctx
 	}
 }
 
@@ -636,39 +650,39 @@ func optionsFromPointer(opts *Options) Options {
 	return out
 }
 
-func (c ColorSpace) outputDecoderName() (string, error) {
+func (c ColorSpace) domainColorSpace() (domain.ColorSpace, error) {
 	switch c {
 	case ColorSpaceUnknown:
-		return "auto", nil
+		return domain.CSUnknown, nil
 	case ColorSpaceGray:
-		return "gray", nil
+		return domain.CSGrayScale, nil
 	case ColorSpaceRGB:
-		return "rgb", nil
+		return domain.CSRGB, nil
 	case ColorSpaceYCbCr:
-		return "ycbcr", nil
+		return domain.CSYCbCr, nil
 	case ColorSpaceCMYK:
-		return "cmyk", nil
+		return domain.CSCMYK, nil
 	case ColorSpaceYCCK:
-		return "ycck", nil
+		return domain.CSYCCK, nil
 	case ColorSpaceBigGamutRGB:
-		return "big-gamut-rgb", nil
+		return domain.CSBGRGB, nil
 	case ColorSpaceBigGamutYCbCr:
-		return "big-gamut-ycbcr", nil
+		return domain.CSBGYCC, nil
 	default:
-		return "", fmt.Errorf("%w: output color space %s is not supported", ErrUnsupported, c)
+		return domain.CSUnknown, fmt.Errorf("%w: output color space %s is not supported", ErrUnsupported, c)
 	}
 }
 
-func (t ColorTransform) decoderName() (string, error) {
+func (t ColorTransform) domainTransform() (domain.ColorTransform, error) {
 	switch t {
 	case ColorTransformDefault:
-		return "auto", nil
+		return domain.CTAuto, nil
 	case ColorTransformNone:
-		return "none", nil
+		return domain.CTNone, nil
 	case ColorTransformSubtractGreen:
-		return "subtract-green", nil
+		return domain.CTSubtractGreen, nil
 	default:
-		return "", fmt.Errorf("%w: unknown color transform %d", ErrInvalidOption, t)
+		return domain.CTAuto, fmt.Errorf("%w: unknown color transform %d", ErrInvalidOption, t)
 	}
 }
 
@@ -712,16 +726,16 @@ func divRoundUp(n, d int) int {
 	return (n + d - 1) / d
 }
 
-func (m IDCTMethod) decoderName() (string, error) {
+func (m IDCTMethod) domainMethod() (domain.IDCTMethod, error) {
 	switch m {
 	case IDCTDefault, IDCTInt:
-		return "int", nil
+		return domain.IDCTISlow, nil
 	case IDCTFast:
-		return "fast", nil
+		return domain.IDCTIFast, nil
 	case IDCTFloat:
-		return "float", nil
+		return domain.IDCTFloat, nil
 	default:
-		return "", fmt.Errorf("%w: unknown IDCT method %d", ErrInvalidOption, m)
+		return domain.IDCTISlow, fmt.Errorf("%w: unknown IDCT method %d", ErrInvalidOption, m)
 	}
 }
 
@@ -814,25 +828,25 @@ func (m CompatibilityMode) chromaIDCTScaling() (bool, error) {
 	}
 }
 
-func (s InputColorSpace) decoderName() (string, error) {
+func (s InputColorSpace) domainColorSpace() (domain.ColorSpace, error) {
 	switch s {
 	case InputAuto:
-		return "auto", nil
+		return domain.CSUnknown, nil
 	case InputGray:
-		return "gray", nil
+		return domain.CSGrayScale, nil
 	case InputRGB:
-		return "rgb", nil
+		return domain.CSRGB, nil
 	case InputYCbCr:
-		return "ycbcr", nil
+		return domain.CSYCbCr, nil
 	case InputCMYK:
-		return "cmyk", nil
+		return domain.CSCMYK, nil
 	case InputYCCK:
-		return "ycck", nil
+		return domain.CSYCCK, nil
 	case InputBigGamutRGB:
-		return "big-gamut-rgb", nil
+		return domain.CSBGRGB, nil
 	case InputBigGamutYCbCr:
-		return "big-gamut-ycbcr", nil
+		return domain.CSBGYCC, nil
 	default:
-		return "", fmt.Errorf("%w: unknown input color space %d", ErrInvalidOption, s)
+		return domain.CSUnknown, fmt.Errorf("%w: unknown input color space %d", ErrInvalidOption, s)
 	}
 }

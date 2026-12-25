@@ -5,17 +5,19 @@ import (
 	"fmt"
 
 	"github.com/dh-kam/djpeg-go/internal/domain"
-	"github.com/dh-kam/djpeg-go/internal/marker"
 )
 
 // ReadCoefficients decodes sequential or progressive entropy data into
 // quantized DCT coefficient arrays (mirroring jpeg_read_coefficients).
 func (dec *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
-	d := dec.d
-	if d.GlobalState != marker.DStateReady {
-		return nil, marker.ErrBadState
+	if err := dec.checkContext(); err != nil {
+		return nil, err
 	}
-	if d.IsProgressive() || d.HasMultipleScans() {
+	if dec.p.State() != parserStateReady {
+		return nil, errBadState
+	}
+	info := dec.p.FrameInfo()
+	if info.Progressive || info.HasMultipleScans {
 		return dec.readMultiScanCoefficients()
 	}
 
@@ -23,70 +25,75 @@ func (dec *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
 	dec.applyInputColorSpaceOverride()
 	dec.applyOutputColorSpaceOverride()
 	dec.applyColorTransformOverride()
-	if err := d.StartInputPass(); err != nil {
+	if err := dec.p.StartInputPass(); err != nil {
 		return nil, err
 	}
 	if err := dec.prepareScan(); err != nil {
 		return nil, err
 	}
-	dec.blocks = make([]domain.Block, d.BlocksInMCU)
+	dec.blocks = make([]domain.Block, dec.scan.BlocksInMCU)
 
 	if err := dec.readScanData(); err != nil {
 		return nil, err
 	}
-	defer dec.releaseScanData()
+	defer func() {
+		dec.mcu = nil
+		dec.releaseScanData()
+	}()
 	dec.mcu.Start(dec.scanData)
 
 	out, err := dec.allocCoefficientComponents()
 	if err != nil {
 		return nil, err
 	}
-	for dec.currentIMCURow = 0; dec.currentIMCURow < d.MCURowsInScan; dec.currentIMCURow++ {
+	for dec.currentIMCURow = 0; dec.currentIMCURow < dec.scan.MCURowsInScan; dec.currentIMCURow++ {
 		if err := dec.decodeCoefficientMCURow(out); err != nil {
 			return nil, err
 		}
 	}
 	dec.allDecoded = true
-	d.OutputScanline = d.OutputHeight
+	dec.p.SetOutputScanline(dec.p.FrameInfo().OutputHeight)
 	return out, nil
 }
 
 func (dec *Decoder) readMultiScanCoefficients() ([]CoefficientComponent, error) {
-	d := dec.d
-	if d.GlobalState != marker.DStateReady {
-		return nil, marker.ErrBadState
+	if dec.p.State() != parserStateReady {
+		return nil, errBadState
 	}
 	dec.mem.reset()
 	dec.applyInputColorSpaceOverride()
 	dec.applyOutputColorSpaceOverride()
 	dec.applyColorTransformOverride()
-	if err := d.StartInputPass(); err != nil {
+	if err := dec.p.StartInputPass(); err != nil {
 		return nil, err
 	}
-	d.GlobalState = marker.DStatePreload
+	dec.p.SetState(parserStatePreload)
 
 	out, err := dec.allocCoefficientComponents()
 	if err != nil {
-		d.GlobalState = marker.DStateReady
+		dec.p.SetState(parserStateReady)
 		return nil, err
 	}
 	for {
+		if err := dec.checkContext(); err != nil {
+			return nil, err
+		}
 		if err := dec.decodeScanToCoefficients(out); err != nil {
 			return nil, err
 		}
-		retcode, err := d.ConsumeInput()
+		retcode, err := dec.p.ConsumeInput()
 		if err != nil {
 			return nil, err
 		}
 		switch retcode {
-		case marker.JPEGReachedEOI:
+		case parserReachedEOI:
 			dec.allDecoded = true
-			d.OutputScanline = d.OutputHeight
+			dec.p.SetOutputScanline(dec.p.FrameInfo().OutputHeight)
 			return out, nil
-		case marker.JPEGReachedSOS:
+		case parserReachedSOS:
 			continue
-		case marker.JPEGSuspended:
-			return nil, marker.ErrSuspension
+		case parserSuspended:
+			return nil, errSuspension
 		default:
 			return nil, errors.New("jpeg: unexpected marker state after scan")
 		}
@@ -94,21 +101,31 @@ func (dec *Decoder) readMultiScanCoefficients() ([]CoefficientComponent, error) 
 }
 
 func (dec *Decoder) decodeScanToCoefficients(out []CoefficientComponent) error {
-	d := dec.d
 	if err := dec.prepareScan(); err != nil {
 		return err
 	}
 	if err := dec.readScanData(); err != nil {
 		return err
 	}
-	defer dec.releaseScanData()
-	if len(dec.blocks) < d.BlocksInMCU {
-		dec.blocks = make([]domain.Block, d.BlocksInMCU)
+	defer func() {
+		dec.mcu = nil
+		dec.releaseScanData()
+	}()
+	if len(dec.blocks) < dec.scan.BlocksInMCU {
+		dec.blocks = make([]domain.Block, dec.scan.BlocksInMCU)
 	}
 	dec.mcu.Start(dec.scanData)
 
-	for dec.currentIMCURow = 0; dec.currentIMCURow < d.MCURowsInScan; dec.currentIMCURow++ {
-		for mcuCol := 0; mcuCol < d.MCUsPerRow; mcuCol++ {
+	for dec.currentIMCURow = 0; dec.currentIMCURow < dec.scan.MCURowsInScan; dec.currentIMCURow++ {
+		if err := dec.checkContext(); err != nil {
+			return err
+		}
+		for mcuCol := 0; mcuCol < dec.scan.MCUsPerRow; mcuCol++ {
+			if mcuCol&63 == 63 {
+				if err := dec.checkContext(); err != nil {
+					return err
+				}
+			}
 			if err := dec.decodeProgressiveCoefficientMCU(out, mcuCol); err != nil {
 				return err
 			}
@@ -118,7 +135,7 @@ func (dec *Decoder) decodeScanToCoefficients(out []CoefficientComponent) error {
 }
 
 func (dec *Decoder) decodeProgressiveCoefficientMCU(out []CoefficientComponent, mcuCol int) error {
-	blocks := dec.blocks[:dec.d.BlocksInMCU]
+	blocks := dec.blocks[:dec.scan.BlocksInMCU]
 	dec.loadCoefficientMCUBlocks(out, blocks, mcuCol)
 	if err := dec.mcu.DecodeMCU(blocks); err != nil {
 		return err
@@ -128,14 +145,13 @@ func (dec *Decoder) decodeProgressiveCoefficientMCU(out []CoefficientComponent, 
 }
 
 func (dec *Decoder) loadCoefficientMCUBlocks(out []CoefficientComponent, blocks []domain.Block, mcuCol int) {
-	d := dec.d
 	for i := range blocks {
 		blocks[i] = domain.Block{}
 	}
 	blkIdx := 0
-	for ci := 0; ci < d.CompsInScan; ci++ {
-		comp := d.CurCompInfo[ci]
-		if comp == nil {
+	for ci := 0; ci < dec.scan.CompsInScan; ci++ {
+		comp := &dec.scan.Comps[ci]
+		if !comp.Valid {
 			continue
 		}
 		if comp.ComponentIndex < 0 || comp.ComponentIndex >= len(out) {
@@ -153,38 +169,6 @@ func (dec *Decoder) loadCoefficientMCUBlocks(out []CoefficientComponent, blocks 
 				}
 			}
 			blkIdx += comp.MCUWidth
-		}
-	}
-}
-
-func (dec *Decoder) prepareFullImageScanGeometry() {
-	d := dec.d
-	d.CompsInScan = d.NumComponents
-	d.MCUsPerRow = domain.JDivRoundUp(d.ImageWidth, d.MaxHSampFactor*d.BlockSize)
-	d.MCURowsInScan = d.TotalIMCURows
-	d.BlocksInMCU = 0
-	for ci := 0; ci < d.NumComponents; ci++ {
-		comp := &d.CompInfo[ci]
-		if ci < len(d.CurCompInfo) {
-			d.CurCompInfo[ci] = comp
-		}
-		comp.MCUWidth = comp.HSampFactor
-		comp.MCUHeight = comp.VSampFactor
-		comp.MCUBlocks = comp.MCUWidth * comp.MCUHeight
-		comp.MCUSampleWidth = comp.MCUWidth * comp.DCHScaledSize
-		tmp := comp.WidthInBlocks % comp.MCUWidth
-		if tmp == 0 {
-			tmp = comp.MCUWidth
-		}
-		comp.LastColWidth = tmp
-		tmp = comp.HeightInBlocks % comp.MCUHeight
-		if tmp == 0 {
-			tmp = comp.MCUHeight
-		}
-		comp.LastRowHeight = tmp
-		for block := 0; block < comp.MCUBlocks && d.BlocksInMCU < len(d.MCUMembership); block++ {
-			d.MCUMembership[d.BlocksInMCU] = ci
-			d.BlocksInMCU++
 		}
 	}
 }
@@ -216,7 +200,15 @@ func (dec *Decoder) allocCoefficientComponents() ([]CoefficientComponent, error)
 }
 
 func (dec *Decoder) decodeCoefficientMCURow(out []CoefficientComponent) error {
-	for mcuCol := 0; mcuCol < dec.d.MCUsPerRow; mcuCol++ {
+	if err := dec.checkContext(); err != nil {
+		return err
+	}
+	for mcuCol := 0; mcuCol < dec.scan.MCUsPerRow; mcuCol++ {
+		if mcuCol&63 == 63 {
+			if err := dec.checkContext(); err != nil {
+				return err
+			}
+		}
 		for i := range dec.blocks {
 			dec.blocks[i] = domain.Block{}
 		}
@@ -229,12 +221,11 @@ func (dec *Decoder) decodeCoefficientMCURow(out []CoefficientComponent) error {
 }
 
 func (dec *Decoder) routeCoefficientBlocks(out []CoefficientComponent, blocks []domain.Block, mcuCol int) {
-	d := dec.d
 	blkIdx := 0
-	for ci := 0; ci < d.CompsInScan; ci++ {
-		comp := d.CurCompInfo[ci]
-		if comp == nil || comp.ComponentIndex < 0 || comp.ComponentIndex >= len(out) {
-			if comp != nil {
+	for ci := 0; ci < dec.scan.CompsInScan; ci++ {
+		comp := &dec.scan.Comps[ci]
+		if !comp.Valid || comp.ComponentIndex < 0 || comp.ComponentIndex >= len(out) {
+			if comp.Valid {
 				blkIdx += comp.MCUBlocks
 			}
 			continue

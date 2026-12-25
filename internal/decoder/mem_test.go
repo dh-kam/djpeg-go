@@ -164,3 +164,52 @@ func BenchmarkMemoryAllocationColor(b *testing.B) {
 		_, _, _, _, _ = DecodeToRGB(bytes.NewReader(jpegData))
 	}
 }
+
+func TestStreamingComponentBufferBoundedByIMCURow(t *testing.T) {
+	jpegData := loadTestJPEG("random100/img_001.jpg")
+	if jpegData == nil {
+		t.Skip("random100/img_001.jpg not available")
+	}
+
+	for _, tc := range []struct {
+		name           string
+		disableScaling bool
+		wantMaxYRows   int
+	}{
+		{"ijg9_default", false, 16},
+		{"turbo_fancy_lookahead", true, 48},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := New(bytes.NewReader(jpegData))
+			dec.SetChromaIDCTScaling(!tc.disableScaling)
+			_, h, _, _, err := dec.ReadHeader()
+			if err != nil {
+				t.Fatalf("ReadHeader: %v", err)
+			}
+			if h <= tc.wantMaxYRows*2 {
+				t.Fatalf("expected tall test image, got height %d", h)
+			}
+			if err := dec.StartDecompress(); err != nil {
+				t.Fatalf("StartDecompress: %v", err)
+			}
+			if !dec.streaming {
+				t.Fatal("expected sequential baseline JPEG to use iMCU streaming")
+			}
+			if got := len(dec.componentBuf[0]); got > tc.wantMaxYRows {
+				t.Fatalf("Y ring rows = %d, want <= %d (image height = %d)", got, tc.wantMaxYRows, h)
+			}
+			row := make([]byte, dec.OutputWidth()*dec.OutputComponents())
+			for dec.OutputScanline() < dec.OutputHeight() {
+				if n, err := dec.ReadScanlines([][]byte{row}); err != nil || n != 1 {
+					t.Fatalf("ReadScanlines: n=%d err=%v", n, err)
+				}
+			}
+			if dec.scanData != nil {
+				t.Fatal("expected scanData to be released once all iMCU rows are decoded")
+			}
+			if err := dec.FinishDecompress(); err != nil {
+				t.Fatalf("FinishDecompress: %v", err)
+			}
+		})
+	}
+}
