@@ -1,8 +1,11 @@
 package djpeg
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"image/color"
+	"math"
 	"strings"
 
 	"github.com/dh-kam/djpeg-go/internal/domain"
@@ -11,6 +14,9 @@ import (
 
 // Palette returns the current quantized output palette after Start.
 func (d *Decoder) Palette() color.Palette {
+	if d == nil {
+		return nil
+	}
 	return append(color.Palette(nil), d.palette...)
 }
 
@@ -18,7 +24,15 @@ func (d *Decoder) Palette() color.Palette {
 // output scanline state. It mirrors libjpeg's jpeg_new_colormap at the facade
 // level for the buffered quantized raster path.
 func (d *Decoder) NewColormap(palette color.Palette) error {
-	if !d.started || d.quantSource == nil || d.output.PixelFormat != PixelFormatIndexed8 {
+	if err := d.ensureEngine(); err != nil {
+		return err
+	}
+	if d.opts.Context != nil {
+		if err := d.opts.Context.Err(); err != nil {
+			return wrapDecodeError("new colormap", err)
+		}
+	}
+	if !d.started || d.finished || d.quantSource == nil || d.output.PixelFormat != PixelFormatIndexed8 {
 		return fmt.Errorf("%w: NewColormap requires started quantized output", ErrInvalidOption)
 	}
 	if d.opts.BufferedImage && d.outputPass {
@@ -51,6 +65,11 @@ func (d *Decoder) NewColormap(palette color.Palette) error {
 }
 
 func (d *Decoder) quantizeRaster(src *Raster) (*Raster, error) {
+	if d.opts.Context != nil {
+		if err := d.opts.Context.Err(); err != nil {
+			return nil, wrapDecodeError("quantize", err)
+		}
+	}
 	if src == nil {
 		return nil, fmt.Errorf("%w: missing decoded raster for quantization", ErrInvalidOption)
 	}
@@ -73,28 +92,54 @@ func (d *Decoder) quantizeRaster(src *Raster) (*Raster, error) {
 
 	width := src.Rect.Dx()
 	height := src.Rect.Dy()
-	if err := checkRasterMemoryBudget(d.opts.MaxMemoryBytes, width, height, PixelFormatIndexed8, "quantized raster"); err != nil {
-		return nil, err
+	ch := int64(src.Format.Channels())
+	if d.opts.MaxMemoryBytes > 0 && width > 0 && height > 0 {
+		w64, h64 := int64(width), int64(height)
+		if w64 > math.MaxInt64/h64 {
+			return nil, fmt.Errorf("%w: quantized raster dimensions overflow", ErrMemoryLimit)
+		}
+		pixels := w64 * h64
+		// Account for rows headers + QuantizeRows indexed rows/headers + output Raster + FS error buffers.
+		est := pixels*2 + h64*48
+		effDither := dither
+		if effDither == internaloutput.DitherDefault {
+			effDither = internaloutput.DitherFS
+		}
+		if effDither == internaloutput.DitherFS {
+			est += 2 * (w64 + 2) * ch * 8
+		}
+		if colormap == nil && !onePass && ch >= 3 {
+			bins := pixels
+			if bins > 32768 {
+				bins = 32768
+			}
+			est += bins * 64
+		}
+		if err := d.checkAdditionalMemory(est, "quantized raster"); err != nil {
+			return nil, err
+		}
 	}
 	rows := make([][]byte, height)
 	for y := 0; y < height; y++ {
 		rows[y] = src.Pix[y*src.Stride : y*src.Stride+width*src.Format.Channels()]
 	}
+	desired := d.desiredNumColors()
 	info := &internaloutput.ImageInfo{
 		Width:          width,
 		Height:         height,
 		NumComponents:  src.Format.Channels(),
 		ColorSpace:     outputCS,
 		QuantizeColors: true,
-		DesiredColors:  d.opts.DesiredNumColors,
+		DesiredColors:  desired,
 		Colormap:       colormap,
 		DataPrecision:  8,
 	}
 	indexRows, qmap, err := internaloutput.QuantizeRows(rows, info, internaloutput.QuantizeOptions{
-		DesiredColors: d.opts.DesiredNumColors,
+		DesiredColors: desired,
 		Colormap:      colormap,
 		Dither:        dither,
 		OnePass:       onePass,
+		Context:       d.opts.Context,
 	})
 	if err != nil {
 		return nil, wrapQuantizeError(err)
@@ -248,6 +293,9 @@ func wrapQuantizeError(err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("quantize: %w", err)
+	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "unsupported") {
 		return fmt.Errorf("%w: %v", ErrUnsupported, err)
@@ -255,9 +303,21 @@ func wrapQuantizeError(err error) error {
 	return fmt.Errorf("%w: %v", ErrInvalidOption, err)
 }
 
+func (d *Decoder) validateConfiguredConversion(cfg *Config) error {
+	if cfg.PixelFormat == PixelFormatUnknown {
+		return fmt.Errorf("%w: unsupported %d-component conversion from %s to %s",
+			ErrUnsupported, cfg.InputComponents, cfg.InputColorSpace, cfg.ColorSpace)
+	}
+	if cfg.InputComponents > 0 && !domain.ConversionSupported(cfg.InputComponents, markerColorSpace(cfg.InputColorSpace), markerColorSpace(cfg.ColorSpace)) {
+		return fmt.Errorf("%w: unsupported %d-component conversion from %s to %s",
+			ErrUnsupported, cfg.InputComponents, cfg.InputColorSpace, cfg.ColorSpace)
+	}
+	return nil
+}
+
 func (d *Decoder) applyOutputColorSpaceToConfig(cfg *Config) error {
 	if d.opts.OutputColorSpace == ColorSpaceUnknown {
-		return nil
+		return d.validateConfiguredConversion(cfg)
 	}
 	if cfg.InputComponents > 0 && !domain.ConversionSupported(cfg.InputComponents, markerColorSpace(cfg.InputColorSpace), markerColorSpace(d.opts.OutputColorSpace)) {
 		return fmt.Errorf("%w: unsupported %d-component conversion from %s to %s",
@@ -299,9 +359,6 @@ func (d *Decoder) scaleHandledByDecoder() (bool, error) {
 }
 
 func (d *Decoder) applyScaleToConfig(cfg *Config) error {
-	if d.opts.RawDataOut {
-		return nil
-	}
 	scale, enabled, err := d.opts.scaleSize()
 	if err != nil {
 		return err

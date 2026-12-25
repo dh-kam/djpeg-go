@@ -1,6 +1,7 @@
 package marker
 
 import (
+	"context"
 	"errors"
 	"github.com/dh-kam/djpeg-go/internal/domain"
 	"io"
@@ -33,11 +34,41 @@ func NewDecompressor() *Decompressor {
 	return d
 }
 
+// SetContext installs an optional context checked cooperatively during marker
+// scanning. A nil or non-cancellable context clears cancellation checking.
+func (d *Decompressor) SetContext(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	if ctx == nil || ctx.Done() == nil {
+		d.ctx = nil
+		return
+	}
+	d.ctx = ctx
+}
+
+func (d *Decompressor) checkContext() error {
+	if d == nil || d.ctx == nil {
+		return nil
+	}
+	return d.ctx.Err()
+}
+
+func (d *Decompressor) ensureInitialized() error {
+	if d == nil || d.marker == nil || d.inputCtl == nil {
+		return ErrBadState
+	}
+	return nil
+}
+
 // ReadHeader reads the start of the JPEG datastream.
 // It reads as far as the first SOS marker and saves all tables and parameters.
 // Returns JPEGHeaderOK on success, JPEGHeaderTablesOnly for tables-only streams.
 // Ported from jdapimin.c jpeg_read_header().
 func (d *Decompressor) ReadHeader(requireImage bool) (int, error) {
+	if err := d.ensureInitialized(); err != nil {
+		return JPEGSuspended, err
+	}
 	if d.GlobalState != DStateStart && d.GlobalState != DStateInHeader {
 		return JPEGSuspended, ErrBadState
 	}
@@ -51,12 +82,13 @@ func (d *Decompressor) ReadHeader(requireImage bool) (int, error) {
 	case JPEGReachedSOS:
 		retcode = JPEGHeaderOK
 	case JPEGReachedEOI:
+		// Reset to start state. Like libjpeg's jpeg_abort(), this preserves
+		// permanent quantization and Huffman tables for abbreviated streams
+		// and avoids wedging the decompressor when requireImage is true.
+		d.Reset()
 		if requireImage {
 			return JPEGSuspended, ErrNoImage
 		}
-		// Reset to start state. Like libjpeg's jpeg_abort(), this preserves
-		// permanent quantization and Huffman tables for abbreviated streams.
-		d.Reset()
 		retcode = JPEGHeaderTablesOnly
 	}
 
@@ -66,6 +98,12 @@ func (d *Decompressor) ReadHeader(requireImage bool) (int, error) {
 // ConsumeInput consumes data in advance of what the decompressor requires.
 // Ported from jdapimin.c jpeg_consume_input().
 func (d *Decompressor) ConsumeInput() (int, error) {
+	if err := d.ensureInitialized(); err != nil {
+		return JPEGSuspended, err
+	}
+	if err := d.checkContext(); err != nil {
+		return JPEGSuspended, err
+	}
 	var retcode int = JPEGSuspended
 	var err error
 
@@ -100,7 +138,15 @@ func (d *Decompressor) ConsumeInput() (int, error) {
 // StartDecompress starts the decompression.
 // Ported from jdapistd.c jpeg_start_decompress().
 func (d *Decompressor) StartDecompress() error {
+	if err := d.ensureInitialized(); err != nil {
+		return err
+	}
 	if d.GlobalState == DStateReady {
+		if !d.inputCtl.scan1Started {
+			if err := startInputPass(d); err != nil {
+				return err
+			}
+		}
 		// First call: initialize master control
 		if err := initMasterDecompress(d); err != nil {
 			return err
@@ -165,6 +211,9 @@ func (d *Decompressor) outputPassSetup() error {
 // Returns the number of scanlines actually read.
 // Ported from jdapistd.c jpeg_read_scanlines().
 func (d *Decompressor) ReadScanlines(scanlines [][]uint8) (int, error) {
+	if d == nil {
+		return 0, ErrBadState
+	}
 	if d.GlobalState != DStateScanning {
 		return 0, ErrBadState
 	}
@@ -180,12 +229,18 @@ func (d *Decompressor) ReadScanlines(scanlines [][]uint8) (int, error) {
 // SetScanlineReader connects the marker-level API state machine to the full
 // scanline output pipeline.
 func (d *Decompressor) SetScanlineReader(reader ScanlineReader) {
+	if d == nil {
+		return
+	}
 	d.scanlineReader = reader
 }
 
 // FinishDecompress finishes JPEG decompression.
 // Ported from jdapistd.c jpeg_finish_decompress().
 func (d *Decompressor) FinishDecompress() error {
+	if err := d.ensureInitialized(); err != nil {
+		return err
+	}
 	if (d.GlobalState == DStateScanning || d.GlobalState == DStateRawOK) && !d.BufferedImage {
 		// Terminate final pass of non-buffered mode
 		if d.OutputScanline < d.OutputHeight {
@@ -218,7 +273,7 @@ func (d *Decompressor) FinishDecompress() error {
 // InputComplete returns whether the input file has been fully read.
 // Ported from jdapimin.c jpeg_input_complete().
 func (d *Decompressor) InputComplete() bool {
-	if d.GlobalState < DStateStart || d.GlobalState > DStateStopping {
+	if d == nil || d.inputCtl == nil || d.GlobalState < DStateStart || d.GlobalState > DStateStopping {
 		return false
 	}
 	return d.inputCtl.EOIReached
@@ -227,7 +282,7 @@ func (d *Decompressor) InputComplete() bool {
 // HasMultipleScans returns whether the image has more than one scan.
 // Ported from jdapimin.c jpeg_has_multiple_scans().
 func (d *Decompressor) HasMultipleScans() bool {
-	if d.GlobalState < DStateReady || d.GlobalState > DStateStopping {
+	if d == nil || d.inputCtl == nil || d.GlobalState < DStateReady || d.GlobalState > DStateStopping {
 		return false
 	}
 	return d.inputCtl.HasMultipleScans
@@ -236,6 +291,16 @@ func (d *Decompressor) HasMultipleScans() bool {
 // Reset resets the decompressor to initial state for reuse.
 // Ported from jcomapi.c jpeg_abort().
 func (d *Decompressor) Reset() {
+	if d == nil {
+		return
+	}
+	eoiReached := d.inputCtl != nil && d.inputCtl.EOIReached
+	if d.inputCtl != nil {
+		resetInputController(d)
+		d.inputCtl.EOIReached = eoiReached
+	} else if d.marker != nil {
+		resetMarkerReader(d)
+	}
 	d.CompInfo = nil
 	d.NumComponents = 0
 	d.CompsInScan = 0
@@ -245,17 +310,22 @@ func (d *Decompressor) Reset() {
 	d.savedMarkers = 0
 	d.savedBytes = 0
 	d.CoefBits = nil
+	d.SampleRangeLimit = nil
 	d.OutputWidth = 0
 	d.OutputHeight = 0
+	d.UnreadMarker = 0
 	d.master = nil
 	d.GlobalState = DStateStart
 }
 
 // Abort resets state for an aborted decompression operation.
 func (d *Decompressor) Abort() {
+	if d == nil {
+		return
+	}
 	d.Reset()
 	if d.inputCtl != nil {
-		resetInputController(d)
+		d.inputCtl.EOIReached = false
 	}
 	d.ImageWidth = 0
 	d.ImageHeight = 0
@@ -286,21 +356,47 @@ func (d *Decompressor) Abort() {
 	d.AdobeTransform = 0
 	d.ColorTransform = domain.CTNone
 	d.CCIR601Sampling = false
+	d.BlockSize = 0
+	d.NaturalOrder = nil
+	d.LimSe = 0
+	d.Ss = 0
+	d.Se = 0
+	d.Ah = 0
+	d.Al = 0
+	d.BufferedImage = false
+	d.RawDataOut = false
+	d.ScaleNum = 0
+	d.ScaleDenom = 0
+	d.DisableChromaIDCTScaling = false
+	for i := 0; i < domain.NumArithTbls; i++ {
+		d.ArithDCL[i] = 0
+		d.ArithDCU[i] = 1
+		d.ArithACK[i] = 5
+	}
 }
 
 // SetSource sets the io.Reader source for JPEG data.
 func (d *Decompressor) SetSource(r io.Reader) {
+	if d == nil {
+		return
+	}
 	d.Src = r
 }
 
 // ReadRestartMarker reads a restart marker. This is a public wrapper
 // used by the entropy decoder.
 func (d *Decompressor) ReadRestartMarker() error {
+	if err := d.ensureInitialized(); err != nil {
+		return err
+	}
 	return readRestartMarker(d)
 }
 
 // ResyncToRestart is the default resync method.
 func (d *Decompressor) ResyncToRestart(desired int) error {
+	if err := d.ensureInitialized(); err != nil {
+		return err
+	}
 	return resyncToRestart(d, desired)
 }
 
@@ -346,6 +442,9 @@ func (d *Decompressor) IsBaselineJPEG() bool {
 // ValidateHeader performs additional validation after header parsing.
 // Returns an error if any required tables are missing for decompression.
 func (d *Decompressor) ValidateHeader() error {
+	if d == nil {
+		return ErrBadState
+	}
 	if d.NumComponents <= 0 || len(d.CompInfo) < d.NumComponents {
 		return ErrEmptyImage
 	}
@@ -358,6 +457,9 @@ func (d *Decompressor) ValidateHeader() error {
 	for ci := 0; ci < d.NumComponents; ci++ {
 		qt := d.CompInfo[ci].QuantTblNo
 		if qt < 0 || qt >= domain.NumQuantTbls {
+			return ErrNoQuantTable
+		}
+		if d.CompInfo[ci].QuantTable == nil && d.QuantTbls[qt] == nil {
 			return ErrNoQuantTable
 		}
 	}

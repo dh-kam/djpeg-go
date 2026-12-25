@@ -1,6 +1,7 @@
 package output
 
 import (
+	"context"
 	"fmt"
 	"image/color"
 	"sort"
@@ -24,6 +25,7 @@ type QuantizeOptions struct {
 	Colormap      *Colormap
 	Dither        DitherMode
 	OnePass       bool
+	Context       context.Context
 }
 
 // ParseDitherMode converts a libjpeg-style dither name.
@@ -45,6 +47,11 @@ func ParseDitherMode(s string) (DitherMode, error) {
 // QuantizeRows maps full pixel rows to palette-index rows and returns the
 // colormap used for demapping or indexed output.
 func QuantizeRows(rows [][]byte, info *ImageInfo, opts QuantizeOptions) ([][]byte, *Colormap, error) {
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
 	if info == nil {
 		return nil, nil, fmt.Errorf("quantize: nil image info")
 	}
@@ -58,6 +65,10 @@ func QuantizeRows(rows [][]byte, info *ImageInfo, opts QuantizeOptions) ([][]byt
 	components, err := quantizeComponents(info.ColorSpace)
 	if err != nil {
 		return nil, nil, err
+	}
+	maxInt := int(^uint(0) >> 1)
+	if info.Width > maxInt/components-2 {
+		return nil, nil, fmt.Errorf("quantize: width %d overflows row stride", info.Width)
 	}
 	rowStride := info.Width * components
 	for i, row := range rows {
@@ -82,14 +93,23 @@ func QuantizeRows(rows [][]byte, info *ImageInfo, opts QuantizeOptions) ([][]byt
 	for y := range indexed {
 		indexed[y] = make([]byte, info.Width)
 	}
+	if info.Height == 0 || info.Width == 0 {
+		return indexed, cm, nil
+	}
 
 	switch dither {
 	case DitherNone:
-		quantizeNearest(rows, indexed, info, cm, nil)
+		if err := quantizeNearest(rows, indexed, info, cm, nil, opts.Context); err != nil {
+			return nil, nil, err
+		}
 	case DitherOrdered:
-		quantizeOrdered(rows, indexed, info, cm)
+		if err := quantizeOrdered(rows, indexed, info, cm, opts.Context); err != nil {
+			return nil, nil, err
+		}
 	case DitherFS:
-		quantizeFloydSteinberg(rows, indexed, info, cm)
+		if err := quantizeFloydSteinberg(rows, indexed, info, cm, opts.Context); err != nil {
+			return nil, nil, err
+		}
 	default:
 		return nil, nil, fmt.Errorf("quantize: unsupported dither mode %d", dither)
 	}
@@ -134,7 +154,7 @@ func quantizeColormap(rows [][]byte, info *ImageInfo, opts QuantizeOptions) (*Co
 		return makeGrayPalette(desired), nil
 	case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr:
 		if !opts.OnePass {
-			return makeRGBMedianCutPalette(rows, info, desired)
+			return makeRGBMedianCutPalette(rows, info, desired, opts.Context)
 		}
 		return makeRGBPalette(desired), nil
 	case ColorSpaceCMYK, ColorSpaceYCCK:
@@ -320,8 +340,11 @@ type rgbColorBox struct {
 	minB, maxB             int
 }
 
-func makeRGBMedianCutPalette(rows [][]byte, info *ImageInfo, desired int) (*Colormap, error) {
-	points := collectRGBHistogram(rows, info)
+func makeRGBMedianCutPalette(rows [][]byte, info *ImageInfo, desired int, ctx context.Context) (*Colormap, error) {
+	points, err := collectRGBHistogram(rows, info, ctx)
+	if err != nil {
+		return nil, err
+	}
 	if len(points) == 0 {
 		return makeRGBPalette(desired), nil
 	}
@@ -335,6 +358,11 @@ func makeRGBMedianCutPalette(rows [][]byte, info *ImageInfo, desired int) (*Colo
 
 	boxes := []rgbColorBox{newRGBColorBox(points)}
 	for len(boxes) < desired {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		idx := selectRGBSplitBox(boxes)
 		if idx < 0 {
 			break
@@ -359,13 +387,18 @@ func makeRGBMedianCutPalette(rows [][]byte, info *ImageInfo, desired int) (*Colo
 	return &Colormap{Maps: [][]uint8{r, g, b}, NumColors: len(boxes)}, nil
 }
 
-func collectRGBHistogram(rows [][]byte, info *ImageInfo) []rgbHistPoint {
+func collectRGBHistogram(rows [][]byte, info *ImageInfo, ctx context.Context) ([]rgbHistPoint, error) {
 	type rgbBin struct {
 		count            int64
 		sumR, sumG, sumB int64
 	}
 	bins := make(map[uint16]*rgbBin, rgbHistogramCapacity(info.Width, info.Height))
-	for _, row := range rows {
+	for y, row := range rows {
+		if ctx != nil && y&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		for x := 0; x < info.Width; x++ {
 			i := x * 3
 			r := row[i]
@@ -400,7 +433,7 @@ func collectRGBHistogram(rows [][]byte, info *ImageInfo) []rgbHistPoint {
 	sort.Slice(points, func(i, j int) bool {
 		return rgbPointLess(points[i], points[j], 0)
 	})
-	return points
+	return points, nil
 }
 
 func newRGBColorBox(points []rgbHistPoint) rgbColorBox {
@@ -594,15 +627,19 @@ func levelValue(i, levels int) byte {
 	return byte((i*255 + (levels-1)/2) / (levels - 1))
 }
 
-func quantizeNearest(rows, indexed [][]byte, info *ImageInfo, cm *Colormap, adjusted func(x, y int, p []int)) {
+func quantizeNearest(rows, indexed [][]byte, info *ImageInfo, cm *Colormap, adjusted func(x, y int, p []int), ctx context.Context) error {
 	const maxQuantCache = 65536
 	cache := make(map[uint32]byte)
 	pixel := make([]int, 3)
 	if info.ColorSpace == ColorSpaceCMYK || info.ColorSpace == ColorSpaceYCCK {
-		quantizeNearestComponents(rows, indexed, info, cm, adjusted, 4)
-		return
+		return quantizeNearestComponents(rows, indexed, info, cm, adjusted, 4, ctx)
 	}
 	for y, row := range rows {
+		if ctx != nil && y&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		out := indexed[y]
 		if info.ColorSpace == ColorSpaceGrayscale {
 			for x := 0; x < info.Width; x++ {
@@ -637,11 +674,17 @@ func quantizeNearest(rows, indexed [][]byte, info *ImageInfo, cm *Colormap, adju
 			out[x] = idx
 		}
 	}
+	return nil
 }
 
-func quantizeNearestComponents(rows, indexed [][]byte, info *ImageInfo, cm *Colormap, adjusted func(x, y int, p []int), components int) {
+func quantizeNearestComponents(rows, indexed [][]byte, info *ImageInfo, cm *Colormap, adjusted func(x, y int, p []int), components int, ctx context.Context) error {
 	pixel := make([]int, components)
 	for y, row := range rows {
+		if ctx != nil && y&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		out := indexed[y]
 		for x := 0; x < info.Width; x++ {
 			i := x * components
@@ -654,15 +697,16 @@ func quantizeNearestComponents(rows, indexed [][]byte, info *ImageInfo, cm *Colo
 			out[x] = nearestComponents(pixel, cm)
 		}
 	}
+	return nil
 }
 
-func quantizeOrdered(rows, indexed [][]byte, info *ImageInfo, cm *Colormap) {
+func quantizeOrdered(rows, indexed [][]byte, info *ImageInfo, cm *Colormap, ctx context.Context) error {
 	levels := orderedDitherLevels(cm)
-	quantizeNearest(rows, indexed, info, cm, func(x, y int, p []int) {
+	return quantizeNearest(rows, indexed, info, cm, func(x, y int, p []int) {
 		for i := range p {
 			p[i] = clamp8(p[i] + orderedDitherAdjust(levels[i], x, y))
 		}
-	})
+	}, ctx)
 }
 
 func orderedDitherLevels(cm *Colormap) []int {
@@ -713,12 +757,17 @@ var ijgBaseDitherMatrix = [16][16]int{
 	{170, 106, 154, 90, 166, 102, 150, 86, 169, 105, 153, 89, 165, 101, 149, 85},
 }
 
-func quantizeFloydSteinberg(rows, indexed [][]byte, info *ImageInfo, cm *Colormap) {
+func quantizeFloydSteinberg(rows, indexed [][]byte, info *ImageInfo, cm *Colormap, ctx context.Context) error {
 	width := info.Width
 	if info.ColorSpace == ColorSpaceGrayscale {
 		curr := make([]int, width+2)
 		next := make([]int, width+2)
 		for y, row := range rows {
+			if ctx != nil && y&15 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			out := indexed[y]
 			for x := 0; x < width; x++ {
 				old := clamp8(int(row[x]) + divRound(curr[x+1], 16))
@@ -734,16 +783,20 @@ func quantizeFloydSteinberg(rows, indexed [][]byte, info *ImageInfo, cm *Colorma
 			curr, next = next, curr
 			clear(next)
 		}
-		return
+		return nil
 	}
 	if info.ColorSpace == ColorSpaceCMYK || info.ColorSpace == ColorSpaceYCCK {
-		quantizeFloydSteinbergComponents(rows, indexed, info, cm, 4)
-		return
+		return quantizeFloydSteinbergComponents(rows, indexed, info, cm, 4, ctx)
 	}
 
 	curr := make([][3]int, width+2)
 	next := make([][3]int, width+2)
 	for y, row := range rows {
+		if ctx != nil && y&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		out := indexed[y]
 		for x := 0; x < width; x++ {
 			i := x * 3
@@ -763,14 +816,20 @@ func quantizeFloydSteinberg(rows, indexed [][]byte, info *ImageInfo, cm *Colorma
 		curr, next = next, curr
 		clear(next)
 	}
+	return nil
 }
 
-func quantizeFloydSteinbergComponents(rows, indexed [][]byte, info *ImageInfo, cm *Colormap, components int) {
+func quantizeFloydSteinbergComponents(rows, indexed [][]byte, info *ImageInfo, cm *Colormap, components int, ctx context.Context) error {
 	width := info.Width
 	curr := make([]int, (width+2)*components)
 	next := make([]int, (width+2)*components)
 	pixel := make([]int, components)
 	for y, row := range rows {
+		if ctx != nil && y&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		out := indexed[y]
 		for x := 0; x < width; x++ {
 			i := x * components
@@ -790,6 +849,7 @@ func quantizeFloydSteinbergComponents(rows, indexed [][]byte, info *ImageInfo, c
 		curr, next = next, curr
 		clear(next)
 	}
+	return nil
 }
 
 func addRGBError(buf [][3]int, idx, r, g, b, weight int) {

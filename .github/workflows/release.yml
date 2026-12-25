@@ -20,19 +20,26 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     name: Bump tag and publish binaries
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     if: github.ref == 'refs/heads/main'
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
@@ -44,7 +51,6 @@ jobs:
           INPUT_UPSTREAM_VERSION: ${{ inputs.upstream_version }}
         shell: bash
         run: |
-          git fetch --tags --force
           tag="$(scripts/bump-up.sh --semver "${INPUT_SEMVER}" --upstream-version "${INPUT_UPSTREAM_VERSION}")"
           if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
             echo "tag already exists: ${tag}" >&2
@@ -82,17 +88,7 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Create and push tag
-        env:
-          RELEASE_TAG: ${{ steps.bump.outputs.tag }}
-        shell: bash
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "${RELEASE_TAG}" -m "Release ${RELEASE_TAG}"
-          git push origin "${RELEASE_TAG}"
-
-      - name: Publish GitHub release
+      - name: Create tag and publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.bump.outputs.tag }}
@@ -105,6 +101,7 @@ jobs:
             args+=(--prerelease)
           fi
           gh release create "${RELEASE_TAG}" dist/* \
+            --target "${GITHUB_SHA}" \
             --title "${RELEASE_TAG}" \
             --generate-notes \
             --notes "djpeg-go ${RELEASE_TAG} based on IJG libjpeg ${INPUT_UPSTREAM_VERSION}. Go module: \`go get github.com/dh-kam/djpeg-go@${RELEASE_TAG}\`. Verify downloads with SHA256SUMS." \

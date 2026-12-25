@@ -2,8 +2,12 @@ package output
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
+	"image/gif"
+	"io"
+	"math"
 	"strings"
 	"testing"
 )
@@ -265,3 +269,89 @@ func TestNormalizeRGBSourceColormapConvertsToNonRGBSpaces(t *testing.T) {
 		t.Fatalf("Adobe CMYK roundtrip RGB = (%d,%d,%d), want (255,0,0)", r, g, b)
 	}
 }
+
+func TestHardeningBMPAndQuantizeOverflowNoPanic(t *testing.T) {
+	t.Parallel()
+
+	for _, width := range []int{
+		int(uint64(0x5555555555555555) & uint64(math.MaxInt)),
+		int(uint64(0x5555555555555556) & uint64(math.MaxInt)),
+		1 << 31,
+	} {
+		if width <= 0 {
+			continue
+		}
+		w, _ := NewWriter(FormatBMP)
+		err := w.Start(&bytes.Buffer{}, &ImageInfo{Width: width, Height: 1, ColorSpace: ColorSpaceRGB})
+		if err == nil {
+			t.Fatalf("BMP Start(width=%#x) succeeded, want error", width)
+		}
+		if err := w.WriteScanline([]byte{1, 2, 3}); err == nil {
+			t.Fatalf("WriteScanline after failed BMP Start should fail")
+		}
+		if err := w.Finish(); err == nil {
+			t.Fatalf("Finish after failed BMP Start should fail")
+		}
+	}
+
+	if _, _, err := QuantizeRows([][]byte{}, &ImageInfo{Width: math.MaxInt - 1, Height: 0, ColorSpace: ColorSpaceGrayscale}, QuantizeOptions{DesiredColors: 16}); err == nil {
+		t.Fatal("expected error for overflow width in QuantizeRows")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rows := [][]byte{{10, 20, 30}}
+	if _, _, err := QuantizeRows(rows, &ImageInfo{Width: 1, Height: 1, ColorSpace: ColorSpaceRGB}, QuantizeOptions{DesiredColors: 16, Context: ctx}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("QuantizeRows cancelled err = %v, want context.Canceled", err)
+	}
+}
+
+func TestHardeningAtomicStartGIFClampRLEAndColormapIOError(t *testing.T) {
+	t.Parallel()
+
+	ppm, _ := NewWriter(FormatPPM)
+	if err := ppm.Start(&bytes.Buffer{}, &ImageInfo{Width: 2, Height: 1, ColorSpace: ColorSpaceRGB, QuantizeColors: true}); err == nil {
+		t.Fatal("expected PPM Start error for quantized output without colormap")
+	}
+	if err := ppm.WriteScanline([]byte{0, 0}); err == nil {
+		t.Fatal("expected WriteScanline error after failed PPM Start")
+	}
+
+	var gifBuf bytes.Buffer
+	gw, _ := NewWriter(FormatGIF)
+	cm := &Colormap{Maps: [][]uint8{{0, 255}, {0, 255}, {0, 255}}, NumColors: 2}
+	if err := gw.Start(&gifBuf, &ImageInfo{Width: 4, Height: 1, ColorSpace: ColorSpaceRGB, QuantizeColors: true, Colormap: cm}); err != nil {
+		t.Fatalf("GIF Start: %v", err)
+	}
+	if err := gw.WriteScanline([]byte{0, 1, 200, 255}); err != nil {
+		t.Fatalf("GIF WriteScanline: %v", err)
+	}
+	if err := gw.Finish(); err != nil {
+		t.Fatalf("GIF Finish: %v", err)
+	}
+	if _, err := gif.Decode(&gifBuf); err != nil {
+		t.Fatalf("GIF with clamped out-of-range indices failed decode: %v", err)
+	}
+
+	var rleBuf bytes.Buffer
+	rw, _ := NewWriter(FormatRLE)
+	if err := rw.Start(&rleBuf, &ImageInfo{Width: 2, Height: 1, ColorSpace: ColorSpaceGrayscale, NumComponents: 3}); err != nil {
+		t.Fatalf("RLE Start grayscale with NumComponents=3: %v", err)
+	}
+	if err := rw.WriteScanline([]byte{10, 20}); err != nil {
+		t.Fatalf("RLE WriteScanline: %v", err)
+	}
+	if err := rw.Finish(); err != nil {
+		t.Fatalf("RLE Finish: %v", err)
+	}
+
+	ioErr := errors.New("disk read failed")
+	r := io.MultiReader(strings.NewReader("P3\n1 1\n255\n128 64 1"), errReader{err: ioErr})
+	if _, err := ReadColorMap(r); err == nil {
+		t.Fatal("expected error when non-EOF I/O error interrupts P3 integer")
+	}
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }

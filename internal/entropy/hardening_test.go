@@ -126,3 +126,40 @@ func TestHardeningArithmeticOutOfRangeParamsAndTrailingFF(t *testing.T) {
 		t.Fatal("expected always-0xFF source to trip unreadMarker")
 	}
 }
+
+func TestHardeningHuffmanSWARInconsistentStateNoPanic(t *testing.T) {
+	dcTbl := &domain.HuffTable{}
+	dcTbl.Bits[1] = 1
+	dcTbl.HuffVal[0] = 0
+	dcDerived, err := MakeDerivedHuffTable(dcTbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acTbl := &domain.HuffTable{}
+	acTbl.Bits[1] = 1
+	acTbl.HuffVal[0] = 0
+	acDerived, err := MakeDerivedHuffTable(acTbl)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// BytesInBuffer larger than len(NextInputByte) and negative BitsLeft must not panic.
+	state := BitReadWorkingState{
+		NextInputByte: []byte{0x00, 0x00},
+		BytesInBuffer: 100,
+	}
+	perm := BitReadState{BitsLeft: -5}
+	var saved SavableState
+	blocks := make([]domain.Block, 1)
+	var insufficient bool
+	var unread byte
+	_ = DecodeMCUSequential(
+		&state, &perm, &saved,
+		blocks,
+		[]*DerivedHuffTable{dcDerived},
+		[]*DerivedHuffTable{acDerived},
+		1,
+		[]int{0},
+		0, nil, &insufficient, &unread,
+	)
+}

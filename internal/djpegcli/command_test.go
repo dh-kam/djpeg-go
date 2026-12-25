@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	djpeg "github.com/dh-kam/djpeg-go"
+	"github.com/dh-kam/djpeg-go/internal/output"
 )
 
 func loadCLIFixture(t *testing.T, rel string) []byte {
@@ -187,5 +190,121 @@ func TestDecompressNilOptionsDoesNotPanic(t *testing.T) {
 	}
 	if !bytes.HasPrefix(out.Bytes(), []byte("P5\n")) {
 		t.Fatalf("unexpected output prefix %q", out.Bytes()[:min(8, out.Len())])
+	}
+}
+
+func TestCLIStreamingFailurePreservesExistingOutfile(t *testing.T) {
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "existing.ppm")
+	sentinel := []byte("ORIGINAL-PRECIOUS-DATA")
+	if err := os.WriteFile(outPath, sentinel, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Use a real color image (>4 KiB PPM output so bufio flushes mid-decode) with a
+	// corrupt trailing marker replacing EOI so Finish fails after streaming bytes.
+	data := append([]byte(nil), loadCLIFixture(t, "test_color.jpg")...)
+	if len(data) < 4 || data[len(data)-2] != 0xFF || data[len(data)-1] != 0xD9 {
+		t.Fatal("fixture does not end with EOI")
+	}
+	// Replace trailing EOI with an invalid reserved marker 0xFF 0x02 so Finish fails.
+	data[len(data)-1] = 0x02
+	data = append(data, 0x00, 0x02)
+
+	cmd := NewRootCommand()
+	cmd.SetIn(bytes.NewReader(data))
+	cmd.SetArgs([]string{"--outfile", outPath, "--ppm"})
+	if err := cmd.Execute(); err == nil {
+		t.Fatal("expected streaming decode error on corrupt trailing marker")
+	}
+
+	got, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("existing outfile disappeared: %v", err)
+	}
+	if !bytes.Equal(got, sentinel) {
+		t.Fatalf("existing outfile was truncated/corrupted: got %q, want %q", got, sentinel)
+	}
+}
+
+func TestCLIRefusesStdinSameFileAndCPUProfileConflicts(t *testing.T) {
+	dir := t.TempDir()
+	data := loadCLIFixture(t, "gray_8x8.jpg")
+	inPath := filepath.Join(dir, "photo.jpg")
+	if err := os.WriteFile(inPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Stdin redirected from the same file as --outfile must be rejected.
+	f, err := os.Open(inPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := NewRootCommand()
+	cmd.SetIn(f)
+	cmd.SetArgs([]string{"--outfile", inPath})
+	err = cmd.Execute()
+	_ = f.Close()
+	if !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("stdin SameFile err = %v, want ErrInvalidOption", err)
+	}
+
+	// 2. --cpuprofile pointing to input file must be rejected without clobbering it.
+	cmd = NewRootCommand()
+	cmd.SetArgs([]string{"--cpuprofile", inPath, inPath})
+	if err := cmd.Execute(); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("cpuprofile SameFile err = %v, want ErrInvalidOption", err)
+	}
+	after, _ := os.ReadFile(inPath)
+	if !bytes.Equal(after, data) {
+		t.Fatal("input file was modified by --cpuprofile conflict")
+	}
+
+	// 3. Invalid CLI flags must fail BEFORE creating --cpuprofile.
+	profPath := filepath.Join(dir, "should_not_create.prof")
+	cmd = NewRootCommand()
+	cmd.SetIn(bytes.NewReader(data))
+	cmd.SetArgs([]string{"--colors", "1", "--cpuprofile", profPath})
+	if err := cmd.Execute(); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("--colors 1 err = %v, want ErrInvalidOption", err)
+	}
+	if _, err := os.Stat(profPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cpuprofile created despite invalid CLI options: stat err = %v", err)
+	}
+}
+
+func TestCLIFlagEdgeCasesAndMaxMemoryAccounting(t *testing.T) {
+	data := loadCLIFixture(t, "gray_8x8.jpg")
+
+	// --bmp --bmp=false reverts to default PPM.
+	cmd := NewRootCommand()
+	var out bytes.Buffer
+	cmd.SetIn(bytes.NewReader(data))
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"--bmp", "--bmp=false"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("--bmp --bmp=false: %v", err)
+	}
+	if !bytes.HasPrefix(out.Bytes(), []byte("P5\n")) {
+		t.Fatalf("--bmp --bmp=false output prefix = %q, want P5", out.Bytes()[:min(8, out.Len())])
+	}
+
+	// --compatibility ijg9 --turbo-fancy must fail as conflicting options.
+	cmd = NewRootCommand()
+	cmd.SetIn(bytes.NewReader(data))
+	cmd.SetArgs([]string{"--compatibility", "ijg9", "--turbo-fancy"})
+	if err := cmd.Execute(); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("conflicting compatibility + turbo-fancy err = %v, want ErrInvalidOption", err)
+	}
+
+	// Tall narrow BMP estimate accounts for per-row slice header + 4-byte padding.
+	est, ok := estimateBufferedWriterMemory(1, 65500, output.ColorSpaceGrayscale, output.FormatBMP, false)
+	if !ok || est < 2_000_000 {
+		t.Fatalf("1x65500 BMP memory estimate = %d (ok=%v), want >= 2_000_000", est, ok)
+	}
+	// Wide Floyd-Steinberg estimate accounts for 2*(width+2)*ch*8 error buffers.
+	qest, ok := estimateQuantizedCLIMemory(65500, 1, 3, output.FormatPPM, output.QuantizeOptions{Dither: output.DitherFS})
+	if !ok || qest < 3_000_000 {
+		t.Fatalf("65500x1 FS quantized memory estimate = %d (ok=%v), want >= 3_000_000", qest, ok)
 	}
 }

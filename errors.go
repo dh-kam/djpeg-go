@@ -13,6 +13,9 @@ func wrapDecodeError(stage string, err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, marker.ErrBadState) {
+		return fmt.Errorf("%s: %w: %w", stage, ErrInvalidOption, err)
+	}
 	if errors.Is(err, internaldecoder.ErrMemoryLimitExceeded) || errors.Is(err, marker.ErrMarkerLimit) {
 		return fmt.Errorf("%s: %w: %w", stage, ErrMemoryLimit, err)
 	}
@@ -62,6 +65,7 @@ func isInvalidJPEGError(err error) bool {
 		errors.Is(err, marker.ErrDACIndex) ||
 		errors.Is(err, marker.ErrDACValue) ||
 		errors.Is(err, marker.ErrTooManyScans) ||
+		errors.Is(err, marker.ErrSuspension) ||
 		errors.Is(err, internaldecoder.ErrDecodeFailed) ||
 		errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF)

@@ -213,3 +213,65 @@ func TestIDCTScaledSeparableMatchesDirectReference(t *testing.T) {
 		}
 	}
 }
+
+func TestHardeningRangeLimitFloatNaNAndGuardDefenses(t *testing.T) {
+	rl := NewRangeLimitTable()
+	if got := rangeLimitFloat(rl, math.NaN()); got != 0 {
+		t.Fatalf("rangeLimitFloat(NaN) = %d, want 0", got)
+	}
+	if got := rangeLimitFloat(rl, math.Inf(-1)); got != 0 {
+		t.Fatalf("rangeLimitFloat(-Inf) = %d, want 0", got)
+	}
+	if got := rangeLimitFloat(rl, math.Inf(1)); got != domain.MaxJSample {
+		t.Fatalf("rangeLimitFloat(+Inf) = %d, want %d", got, domain.MaxJSample)
+	}
+
+	// NaN/Inf in FloatMultTable must not panic on amd64.
+	var nanTbl FloatMultTable
+	nanTbl[0] = math.NaN()
+	nanTbl[1] = math.Inf(1)
+	nanTbl[2] = math.Inf(-1)
+	var coef [domain.DCTSize2]domain.JCOEF
+	coef[0], coef[1], coef[2] = 1, 1, 1
+	out8 := make([]domain.BlockRow, 8)
+	for i := range out8 {
+		out8[i] = make(domain.BlockRow, 8)
+	}
+	IDCTFloatImpl(coef[:], &nanTbl, out8, 0, rl)
+
+	// Short/nil inputs across all IDCT implementations and dispatchers must not panic.
+	var q [domain.DCTSize2]int32
+	islow := BuildISlowMultTable(q)
+	ifast := BuildIFastMultTable(q)
+	flt := BuildFloatMultTable(q)
+	IDCTISlowImpl(nil, islow, out8, 0, rl)
+	IDCTISlowImpl(coef[:], nil, out8, 0, rl)
+	IDCTISlowImpl(coef[:], islow, out8, -1, rl)
+	IDCTISlowImpl(coef[:], islow, out8, 4, rl)
+	IDCTIFastImpl(coef[:4], ifast, out8, 0, rl)
+	IDCTIFastImpl(coef[:], ifast, out8, 4, rl)
+	IDCTFloatImpl(coef[:4], flt, out8, 0, rl)
+	IDCTFloatImpl(coef[:], flt, out8, 4, rl)
+	IDCT16x16Impl(coef[:], islow, out8, 0, rl)
+	IDCTScaledISlowImpl(coef[:], islow, out8, 0, 1000, 1000, rl)
+
+	PerformIDCT(domain.IDCTISlow, coef[:], "wrong-type", out8, 0, rl)
+	PerformIDCT(domain.IDCTIFast, coef[:], (*IFASTMultTable)(nil), out8, 0, rl)
+	PerformIDCT(domain.IDCTFloat, coef[:], nil, out8, 0, rl)
+
+	var nilDisp *Dispatcher
+	nilDisp.Block(0, coef[:], out8, 0, 8, 8)
+	disp := NewDispatcher(domain.IDCTISlow, [][domain.DCTSize2]int32{q})
+	disp.Block(-1, coef[:], out8, 0, 8, 8)
+	disp.Block(5, coef[:], out8, 0, 8, 8)
+	disp.Block(0, coef[:], out8, 0, 0, 8)
+
+	// Out-of-16-bit int32 quant value in BuildIFastMultTable must not overflow int32 product.
+	var bigQ [domain.DCTSize2]int32
+	bigQ[9] = 70000 // 70000 * 31521 = 2,206,470,000 > math.MaxInt32
+	bigFast := BuildIFastMultTable(bigQ)
+	want := int32((int64(70000)*int64(aanscales[9]) + 2048) >> 12)
+	if bigFast[9] != want {
+		t.Fatalf("BuildIFastMultTable overflow: got %d, want %d", bigFast[9], want)
+	}
+}

@@ -10,10 +10,11 @@ import (
 // Ported from jdmarker.c my_marker_reader.
 type markerReader struct {
 	// Public state
-	SawSOI         bool
-	SawSOF         bool
-	DiscardedBytes int
-	NextRestartNum int
+	SawSOI           bool
+	SawSOF           bool
+	DiscardedBytes   int
+	NextRestartNum   int
+	lastSOSWasPseudo bool
 
 	// Application-overridable marker processing
 	processCOM  markerProcessor
@@ -201,8 +202,13 @@ func getSOF(d *Decompressor, isBaseline, isProg, isArith bool) error {
 		if err != nil {
 			return err
 		}
-		compInfo[ci].HSampFactor = int(sampling >> 4)
-		compInfo[ci].VSampFactor = int(sampling & 0x0F)
+		hSamp := int(sampling >> 4)
+		vSamp := int(sampling & 0x0F)
+		if hSamp <= 0 || hSamp > domain.MaxSampFactor || vSamp <= 0 || vSamp > domain.MaxSampFactor {
+			return ErrBadSampling
+		}
+		compInfo[ci].HSampFactor = hSamp
+		compInfo[ci].VSampFactor = vSamp
 
 		qtbl, err := mr.readByte(d)
 		if err != nil {
@@ -323,16 +329,19 @@ func getSOS(d *Decompressor) error {
 		return err
 	}
 
-	d.CompsInScan = numComps
-	d.CurCompInfo = curComps
-	for i := 0; i < numComps; i++ {
-		curComps[i].DCTblNo = dcTbls[i]
-		curComps[i].ACTblNo = acTbls[i]
+	mr.lastSOSWasPseudo = (numComps == 0)
+	if numComps > 0 || d.inputCtl == nil || d.inputCtl.inheaders != 0 {
+		d.CompsInScan = numComps
+		d.CurCompInfo = curComps
+		for i := 0; i < numComps; i++ {
+			curComps[i].DCTblNo = dcTbls[i]
+			curComps[i].ACTblNo = acTbls[i]
+		}
+		d.Ss = int(ss)
+		d.Se = int(se)
+		d.Ah = int(ahal >> 4)
+		d.Al = int(ahal & 0x0F)
 	}
-	d.Ss = int(ss)
-	d.Se = int(se)
-	d.Ah = int(ahal >> 4)
-	d.Al = int(ahal & 0x0F)
 
 	// Prepare to scan data & restart markers
 	mr.NextRestartNum = 0
@@ -470,14 +479,13 @@ func getDQT(d *Decompressor) error {
 			}
 		}
 
-		if d.QuantTbls[n] == nil {
-			d.QuantTbls[n] = new(domain.QuantTable)
-		}
-		qtptr := d.QuantTbls[n]
+		// Stage into a fresh table so truncated or invalid DQT data never
+		// corrupts an existing permanent quantization table.
+		qt := new(domain.QuantTable)
 		if count < domain.DCTSize2 {
 			// Initialize full table for safety on short tables
 			for i := 0; i < domain.DCTSize2; i++ {
-				qtptr.QuantVal[i] = 1
+				qt.QuantVal[i] = 1
 			}
 		}
 
@@ -504,15 +512,16 @@ func getDQT(d *Decompressor) error {
 				if err != nil {
 					return err
 				}
-				qtptr.QuantVal[naturalOrder[i]] = v
+				qt.QuantVal[naturalOrder[i]] = v
 			} else {
 				v, err := mr.readByte(d)
 				if err != nil {
 					return err
 				}
-				qtptr.QuantVal[naturalOrder[i]] = uint16(v)
+				qt.QuantVal[naturalOrder[i]] = uint16(v)
 			}
 		}
+		d.QuantTbls[n] = qt
 		if prec != 0 {
 			length -= count * 2
 		} else {
@@ -561,6 +570,12 @@ func getDAC(d *Decompressor) error {
 		return ErrBadLength
 	}
 
+	// Stage DAC updates so an invalid or truncated marker does not leave
+	// partial conditioning table changes behind.
+	nextDCL := d.ArithDCL
+	nextDCU := d.ArithDCU
+	nextACK := d.ArithACK
+
 	for length > 0 {
 		index, err := mr.readByte(d)
 		if err != nil {
@@ -577,16 +592,21 @@ func getDAC(d *Decompressor) error {
 		}
 
 		if int(index) >= domain.NumArithTbls { // AC table
-			d.ArithACK[int(index)-domain.NumArithTbls] = val
+			nextACK[int(index)-domain.NumArithTbls] = val
 		} else { // DC table
-			d.ArithDCL[int(index)] = val & 0x0F
-			d.ArithDCU[int(index)] = val >> 4
-			if d.ArithDCL[int(index)] > d.ArithDCU[int(index)] {
+			lVal := val & 0x0F
+			uVal := val >> 4
+			if lVal > uVal {
 				return ErrDACValue
 			}
+			nextDCL[int(index)] = lVal
+			nextDCU[int(index)] = uVal
 		}
 	}
 
+	d.ArithDCL = nextDCL
+	d.ArithDCU = nextDCU
+	d.ArithACK = nextACK
 	return nil
 }
 
@@ -860,8 +880,16 @@ func saveMarker(d *Decompressor) error {
 		}
 	}
 
-	// Done reading what we want to read
+	// Skip any remaining data before publishing the marker so a read error
+	// during skipping cannot leave a duplicate marker in d.MarkerList.
 	if curMarker != nil {
+		length = int32(curMarker.OriginalLength - curMarker.DataLength)
+		if length > 0 {
+			if err := mr.skipBytes(d, int64(length)); err != nil {
+				mr.curMarker = nil
+				return err
+			}
+		}
 		// Append new marker in O(1) via tail pointer
 		if d.MarkerList == nil {
 			d.MarkerList = curMarker
@@ -871,14 +899,6 @@ func saveMarker(d *Decompressor) error {
 			d.markerTail = curMarker
 		}
 		data = curMarker.Data
-		length = int32(curMarker.OriginalLength - curMarker.DataLength)
-	}
-
-	// Reset to initial state for next marker
-	mr.curMarker = nil
-
-	// Process the marker if interesting
-	if curMarker != nil {
 		switch d.UnreadMarker {
 		case M_APP0:
 			examineApp0(d, data, curMarker.DataLength, length)
@@ -887,13 +907,8 @@ func saveMarker(d *Decompressor) error {
 		}
 	}
 
-	// Skip any remaining data
-	if length > 0 {
-		if err := mr.skipBytes(d, int64(length)); err != nil {
-			return err
-		}
-	}
-
+	// Reset to initial state for next marker
+	mr.curMarker = nil
 	return nil
 }
 
@@ -932,9 +947,26 @@ func processMarkerData(processor MarkerDataProcessor) markerProcessor {
 			return ErrBadLength
 		}
 
+		maxBytes := int64(MaxSavedMarkerBytes)
+		if d.MaxMarkerBytes > 0 && d.MaxMarkerBytes < maxBytes {
+			maxBytes = d.MaxMarkerBytes
+		}
+		if d.savedMarkers >= MaxSavedMarkers || int64(length) > maxBytes-d.savedBytes {
+			return ErrMarkerLimit
+		}
+
 		data, err := mr.readBytes(d, length)
 		if err != nil {
 			return err
+		}
+		d.savedMarkers++
+		// Preserve built-in JFIF/Adobe metadata inference when callers attach
+		// custom APP0/APP14 payload processors.
+		switch d.UnreadMarker {
+		case M_APP0:
+			examineApp0(d, data, uint(len(data)), 0)
+		case M_APP14:
+			examineApp14(d, data, uint(len(data)), 0)
 		}
 		return processor(d.UnreadMarker, uint(length), data)
 	}
@@ -946,13 +978,21 @@ func nextMarker(d *Decompressor) error {
 	var c byte
 
 	for {
+		if err := d.checkContext(); err != nil {
+			return err
+		}
 		var err error
 		c, err = mr.readByte(d)
 		if err != nil {
 			return err
 		}
 		// Skip any non-FF bytes
-		for c != 0xFF {
+		for n := 0; c != 0xFF; n++ {
+			if n&255 == 255 {
+				if err := d.checkContext(); err != nil {
+					return err
+				}
+			}
 			mr.DiscardedBytes++
 			c, err = mr.readByte(d)
 			if err != nil {
@@ -960,7 +1000,12 @@ func nextMarker(d *Decompressor) error {
 			}
 		}
 		// Swallow any duplicate FF bytes
-		for {
+		for n := 0; ; n++ {
+			if n&255 == 255 {
+				if err := d.checkContext(); err != nil {
+					return err
+				}
+			}
 			c, err = mr.readByte(d)
 			if err != nil {
 				return err
@@ -1010,6 +1055,9 @@ func readMarkers(d *Decompressor) (int, error) {
 	mr := d.marker
 
 	for {
+		if err := d.checkContext(); err != nil {
+			return JPEGSuspended, err
+		}
 		// Collect the marker proper, unless we already did.
 		if d.UnreadMarker == 0 {
 			if !mr.SawSOI {
@@ -1023,44 +1071,35 @@ func readMarkers(d *Decompressor) (int, error) {
 			}
 		}
 
+		var err error
 		switch d.UnreadMarker {
 		case M_SOI:
-			if err := getSOI(d); err != nil {
-				return JPEGSuspended, err
-			}
+			err = getSOI(d)
 
 		case M_SOF0: // Baseline
-			if err := getSOF(d, true, false, false); err != nil {
-				return JPEGSuspended, err
-			}
+			err = getSOF(d, true, false, false)
 
 		case M_SOF1: // Extended sequential, Huffman
-			if err := getSOF(d, false, false, false); err != nil {
-				return JPEGSuspended, err
-			}
+			err = getSOF(d, false, false, false)
 
 		case M_SOF2: // Progressive, Huffman
-			if err := getSOF(d, false, true, false); err != nil {
-				return JPEGSuspended, err
-			}
+			err = getSOF(d, false, true, false)
 
 		case M_SOF9: // Extended sequential, arithmetic
-			if err := getSOF(d, false, false, true); err != nil {
-				return JPEGSuspended, err
-			}
+			err = getSOF(d, false, false, true)
 
 		case M_SOF10: // Progressive, arithmetic
-			if err := getSOF(d, false, true, true); err != nil {
-				return JPEGSuspended, err
-			}
+			err = getSOF(d, false, true, true)
 
 		// Currently unsupported SOFn types
 		case M_SOF3, M_SOF5, M_SOF6, M_SOF7, M_JPG,
 			M_SOF11, M_SOF13, M_SOF14, M_SOF15:
+			d.UnreadMarker = 0
 			return JPEGSuspended, ErrSOFUnsupported
 
 		case M_SOS:
-			if err := getSOS(d); err != nil {
+			if err = getSOS(d); err != nil {
+				d.UnreadMarker = 0
 				return JPEGSuspended, err
 			}
 			d.UnreadMarker = 0
@@ -1071,63 +1110,56 @@ func readMarkers(d *Decompressor) (int, error) {
 			return JPEGReachedEOI, nil
 
 		case M_DAC:
-			if err := getDAC(d); err != nil {
-				return JPEGSuspended, err
-			}
+			err = getDAC(d)
 
 		case M_DHT:
-			if err := getDHT(d); err != nil {
-				return JPEGSuspended, err
-			}
+			err = getDHT(d)
 
 		case M_DQT:
-			if err := getDQT(d); err != nil {
-				return JPEGSuspended, err
-			}
+			err = getDQT(d)
 
 		case M_DRI:
-			if err := getDRI(d); err != nil {
-				return JPEGSuspended, err
-			}
+			err = getDRI(d)
 
 		case M_JPG8:
-			if err := getLSE(d); err != nil {
-				return JPEGSuspended, err
-			}
+			err = getLSE(d)
 
 		case M_APP0, M_APP1, M_APP2, M_APP3, M_APP4,
 			M_APP5, M_APP6, M_APP7, M_APP8, M_APP9,
 			M_APP10, M_APP11, M_APP12, M_APP13, M_APP14, M_APP15:
-			if err := mr.processAPPn[d.UnreadMarker-M_APP0](d); err != nil {
-				return JPEGSuspended, err
-			}
+			err = mr.processAPPn[d.UnreadMarker-M_APP0](d)
 
 		case M_COM:
-			if err := mr.processCOM(d); err != nil {
-				return JPEGSuspended, err
-			}
+			err = mr.processCOM(d)
 
 		case M_RST0, M_RST1, M_RST2, M_RST3,
 			M_RST4, M_RST5, M_RST6, M_RST7, M_TEM:
 			// Parameterless markers, just note them
 
 		case M_DNL: // Ignore DNL
-			if err := skipVariable(d); err != nil {
-				return JPEGSuspended, err
-			}
+			err = skipVariable(d)
 
 		case M_DHP, M_EXP:
+			d.UnreadMarker = 0
 			return JPEGSuspended, ErrSOFUnsupported
 
 		default:
 			// Reserved markers below M_SOF0 have no length field.
 			if d.UnreadMarker < M_SOF0 {
+				d.UnreadMarker = 0
 				return JPEGSuspended, ErrUnknownMarker
 			}
 			// Unknown marker, try to skip it
-			if err := skipVariable(d); err != nil {
-				return JPEGSuspended, err
+			err = skipVariable(d)
+		}
+
+		if err != nil {
+			// Clear UnreadMarker unless saveMarker has a resumable partial marker,
+			// so retries on non-rewindable io.Reader cannot misparse mid-payload bytes.
+			if mr.curMarker == nil {
+				d.UnreadMarker = 0
 			}
+			return JPEGSuspended, err
 		}
 
 		// Successfully processed marker, reset state
@@ -1247,6 +1279,9 @@ func initMarkerReader(d *Decompressor) {
 // lengthLimit is the maximum number of bytes of marker data to save (0 means
 // skip the marker data entirely).
 func (d *Decompressor) SaveMarkers(markerCode int, lengthLimit uint) {
+	if d == nil || d.marker == nil {
+		return
+	}
 	mr := d.marker
 
 	var processor markerProcessor
@@ -1278,6 +1313,9 @@ func (d *Decompressor) SaveMarkers(markerCode int, lengthLimit uint) {
 // SetMarkerProcessor installs a special processing method for COM or APPn markers.
 // Passing nil restores the default handler for that marker.
 func (d *Decompressor) SetMarkerProcessor(markerCode int, processor func(d *Decompressor) error) {
+	if d == nil || d.marker == nil {
+		return
+	}
 	mr := d.marker
 	if processor == nil {
 		if markerCode == M_APP0 || markerCode == M_APP14 {
@@ -1296,6 +1334,9 @@ func (d *Decompressor) SetMarkerProcessor(markerCode int, processor func(d *Deco
 // SetMarkerDataProcessor installs a payload-oriented processing method for COM
 // or APPn markers. Passing nil restores the default handler for that marker.
 func (d *Decompressor) SetMarkerDataProcessor(markerCode int, processor MarkerDataProcessor) {
+	if d == nil || d.marker == nil {
+		return
+	}
 	if processor == nil {
 		d.SetMarkerProcessor(markerCode, nil)
 		return

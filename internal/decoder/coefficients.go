@@ -18,7 +18,12 @@ func (dec *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
 	}
 	info := dec.p.FrameInfo()
 	if info.Progressive || info.HasMultipleScans {
-		return dec.readMultiScanCoefficients()
+		out, err := dec.readMultiScanCoefficients()
+		if err != nil {
+			return nil, err
+		}
+		dec.p.SetState(parserStateStopping)
+		return out, nil
 	}
 
 	dec.mem.reset()
@@ -53,6 +58,7 @@ func (dec *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
 	}
 	dec.allDecoded = true
 	dec.p.SetOutputScanline(dec.p.FrameInfo().OutputHeight)
+	dec.p.SetState(parserStateStopping)
 	return out, nil
 }
 

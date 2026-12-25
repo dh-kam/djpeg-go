@@ -1,6 +1,7 @@
 package decoder
 
 import (
+	"context"
 	"io"
 
 	"github.com/dh-kam/djpeg-go/internal/domain"
@@ -148,6 +149,7 @@ type frameParser interface {
 	SetOutColorSpace(cs domain.ColorSpace)
 	SetColorTransform(ct domain.ColorTransform)
 	SetMaxMarkerBytes(limit int64)
+	SetContext(ctx context.Context)
 
 	SaveMarkers(markerCode int, lengthLimit uint) error
 	SetMarkerProcessor(markerCode int, processor func(SavedMarker) error) error

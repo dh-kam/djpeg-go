@@ -25,56 +25,129 @@ type stdlibDecoder struct {
 }
 
 // plan scans the header and validates that image/jpeg can honor the request.
-func (d *stdlibDecoder) plan(data []byte, opts []djpeg.Option) (*portable.Info, djpeg.PixelFormat, djpeg.Options, error) {
+func (d *stdlibDecoder) plan(data []byte, o *djpeg.Options) (*portable.Info, djpeg.PixelFormat, error) {
+	if err := portable.ValidateOptions(o); err != nil {
+		return nil, djpeg.PixelFormatUnknown, err
+	}
 	info, err := portable.Scan(data)
 	if err != nil {
-		return nil, djpeg.PixelFormatUnknown, djpeg.Options{}, err
+		return nil, djpeg.PixelFormatUnknown, err
 	}
-	o := portable.ResolveOptions(portable.Merge(d.defaults, opts))
-	f, err := info.PlanFormat(&o)
+	f, err := info.PlanFormat(o)
 	if err != nil {
-		return nil, djpeg.PixelFormatUnknown, o, err
+		return nil, djpeg.PixelFormatUnknown, err
 	}
 	if info.Arithmetic {
-		return nil, djpeg.PixelFormatUnknown, o, fmt.Errorf("%w: image/jpeg cannot decode arithmetic coding", djpeg.ErrUnsupported)
+		return nil, djpeg.PixelFormatUnknown, fmt.Errorf("%w: image/jpeg cannot decode arithmetic coding", djpeg.ErrUnsupported)
 	}
 	if len(info.Components) == 4 && !info.SawAdobe {
-		return nil, djpeg.PixelFormatUnknown, o, fmt.Errorf("%w: image/jpeg needs an Adobe APP14 marker for 4-component images", djpeg.ErrUnsupported)
+		return nil, djpeg.PixelFormatUnknown, fmt.Errorf("%w: image/jpeg needs an Adobe APP14 marker for 4-component images", djpeg.ErrUnsupported)
 	}
-	return info, f, o, nil
+	if info.StdlibColorSpaceConflict() {
+		return nil, djpeg.PixelFormatUnknown, fmt.Errorf("%w: image/jpeg color space inference conflicts with component IDs/markers", djpeg.ErrUnsupported)
+	}
+	return info, f, nil
+}
+
+func (d *stdlibDecoder) resolveAndRead(r io.Reader, opts []djpeg.Option) ([]byte, djpeg.Options, error) {
+	o := portable.ResolveOptions(portable.Merge(d.defaults, opts))
+	if o.Context != nil {
+		if err := o.Context.Err(); err != nil {
+			return nil, o, err
+		}
+	}
+	if err := portable.ValidateOptions(&o); err != nil {
+		return nil, o, err
+	}
+	data, err := portable.ReadAllContextLimit(o.Context, r, o.MaxMemoryBytes)
+	if err != nil {
+		return nil, o, err
+	}
+	return data, o, nil
 }
 
 func (d *stdlibDecoder) DecodeConfig(r io.Reader, opts ...djpeg.Option) (djpeg.Config, error) {
-	data, err := portable.ReadAll(r)
+	data, o, err := d.resolveAndRead(r, opts)
 	if err != nil {
 		return djpeg.Config{}, err
 	}
-	info, f, _, err := d.plan(data, opts)
+	info, f, err := d.plan(data, &o)
 	if err != nil {
 		return djpeg.Config{}, err
 	}
 	return info.Config(f), nil
 }
 
+// estimateStdlibPeakBytes conservatively estimates peak memory held across
+// input bytes, image/jpeg's decoded image (and progressive coefficient buffer),
+// RasterFromImage, and any ConvertRaster pass.
+func estimateStdlibPeakBytes(info *portable.Info, want djpeg.PixelFormat, inputBytes int64) (int64, bool) {
+	w, h := int64(info.Width), int64(info.Height)
+	if w <= 0 || h <= 0 {
+		return inputBytes, true
+	}
+	if w > math.MaxInt64/h {
+		return 0, false
+	}
+	pixels := w * h
+	numComps := int64(len(info.Components))
+	if numComps <= 0 {
+		numComps = 1
+	}
+
+	// Factor of pixels simultaneously live during image/jpeg.Decode + conversion:
+	// - image/jpeg decoded buffer (YCbCr up to 3x, RGB -> RGBA+YCbCr up to 7x, CMYK up to 4x, Gray 1x)
+	// - progressive progCoeffs (2 bytes * numComps per pixel)
+	// - RasterFromImage output (nativeCh, or 1 for GrayFromYCbCr)
+	// - ConvertRaster output if converting between Gray8 and RGB24
+	var factor int64
+	nativeCh := numComps
+	switch numComps {
+	case 1:
+		factor = 1 // *image.Gray
+	case 3:
+		if info.Config(want).InputColorSpace == djpeg.ColorSpaceRGB {
+			factor = 7 // d.img3 (3x) + convertToRGB *image.RGBA (4x)
+		} else {
+			factor = 3 // *image.YCbCr (up to 4:4:4)
+		}
+	case 4:
+		factor = 4 // *image.CMYK
+	default:
+		factor = numComps
+	}
+	if info.Progressive() {
+		factor += 2 * numComps
+	}
+	wantCh := int64(want.Channels())
+	if numComps == 3 && info.Config(want).InputColorSpace == djpeg.ColorSpaceYCbCr && want == djpeg.PixelFormatGray8 {
+		// GrayFromYCbCr allocates 1x directly without RGB24 intermediate.
+		factor += 1
+	} else {
+		factor += nativeCh
+		if wantCh > 0 && wantCh != nativeCh {
+			factor += wantCh
+		}
+	}
+	if factor <= 0 || pixels > (math.MaxInt64-inputBytes)/factor {
+		return 0, false
+	}
+	return inputBytes + pixels*factor, true
+}
+
 func (d *stdlibDecoder) DecodeRaster(r io.Reader, opts ...djpeg.Option) (*djpeg.Raster, error) {
-	data, err := portable.ReadAll(r)
+	data, o, err := d.resolveAndRead(r, opts)
 	if err != nil {
 		return nil, err
 	}
-	info, want, o, err := d.plan(data, opts)
+	info, want, err := d.plan(data, &o)
 	if err != nil {
 		return nil, err
 	}
 	if o.MaxMemoryBytes > 0 {
-		ch := int64(want.Channels())
-		if ch > 0 {
-			if int64(info.Width) > math.MaxInt64/ch || int64(info.Height) > math.MaxInt64/(int64(info.Width)*ch) {
-				return nil, fmt.Errorf("%w: decoded image exceeds max memory %d", djpeg.ErrMemoryLimit, o.MaxMemoryBytes)
-			}
-			est := int64(info.Width) * int64(info.Height) * ch
-			if est > o.MaxMemoryBytes || int64(len(data)) > o.MaxMemoryBytes {
-				return nil, fmt.Errorf("%w: decoded image needs at least %d bytes, limit is %d", djpeg.ErrMemoryLimit, est, o.MaxMemoryBytes)
-			}
+		est, ok := estimateStdlibPeakBytes(info, want, int64(len(data)))
+		if !ok || est > o.MaxMemoryBytes {
+			return nil, fmt.Errorf("%w: stdlib decode needs ~%d bytes (input %d), limit is %d", djpeg.ErrMemoryLimit, est, len(data), o.MaxMemoryBytes)
 		}
 	}
 	img, err := jpeg.Decode(bytes.NewReader(data))
@@ -89,6 +162,9 @@ func (d *stdlibDecoder) DecodeRaster(r io.Reader, opts ...djpeg.Option) (*djpeg.
 	if ycc, ok := img.(*image.YCbCr); ok && want == djpeg.PixelFormatGray8 {
 		// Like libjpeg, grayscale output of a YCbCr JPEG is the Y plane.
 		raster = portable.GrayFromYCbCr(ycc)
+		if raster == nil {
+			return nil, fmt.Errorf("%w: failed to extract luma plane", djpeg.ErrInvalidJPEG)
+		}
 	} else {
 		raster, err = portable.RasterFromImage(img)
 	}

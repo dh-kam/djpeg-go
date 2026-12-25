@@ -1,6 +1,10 @@
 package marker
 
-import "github.com/dh-kam/djpeg-go/internal/domain"
+import (
+	"math/bits"
+
+	"github.com/dh-kam/djpeg-go/internal/domain"
+)
 
 // inputController holds the private state for the input controller.
 // Ported from jdinput.c my_input_controller.
@@ -11,7 +15,9 @@ type inputController struct {
 	EOIReached       bool
 
 	// Private fields
-	inheaders int // nonzero until first SOS is reached
+	inheaders    int // nonzero until first SOS is reached
+	pseudoScans  int
+	scan1Started bool
 }
 
 // initialSetup is called once, when first SOS marker is reached.
@@ -211,8 +217,13 @@ func perScanSetup(d *Decompressor) error {
 		return ErrComponentCount
 	}
 	for ci := 0; ci < d.CompsInScan; ci++ {
-		if d.CurCompInfo[ci] == nil {
+		compptr := d.CurCompInfo[ci]
+		if compptr == nil {
 			return ErrBadComponentID
+		}
+		if compptr.HSampFactor <= 0 || compptr.HSampFactor > domain.MaxSampFactor ||
+			compptr.VSampFactor <= 0 || compptr.VSampFactor > domain.MaxSampFactor {
+			return ErrBadSampling
 		}
 	}
 
@@ -220,6 +231,8 @@ func perScanSetup(d *Decompressor) error {
 		if err := validateProgressiveScan(d); err != nil {
 			return err
 		}
+	} else if d.Ss != 0 || d.Ah != 0 || d.Al != 0 {
+		return ErrBadProgression
 	}
 
 	if d.CompsInScan == 1 {
@@ -327,6 +340,23 @@ func validateProgressiveScan(d *Decompressor) error {
 		if cidx >= 0 && cidx < len(d.CoefBits) {
 			bits := d.CoefBits[cidx]
 			for k := d.Ss; k <= d.Se && k < len(bits); k++ {
+				if d.Ah == 0 {
+					if bits[k] >= 0 {
+						return ErrBadProgression
+					}
+				} else {
+					if bits[k] != d.Ah {
+						return ErrBadProgression
+					}
+				}
+			}
+		}
+	}
+	for ci := 0; ci < d.CompsInScan; ci++ {
+		cidx := d.CurCompInfo[ci].ComponentIndex
+		if cidx >= 0 && cidx < len(d.CoefBits) {
+			bits := d.CoefBits[cidx]
+			for k := d.Ss; k <= d.Se && k < len(bits); k++ {
 				bits[k] = d.Al
 			}
 		}
@@ -364,7 +394,6 @@ func consumeMarkers(d *Decompressor) (int, error) {
 		return JPEGReachedEOI, nil
 	}
 
-	pseudoScans := 0
 	for {
 		val, err := readMarkers(d)
 		if err != nil {
@@ -376,15 +405,16 @@ func consumeMarkers(d *Decompressor) (int, error) {
 			if d.InputScanNumber > MaxScansInStream {
 				return JPEGSuspended, ErrTooManyScans
 			}
+			isPseudo := d.marker.lastSOSWasPseudo || d.CompsInScan == 0
 			if ic.inheaders != 0 { // 1st SOS
 				if ic.inheaders == 1 {
 					if err := initialSetup(d); err != nil {
 						return JPEGSuspended, err
 					}
 				}
-				if d.CompsInScan == 0 { // pseudo SOS marker
-					pseudoScans++
-					if pseudoScans > MaxScansInStream {
+				if isPseudo { // pseudo SOS marker
+					ic.pseudoScans++
+					if ic.pseudoScans > MaxScansInStream {
 						return JPEGSuspended, ErrTooManyScans
 					}
 					ic.inheaders = 2
@@ -395,9 +425,9 @@ func consumeMarkers(d *Decompressor) (int, error) {
 				if !ic.HasMultipleScans {
 					return JPEGSuspended, ErrEOIExpected
 				}
-				if d.CompsInScan == 0 { // unexpected pseudo SOS marker
-					pseudoScans++
-					if pseudoScans > MaxScansInStream {
+				if isPseudo { // unexpected pseudo SOS marker
+					ic.pseudoScans++
+					if ic.pseudoScans > MaxScansInStream {
 						return JPEGSuspended, ErrTooManyScans
 					}
 					continue
@@ -432,12 +462,16 @@ func consumeMarkers(d *Decompressor) (int, error) {
 // startInputPass initializes the input modules to read a scan.
 // Ported from jdinput.c start_input_pass().
 func startInputPass(d *Decompressor) error {
+	if err := d.ensureInitialized(); err != nil {
+		return err
+	}
 	if err := perScanSetup(d); err != nil {
 		return err
 	}
 	if err := latchQuantTables(d); err != nil {
 		return err
 	}
+	d.inputCtl.scan1Started = true
 	// Entropy and coefficient pass setup is connected by internal/decoder,
 	// which owns scan data buffering and output construction.
 	return nil
@@ -457,9 +491,13 @@ func resetInputController(d *Decompressor) {
 	ic.HasMultipleScans = false
 	ic.EOIReached = false
 	ic.inheaders = 1
+	ic.pseudoScans = 0
+	ic.scan1Started = false
 
 	// Reset marker reader state
-	resetMarkerReader(d)
+	if d.marker != nil {
+		resetMarkerReader(d)
+	}
 
 	// Reset progression state
 	d.CoefBits = nil
@@ -494,19 +532,14 @@ func coreOutputDimensions(d *Decompressor) {
 	if scaleNum == 0 || scaleDenom == 0 {
 		scale = blockSize
 	} else {
-		// Compare scaleNum/scaleDenom against s/blockSize using overflow-safe
-		// float64/uint64 checks; cap at [1, 16].
+		// Compare scaleNum/scaleDenom against s/blockSize using exact 128-bit
+		// multiplication so large ratios match djpeg.Options.scaleSize.
 		const maxScale = 16
+		lhsHi, lhsLo := bits.Mul64(scaleNum, bs64)
 		matched := false
 		for s := 1; s <= maxScale; s++ {
-			// Check scaleNum * blockSize <= scaleDenom * s without uint64 overflow.
-			if scaleNum <= (^uint64(0))/bs64 && scaleDenom <= (^uint64(0))/uint64(s) {
-				if scaleNum*bs64 <= scaleDenom*uint64(s) {
-					scale = s
-					matched = true
-					break
-				}
-			} else if float64(scaleNum)*float64(bs64) <= float64(scaleDenom)*float64(s) {
+			rhsHi, rhsLo := bits.Mul64(scaleDenom, uint64(s))
+			if lhsHi < rhsHi || (lhsHi == rhsHi && lhsLo <= rhsLo) {
 				scale = s
 				matched = true
 				break
@@ -527,7 +560,8 @@ func coreOutputDimensions(d *Decompressor) {
 	// run at 1:1.
 	for ci := 0; ci < d.NumComponents && ci < len(d.CompInfo); ci++ {
 		compptr := &d.CompInfo[ci]
-		if compptr.HSampFactor <= 0 || compptr.VSampFactor <= 0 {
+		if compptr.HSampFactor <= 0 || compptr.HSampFactor > domain.MaxSampFactor ||
+			compptr.VSampFactor <= 0 || compptr.VSampFactor > domain.MaxSampFactor {
 			continue
 		}
 		hSize := 1

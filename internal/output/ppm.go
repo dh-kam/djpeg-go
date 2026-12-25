@@ -13,33 +13,40 @@ type ppmWriter struct {
 
 // Start writes the PPM/PGM header.
 func (p *ppmWriter) Start(w io.Writer, info *ImageInfo) error {
+	p.w = nil
+	p.info = nil
 	if err := validateWriterStart(w, info, "ppm"); err != nil {
 		return err
 	}
-	if info.QuantizeColors && info.Colormap != nil {
+	if info.QuantizeColors {
 		if err := validateColormapForSpace(info.Colormap, info.ColorSpace, "ppm"); err != nil {
 			return err
 		}
 	}
-	p.w = w
-	p.info = info
+	if _, err := expectedInputRowBytes(info); err != nil {
+		return fmt.Errorf("ppm: %w", err)
+	}
+	maxInt := int(^uint(0) >> 1)
+	if info.ColorSpace != ColorSpaceGrayscale && info.Width > maxInt/3 {
+		return fmt.Errorf("ppm: row width %d overflows buffer size", info.Width)
+	}
 
+	var header string
 	switch info.ColorSpace {
 	case ColorSpaceGrayscale:
 		// P5 binary PGM: "P5\nwidth height\nmaxval\n"
-		header := fmt.Sprintf("P5\n%d %d\n255\n", info.Width, info.Height)
-		if _, err := io.WriteString(w, header); err != nil {
-			return fmt.Errorf("ppm: writing header: %w", err)
-		}
+		header = fmt.Sprintf("P5\n%d %d\n255\n", info.Width, info.Height)
 	case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr, ColorSpaceCMYK, ColorSpaceYCCK:
 		// P6 binary PPM: "P6\nwidth height\nmaxval\n"
-		header := fmt.Sprintf("P6\n%d %d\n255\n", info.Width, info.Height)
-		if _, err := io.WriteString(w, header); err != nil {
-			return fmt.Errorf("ppm: writing header: %w", err)
-		}
+		header = fmt.Sprintf("P6\n%d %d\n255\n", info.Width, info.Height)
 	default:
 		return fmt.Errorf("ppm: unsupported color space %d", info.ColorSpace)
 	}
+	if _, err := io.WriteString(w, header); err != nil {
+		return fmt.Errorf("ppm: writing header: %w", err)
+	}
+	p.w = w
+	p.info = info
 	return nil
 }
 
@@ -52,7 +59,10 @@ func (p *ppmWriter) WriteScanline(line []byte) error {
 	if p.info == nil {
 		return fmt.Errorf("ppm: writer not started")
 	}
-	need := expectedInputRowBytes(p.info)
+	need, err := expectedInputRowBytes(p.info)
+	if err != nil {
+		return fmt.Errorf("ppm: %w", err)
+	}
 	if len(line) < need {
 		return fmt.Errorf("ppm: scanline has %d bytes, want at least %d", len(line), need)
 	}

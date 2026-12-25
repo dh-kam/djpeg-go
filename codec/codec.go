@@ -58,8 +58,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
+	"time"
 
 	djpeg "github.com/dh-kam/djpeg-go"
+	"github.com/dh-kam/djpeg-go/internal/portable"
 )
 
 // Backend names a JPEG decoding implementation.
@@ -178,7 +181,7 @@ func NewDecoder(cfg Config) (Decoder, error) {
 		return nil, err
 	}
 	opts := append([]djpeg.Option(nil), cfg.Options...)
-	d := &decoder{maxInput: cfg.MaxInputBytes}
+	d := &decoder{maxInput: cfg.MaxInputBytes, defaults: opts}
 	for _, b := range cfg.Backends {
 		d.names = append(d.names, b)
 		d.impls = append(d.impls, backendFactories[b](opts))
@@ -191,6 +194,7 @@ func NewDecoder(cfg Config) (Decoder, error) {
 type decoder struct {
 	names    []Backend
 	impls    []backendImpl
+	defaults []djpeg.Option
 	maxInput int64
 }
 
@@ -216,17 +220,23 @@ func (d *decoder) DecodeRasterContext(ctx context.Context, r io.Reader, opts ...
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	resolved := portable.ResolveOptions(portable.Merge(d.defaults, opts))
+	effectiveCtx, stop := mergeContexts(ctx, resolved.Context)
+	defer stop()
+
 	var res Result
-	err := d.run(ctx, r, func(src func() io.Reader) error {
-		return d.try(ctx, func(i int) error {
+	err := d.run(effectiveCtx, r, resolved.MaxMemoryBytes, func(src func() io.Reader) error {
+		return d.try(effectiveCtx, func(i int) error {
 			var (
 				raster *djpeg.Raster
 				err    error
 			)
 			if cb, ok := d.impls[i].(contextBackend); ok {
-				raster, err = cb.DecodeRasterContext(ctx, src(), opts...)
+				raster, err = cb.DecodeRasterContext(effectiveCtx, src(), opts...)
 			} else {
-				raster, err = d.impls[i].DecodeRaster(src(), opts...)
+				raster, err = runNonCooperative(effectiveCtx, opts, func(callOpts []djpeg.Option) (*djpeg.Raster, error) {
+					return d.impls[i].DecodeRaster(src(), callOpts...)
+				})
 			}
 			if err == nil && raster == nil {
 				err = errNoImage
@@ -247,17 +257,23 @@ func (d *decoder) DecodeConfigContext(ctx context.Context, r io.Reader, opts ...
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	resolved := portable.ResolveOptions(portable.Merge(d.defaults, opts))
+	effectiveCtx, stop := mergeContexts(ctx, resolved.Context)
+	defer stop()
+
 	var res ConfigResult
-	err := d.run(ctx, r, func(src func() io.Reader) error {
-		return d.try(ctx, func(i int) error {
+	err := d.run(effectiveCtx, r, resolved.MaxMemoryBytes, func(src func() io.Reader) error {
+		return d.try(effectiveCtx, func(i int) error {
 			var (
 				cfg djpeg.Config
 				err error
 			)
 			if cb, ok := d.impls[i].(contextBackend); ok {
-				cfg, err = cb.DecodeConfigContext(ctx, src(), opts...)
+				cfg, err = cb.DecodeConfigContext(effectiveCtx, src(), opts...)
 			} else {
-				cfg, err = d.impls[i].DecodeConfig(src(), opts...)
+				cfg, err = runNonCooperative(effectiveCtx, opts, func(callOpts []djpeg.Option) (djpeg.Config, error) {
+					return d.impls[i].DecodeConfig(src(), callOpts...)
+				})
 			}
 			if err == nil {
 				res = ConfigResult{Config: cfg, Backend: d.names[i]}
@@ -269,6 +285,32 @@ func (d *decoder) DecodeConfigContext(ctx context.Context, r io.Reader, opts ...
 		return nil, err
 	}
 	return &res, nil
+}
+
+// runNonCooperative executes a non-context-aware backend, offloading it to a
+// goroutine only when ctx is cancellable. opts is cloned so caller reuse of the
+// slice backing array after cancellation cannot race with the background call.
+func runNonCooperative[T any](ctx context.Context, opts []djpeg.Option, fn func([]djpeg.Option) (T, error)) (T, error) {
+	if ctx == nil || ctx.Done() == nil {
+		return fn(opts)
+	}
+	optsCopy := append([]djpeg.Option(nil), opts...)
+	type outcome struct {
+		val T
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		v, err := fn(optsCopy)
+		done <- outcome{val: v, err: err}
+	}()
+	select {
+	case out := <-done:
+		return out.val, out.err
+	case <-ctx.Done():
+		var zero T
+		return zero, fmt.Errorf("codec: %w", ctx.Err())
+	}
 }
 
 // try runs attempt for each backend in order until one succeeds. With a single
@@ -284,13 +326,13 @@ func (d *decoder) try(ctx context.Context, attempt func(i int) error) error {
 		if err == nil {
 			return nil
 		}
+		if cerr := ctx.Err(); cerr != nil {
+			return fmt.Errorf("codec: %w", cerr)
+		}
 		if errors.Is(err, djpeg.ErrMemoryLimit) || errors.Is(err, djpeg.ErrInvalidOption) {
 			return err
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			if cerr := ctx.Err(); cerr != nil {
-				return fmt.Errorf("codec: %w", cerr)
-			}
 			return err
 		}
 		if len(d.impls) == 1 {
@@ -303,7 +345,7 @@ func (d *decoder) try(ctx context.Context, attempt func(i int) error) error {
 
 // run prepares the input and executes fn. fn receives a factory returning a
 // fresh reader over the full input for each backend attempt.
-func (d *decoder) run(ctx context.Context, r io.Reader, fn func(src func() io.Reader) error) error {
+func (d *decoder) run(ctx context.Context, r io.Reader, maxMemory int64, fn func(src func() io.Reader) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -314,27 +356,32 @@ func (d *decoder) run(ctx context.Context, r io.Reader, fn func(src func() io.Re
 		return fmt.Errorf("%w: nil reader", djpeg.ErrInvalidJPEG)
 	}
 	cancellable := ctx.Done() != nil
+	if len(d.impls) == 1 && d.maxInput == 0 && d.allCooperative() {
+		// Single cooperative backend with no MaxInputBytes: stream directly
+		// without buffering the entire input in memory.
+		stream := r
+		if cancellable {
+			stream = ctxReader{ctx: ctx, r: r}
+		}
+		return fn(func() io.Reader { return stream })
+	}
 	if len(d.impls) == 1 && d.maxInput == 0 && !cancellable {
 		// Nothing needs the input twice: let the backend read it directly.
 		return fn(func() io.Reader { return r })
 	}
 
-	data, err := readInput(ctx, r, d.maxInput)
+	limit := d.maxInput
+	limitFromMaxInput := limit > 0
+	if maxMemory > 0 && (limit == 0 || maxMemory < limit) {
+		limit = maxMemory
+		limitFromMaxInput = false
+	}
+
+	data, err := readInput(ctx, r, limit, limitFromMaxInput)
 	if err != nil {
 		return err
 	}
-	src := func() io.Reader { return bytes.NewReader(data) }
-	if !cancellable || d.allCooperative() {
-		return fn(src)
-	}
-	done := make(chan error, 1)
-	go func() { done <- fn(src) }()
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		return fmt.Errorf("codec: %w", ctx.Err())
-	}
+	return fn(func() io.Reader { return bytes.NewReader(data) })
 }
 
 func (d *decoder) allCooperative() bool {
@@ -347,7 +394,7 @@ func (d *decoder) allCooperative() bool {
 }
 
 // readInput buffers r, stopping when ctx is done or the limit is exceeded.
-func readInput(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
+func readInput(ctx context.Context, r io.Reader, limit int64, limitFromMaxInput bool) ([]byte, error) {
 	var src io.Reader = ctxReader{ctx: ctx, r: r}
 	if limit > 0 && limit < math.MaxInt64 {
 		src = io.LimitReader(src, limit+1)
@@ -357,10 +404,13 @@ func readInput(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
 		if cerr := ctx.Err(); cerr != nil {
 			return nil, fmt.Errorf("codec: %w", cerr)
 		}
-		return nil, fmt.Errorf("%w: read JPEG input: %v", djpeg.ErrInvalidJPEG, err)
+		return nil, fmt.Errorf("%w: read JPEG input: %w", djpeg.ErrInvalidJPEG, err)
 	}
 	if limit > 0 && int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w (limit %d bytes)", ErrInputTooLarge, limit)
+		if limitFromMaxInput {
+			return nil, fmt.Errorf("%w (limit %d bytes)", ErrInputTooLarge, limit)
+		}
+		return nil, fmt.Errorf("%w: input exceeds max memory %d bytes", djpeg.ErrMemoryLimit, limit)
 	}
 	return data, nil
 }
@@ -374,5 +424,78 @@ func (c ctxReader) Read(p []byte) (int, error) {
 	if err := c.ctx.Err(); err != nil {
 		return 0, err
 	}
-	return c.r.Read(p)
+	n, err := c.r.Read(p)
+	if cerr := c.ctx.Err(); cerr != nil {
+		return n, cerr
+	}
+	return n, err
+}
+
+// mergeContexts combines two contexts so cancellation or expiry of either
+// cancels the returned context while preserving the exact Err() value.
+func mergeContexts(a, b context.Context) (context.Context, func()) {
+	if a == nil {
+		a = context.Background()
+	}
+	if b == nil || b.Done() == nil || a == b {
+		return a, func() {}
+	}
+	if a.Done() == nil {
+		return b, func() {}
+	}
+	if a.Err() != nil {
+		return a, func() {}
+	}
+	if b.Err() != nil {
+		return b, func() {}
+	}
+	m := &mergedContext{
+		a:    a,
+		b:    b,
+		done: make(chan struct{}),
+	}
+	closeDone := func() { m.once.Do(func() { close(m.done) }) }
+	stopA := context.AfterFunc(a, closeDone)
+	stopB := context.AfterFunc(b, closeDone)
+	return m, func() {
+		stopA()
+		stopB()
+	}
+}
+
+type mergedContext struct {
+	a, b context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func (m *mergedContext) Deadline() (time.Time, bool) {
+	da, oka := m.a.Deadline()
+	db, okb := m.b.Deadline()
+	if !oka {
+		return db, okb
+	}
+	if !okb {
+		return da, true
+	}
+	if db.Before(da) {
+		return db, true
+	}
+	return da, true
+}
+
+func (m *mergedContext) Done() <-chan struct{} { return m.done }
+
+func (m *mergedContext) Err() error {
+	if err := m.a.Err(); err != nil {
+		return err
+	}
+	return m.b.Err()
+}
+
+func (m *mergedContext) Value(key any) any {
+	if v := m.a.Value(key); v != nil {
+		return v
+	}
+	return m.b.Value(key)
 }

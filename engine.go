@@ -30,6 +30,7 @@ type sessionEngine interface {
 	FinishDecompress() error
 	Abort()
 	ReleaseDecodeBuffers()
+	MemoryUsed() int64
 }
 
 // scanlineEngine serves output scanlines.

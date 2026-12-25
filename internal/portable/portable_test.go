@@ -2,7 +2,10 @@ package portable
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"image"
+	"math"
 	"testing"
 
 	djpeg "github.com/dh-kam/djpeg-go"
@@ -146,5 +149,94 @@ func TestHardeningPortableChecks(t *testing.T) {
 	}
 	if _, err := RawRasterFromBytes(nil, 4, 4, djpeg.PixelFormatUnknown); err == nil {
 		t.Fatal("expected error for unknown format")
+	}
+}
+
+func TestHardeningPortableScanOptionsConvertAndPNM(t *testing.T) {
+	// Duplicate SOI, extra SOF bytes, bad sampling > 4, Q-table >= 4 -> ErrInvalidJPEG.
+	badStreams := map[string][]byte{
+		"dup_soi":     {0xFF, 0xD8, 0xFF, 0xD8, 0xFF, 0xD9},
+		"extra_sof":   {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0C, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0x99, 0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 63, 0},
+		"bad_samp":    {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x51, 0, 0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 63, 0},
+		"bad_qt":      {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 4, 0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 63, 0},
+		"short_sos":   {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xFF, 0xDA, 0x00, 0x02},
+		"reserved_02": {0xFF, 0xD8, 0xFF, 0x02, 0x00, 0x02, 0xFF, 0xD9},
+	}
+	for name, data := range badStreams {
+		if _, err := Scan(data); !errors.Is(err, djpeg.ErrInvalidJPEG) {
+			t.Errorf("%s: Scan err = %v, want ErrInvalidJPEG", name, err)
+		}
+	}
+
+	// Precision < 8 must return ErrInvalidJPEG in PlanFormat (not ErrUnsupported).
+	badPrec := []byte{
+		0xFF, 0xD8,
+		0xFF, 0xC0, 0x00, 0x0B, 4, 0, 8, 0, 8, 1, 1, 0x11, 0,
+		0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 63, 0,
+	}
+	infoBadPrec, err := Scan(badPrec)
+	if err != nil {
+		t.Fatalf("Scan badPrec: %v", err)
+	}
+	var zeroOpts djpeg.Options
+	if _, err := infoBadPrec.PlanFormat(&zeroOpts); !errors.Is(err, djpeg.ErrInvalidJPEG) {
+		t.Fatalf("precision=4 PlanFormat err = %v, want ErrInvalidJPEG", err)
+	}
+
+	// Nil receiver / nil options in PlanFormat must not panic.
+	validInfo, _ := Scan(testutil.ReadTestdata(t, "gray_8x8.jpg"))
+	if _, err := validInfo.PlanFormat(nil); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("PlanFormat(nil) err = %v, want ErrInvalidOption", err)
+	}
+	if _, err := (*Info)(nil).PlanFormat(&zeroOpts); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("nil Info PlanFormat err = %v, want ErrInvalidOption", err)
+	}
+
+	// BufferedImage -> ErrUnsupported; invalid gamma/enum -> ErrInvalidOption.
+	oBuf := ResolveOptions([]djpeg.Option{djpeg.WithBufferedImage()})
+	if _, err := validInfo.PlanFormat(&oBuf); !errors.Is(err, djpeg.ErrUnsupported) {
+		t.Fatalf("BufferedImage err = %v, want ErrUnsupported", err)
+	}
+	for name, opt := range map[string]djpeg.Option{
+		"nan_gamma": djpeg.WithOutputGamma(math.NaN()),
+		"neg_gamma": djpeg.WithOutputGamma(-1),
+		"bad_idct":  djpeg.WithIDCT(djpeg.IDCTMethod(99)),
+		"bad_ups":   djpeg.WithUpsampling(djpeg.UpsamplingMode(99)),
+	} {
+		o := ResolveOptions([]djpeg.Option{opt})
+		if _, err := validInfo.PlanFormat(&o); !errors.Is(err, djpeg.ErrInvalidOption) {
+			t.Errorf("%s: PlanFormat err = %v, want ErrInvalidOption", name, err)
+		}
+	}
+
+	// Nil and typed-nil guards in ConvertRaster / RasterFromImage / GrayFromYCbCr.
+	if _, err := ConvertRaster(nil, djpeg.PixelFormatRGB24); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("ConvertRaster(nil) err = %v", err)
+	}
+	if _, err := RasterFromImage(nil); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("RasterFromImage(nil) err = %v", err)
+	}
+	var nilGray *image.Gray
+	if _, err := RasterFromImage(nilGray); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("RasterFromImage(typed nil) err = %v", err)
+	}
+	if got := GrayFromYCbCr(nil); got != nil {
+		t.Fatalf("GrayFromYCbCr(nil) = %v, want nil", got)
+	}
+
+	// ReadAllContextLimit respects context and byte cap.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ReadAllContextLimit(ctx, bytes.NewReader([]byte{1, 2, 3}), 10); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled ReadAllContextLimit err = %v", err)
+	}
+	if _, err := ReadAllContextLimit(context.Background(), bytes.NewReader(make([]byte, 32)), 16); !errors.Is(err, djpeg.ErrMemoryLimit) {
+		t.Fatalf("over-limit ReadAllContextLimit err = %v, want ErrMemoryLimit", err)
+	}
+
+	// ParsePNM inline # comments and \r-terminated comments.
+	r, err := ParsePNM([]byte("P5#inline\r2#w\n1\n255#c\n\x11\x22"))
+	if err != nil || !bytes.Equal(r.Pix, []byte{0x11, 0x22}) {
+		t.Fatalf("ParsePNM inline comments = %v, %v", r, err)
 	}
 }

@@ -259,12 +259,18 @@ func (d *Decoder) SetColormap(palette color.Palette) error {
 
 // SetProgressMonitor installs or replaces the libjpeg-style progress callback.
 func (d *Decoder) SetProgressMonitor(monitor ProgressMonitor) {
+	if d == nil {
+		return
+	}
 	d.opts.ProgressMonitor = monitor
 }
 
 // SetContext installs or replaces the context checked cooperatively during
 // decoding. Passing nil clears the context.
 func (d *Decoder) SetContext(ctx context.Context) {
+	if d == nil {
+		return
+	}
 	d.opts.Context = ctx
 	if d.dec != nil {
 		d.dec.SetContext(ctx)
@@ -545,6 +551,9 @@ func (d *Decoder) desiredNumColors() int {
 	}
 	if d.opts.DesiredNumColors > 0 {
 		return d.opts.DesiredNumColors
+	}
+	if d.opts.fastDefaultColors {
+		return 216
 	}
 	return 256
 }

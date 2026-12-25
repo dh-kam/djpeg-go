@@ -40,16 +40,16 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if ! [[ "$semver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "--semver must be MAJOR.MINOR.PATCH, got: ${semver:-<empty>}" >&2
+if ! [[ "$semver" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  echo "--semver must be MAJOR.MINOR.PATCH without leading zeros, got: ${semver:-<empty>}" >&2
   exit 2
 fi
 if ! [[ "$period" =~ ^[0-9]{6}$ ]]; then
   echo "--period must be YYYYMM, got: $period" >&2
   exit 2
 fi
-if ! [[ "$upstream_version" =~ ^[0-9A-Za-z._-]+$ ]]; then
-  echo "--upstream-version must contain only letters, numbers, dot, underscore, or dash" >&2
+if ! [[ "$upstream_version" =~ ^[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$ ]]; then
+  echo "--upstream-version must be valid SemVer prerelease identifiers ([0-9A-Za-z-] separated by single dots)" >&2
   exit 2
 fi
 
@@ -60,8 +60,11 @@ while IFS= read -r tag; do
   [ -n "$tag" ] || continue
   rest="${tag#v${semver}-${period}.}"
   seq="${rest%-${upstream_version}}"
-  if [[ "$seq" =~ ^[0-9]+$ ]] && [ "$seq" -gt "$max_seq" ]; then
-    max_seq="$seq"
+  if [[ "$seq" =~ ^[0-9]+$ ]]; then
+    seq_num=$((10#$seq))
+    if ((seq_num > max_seq)); then
+      max_seq=$seq_num
+    fi
   fi
 done < <(git tag --list "$pattern")
 

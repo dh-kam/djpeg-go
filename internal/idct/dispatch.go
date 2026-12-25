@@ -44,14 +44,17 @@ func NewDispatcher(method domain.IDCTMethod, quant [][domain.DCTSize2]int32) *Di
 // comp into the rows of out starting at column col. rows and cols are the
 // scaled block dimensions (8x8 for unscaled output).
 func (d *Dispatcher) Block(comp int, coef []domain.JCOEF, out []domain.BlockRow, col, rows, cols int) {
+	if d == nil || comp < 0 || comp >= len(d.islow) || rows <= 0 || cols <= 0 {
+		return
+	}
 	switch {
 	case rows == 16 && cols == 16:
 		IDCT16x16Impl(coef, d.islow[comp], out, col, d.limit)
 	case rows != domain.DCTSize || cols != domain.DCTSize:
 		IDCTScaledISlowImpl(coef, d.islow[comp], out, col, rows, cols, d.limit)
-	case d.method == domain.IDCTIFast:
+	case d.method == domain.IDCTIFast && comp < len(d.ifast):
 		IDCTIFastImpl(coef, d.ifast[comp], out, col, d.limit)
-	case d.method == domain.IDCTFloat:
+	case d.method == domain.IDCTFloat && comp < len(d.float):
 		IDCTFloatImpl(coef, d.float[comp], out, col, d.limit)
 	default:
 		IDCTISlowImpl(coef, d.islow[comp], out, col, d.limit)

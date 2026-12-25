@@ -137,3 +137,9 @@ func (dec *Decoder) QuantizationTable(index int) (values [64]uint16, sent bool, 
 func (dec *Decoder) HuffmanTable(index int, dc bool) (bits [17]uint8, values [256]uint8, sent bool, ok bool) {
 	return dec.p.HuffmanTable(index, dc)
 }
+
+// MemoryUsed reports the bytes currently reserved by the decoder's internal
+// memory budget (scan buffers, component planes, coefficient arrays).
+func (dec *Decoder) MemoryUsed() int64 {
+	return dec.mem.used
+}

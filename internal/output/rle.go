@@ -69,43 +69,56 @@ func (r *rleWriter) writeOpcode(opcode, count int) {
 
 // Start initializes the RLE writer and validates the image can be stored.
 func (r *rleWriter) Start(w io.Writer, info *ImageInfo) error {
+	r.w = nil
+	r.info = nil
+	r.rows = nil
+	r.rowIdx = 0
+	r.indexed = false
+	r.ncolors = 0
+	r.err = nil
 	if err := validateWriterStart(w, info, "rle"); err != nil {
 		return err
 	}
 	if info.Width > 32767 || info.Height > 32767 {
 		return fmt.Errorf("rle: image too large for RLE format (%dx%d)", info.Width, info.Height)
 	}
-	if info.ColorSpace != ColorSpaceGrayscale && !colorSpaceCanWriteRGB(info.ColorSpace) {
+
+	var ncolors int
+	switch {
+	case info.ColorSpace == ColorSpaceGrayscale:
+		ncolors = 1
+	case colorSpaceCanWriteRGB(info.ColorSpace):
+		ncolors = 3
+	default:
 		return fmt.Errorf("rle: unsupported color space")
 	}
-	r.w = w
-	r.info = info
-	r.err = nil
 
-	r.ncolors = info.NumComponents
-	if colorSpaceCanWriteRGB(info.ColorSpace) {
-		r.ncolors = 3
-	}
-	if r.ncolors != 1 && r.ncolors != 3 {
-		return fmt.Errorf("rle: unsupported number of components (%d)", info.NumComponents)
-	}
-
-	rowBytes := info.Width * r.ncolors
-	r.indexed = info.QuantizeColors && info.Colormap != nil
+	indexed := false
 	if info.QuantizeColors {
 		if err := validateColormapForSpace(info.Colormap, info.ColorSpace, "rle"); err != nil {
 			return err
 		}
-		r.indexed = true
+		indexed = true
 	}
-	if r.indexed {
+	if _, err := expectedInputRowBytes(info); err != nil {
+		return fmt.Errorf("rle: %w", err)
+	}
+
+	rowBytes := info.Width * ncolors
+	if indexed {
 		rowBytes = info.Width
 	}
-	r.rows = make([][]byte, info.Height)
-	for i := range r.rows {
-		r.rows[i] = make([]byte, rowBytes)
+	rows := make([][]byte, info.Height)
+	for i := range rows {
+		rows[i] = make([]byte, rowBytes)
 	}
+	r.w = w
+	r.info = info
+	r.ncolors = ncolors
+	r.indexed = indexed
+	r.rows = rows
 	r.rowIdx = 0
+	r.err = nil
 	return nil
 }
 
@@ -117,7 +130,10 @@ func (r *rleWriter) WriteScanline(line []byte) error {
 	if r.rowIdx >= r.info.Height {
 		return fmt.Errorf("rle: too many scanlines")
 	}
-	need := expectedInputRowBytes(r.info)
+	need, err := expectedInputRowBytes(r.info)
+	if err != nil {
+		return fmt.Errorf("rle: %w", err)
+	}
 	if len(line) < need {
 		return fmt.Errorf("rle: scanline has %d bytes, want at least %d", len(line), need)
 	}
@@ -195,11 +211,9 @@ func (r *rleWriter) Finish() error {
 	for row := r.info.Height - 1; row >= 0 && r.err == nil; row-- {
 		data := r.rows[row]
 
-		// Set color channel 0
-		r.writeOpcode(rleOpColor, 0)
-
 		// Encode the row using run-length encoding
 		if r.indexed || ncolors == 1 {
+			r.writeOpcode(rleOpColor, 0)
 			r.encodeRow(data, r.info.Width)
 		} else {
 			for ch := 0; ch < ncolors && r.err == nil; ch++ {

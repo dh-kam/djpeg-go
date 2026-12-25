@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image/color"
 	"io"
+	"math"
 )
 
 // Decoder exposes a low-level scanline-oriented public API without leaking
@@ -20,8 +21,10 @@ type Decoder struct {
 	rawBufferedNext int
 	quantSource     *Raster
 	palette         color.Palette
+	headerRead      bool
 	internalDone    bool
 	started         bool
+	finished        bool
 	outputPass      bool
 	inputScan       int
 	outputScan      int
@@ -59,13 +62,23 @@ func (d *Decoder) ReadHeader() (Config, error) {
 	if err := d.ensureEngine(); err != nil {
 		return Config{}, err
 	}
+	if err := d.ensureNotStarted("ReadHeader"); err != nil {
+		return Config{}, err
+	}
 	if err := d.applyOptions(); err != nil {
 		return Config{}, err
+	}
+	if d.headerRead && d.header.Width == 0 {
+		if err := d.syncHeaderFromDecoder(); err != nil {
+			return Config{}, err
+		}
+		return d.header, nil
 	}
 	width, height, inputComponents, inputCS, err := d.dec.ReadHeader()
 	if err != nil {
 		return Config{}, wrapDecodeError("read header", err)
 	}
+	d.headerRead = true
 	if err := d.applyDecompressionParameters(); err != nil {
 		return Config{}, err
 	}
@@ -89,6 +102,9 @@ func (d *Decoder) ReadHeaderRequireImage(requireImage bool) (Config, HeaderStatu
 	if err := d.ensureEngine(); err != nil {
 		return Config{}, HeaderSuspended, err
 	}
+	if err := d.ensureNotStarted("ReadHeaderRequireImage"); err != nil {
+		return Config{}, HeaderSuspended, err
+	}
 	if err := d.applyOptions(); err != nil {
 		return Config{}, HeaderSuspended, err
 	}
@@ -101,6 +117,7 @@ func (d *Decoder) ReadHeaderRequireImage(requireImage bool) (Config, HeaderStatu
 		d.header = Config{}
 		return Config{}, status, nil
 	}
+	d.headerRead = true
 	if err := d.syncHeaderFromDecoder(); err != nil {
 		return Config{}, status, err
 	}
@@ -112,6 +129,9 @@ func (d *Decoder) ConsumeInput() (InputStatus, error) {
 	if err := d.ensureEngine(); err != nil {
 		return InputSuspended, err
 	}
+	if err := d.ensureNotStarted("ConsumeInput"); err != nil {
+		return InputSuspended, err
+	}
 	if err := d.applyOptions(); err != nil {
 		return InputSuspended, err
 	}
@@ -121,6 +141,7 @@ func (d *Decoder) ConsumeInput() (InputStatus, error) {
 		return status, wrapDecodeError("consume input", err)
 	}
 	if status == InputReachedSOS {
+		d.headerRead = true
 		if err := d.applyOptions(); err != nil {
 			return status, err
 		}
@@ -136,11 +157,18 @@ func (d *Decoder) Start() error {
 	if err := d.ensureEngine(); err != nil {
 		return err
 	}
-	if d.started || d.internalDone {
+	if d.started || d.finished || d.internalDone {
 		return fmt.Errorf("%w: StartDecompress has already been called", ErrInvalidOption)
 	}
 	if d.header.Width == 0 || d.header.Height == 0 {
-		if _, err := d.ReadHeader(); err != nil {
+		if d.headerRead {
+			if err := d.applyOptions(); err != nil {
+				return err
+			}
+			if err := d.syncHeaderFromDecoder(); err != nil {
+				return err
+			}
+		} else if _, err := d.ReadHeader(); err != nil {
 			return err
 		}
 	}
@@ -158,15 +186,7 @@ func (d *Decoder) startInternal() error {
 	defer func() {
 		if cleanup {
 			d.dec.Abort()
-			d.started = false
-			d.outputPass = false
-			d.scaled = nil
-			d.scaledNextRow = 0
-			d.rawBufferedRows = nil
-			d.rawBufferedAll = nil
-			d.rawBufferedNext = 0
-			d.quantSource = nil
-			d.palette = nil
+			d.clearPublicState()
 		}
 	}()
 
@@ -245,8 +265,10 @@ func (d *Decoder) startInternal() error {
 	}
 	if d.opts.BufferedImage {
 		d.outputPass = false
-		d.inputComplete = true
-		d.output.InputComplete = true
+		if d.internalDone || d.dec.InputComplete() {
+			d.inputComplete = true
+			d.output.InputComplete = true
+		}
 	}
 	d.started = true
 	cleanup = false
@@ -263,11 +285,18 @@ func (d *Decoder) CalcOutputDimensions() (Config, error) {
 	if err := d.ensureEngine(); err != nil {
 		return Config{}, err
 	}
-	if d.started || d.internalDone {
+	if d.started || d.finished || d.internalDone {
 		return d.output, nil
 	}
 	if d.header.Width == 0 || d.header.Height == 0 {
-		if _, err := d.ReadHeader(); err != nil {
+		if d.headerRead {
+			if err := d.applyOptions(); err != nil {
+				return Config{}, err
+			}
+			if err := d.syncHeaderFromDecoder(); err != nil {
+				return Config{}, err
+			}
+		} else if _, err := d.ReadHeader(); err != nil {
 			return Config{}, err
 		}
 	}
@@ -279,6 +308,9 @@ func (d *Decoder) CalcOutputDimensions() (Config, error) {
 	cfg.InputComponents = d.header.InputComponents
 	if cfg.InputColorSpace == ColorSpaceUnknown {
 		cfg.InputColorSpace = d.header.InputColorSpace
+	}
+	if err := d.validateConfiguredConversion(&cfg); err != nil {
+		return Config{}, err
 	}
 	d.populateHeaderMetadata(&cfg)
 	scaleHandledByDecoder, err := d.scaleHandledByDecoder()
@@ -302,16 +334,27 @@ func (d *Decoder) Finish() error {
 	if err := d.ensureEngine(); err != nil {
 		return err
 	}
+	if d.finished {
+		return fmt.Errorf("%w: FinishDecompress has already been called", ErrInvalidOption)
+	}
 	if d.opts.BufferedImage && d.outputPass {
 		return fmt.Errorf("%w: FinishOutput must be called before FinishDecompress", ErrInvalidOption)
 	}
 	if d.internalDone {
+		d.finished = true
+		d.cropActive = false
+		d.cropX = 0
+		d.cropWidth = 0
 		d.releaseFacadeBuffers()
 		return nil
 	}
-	if (d.dec.IsProgressive() || d.dec.HasMultipleScans()) && d.dec.InputComplete() {
+	if d.started && (d.dec.IsProgressive() || d.dec.HasMultipleScans()) && d.dec.InputComplete() {
 		d.dec.ReleaseDecodeBuffers()
 		d.internalDone = true
+		d.finished = true
+		d.cropActive = false
+		d.cropX = 0
+		d.cropWidth = 0
 		d.releaseFacadeBuffers()
 		return nil
 	}
@@ -319,6 +362,10 @@ func (d *Decoder) Finish() error {
 		return wrapDecodeError("finish decompress", err)
 	}
 	d.internalDone = true
+	d.finished = true
+	d.cropActive = false
+	d.cropX = 0
+	d.cropWidth = 0
 	d.releaseFacadeBuffers()
 	return nil
 }
@@ -354,6 +401,9 @@ func (d *Decoder) Abort() {
 // state. It lets a low-level Decoder instance be reused after Abort or Finish
 // while preserving its configured Options.
 func (d *Decoder) SetSource(r io.Reader) error {
+	if d == nil {
+		return fmt.Errorf("%w: decoder must not be nil", ErrInvalidOption)
+	}
 	if r == nil {
 		return fmt.Errorf("%w: source reader must not be nil", ErrInvalidOption)
 	}
@@ -372,8 +422,10 @@ func (d *Decoder) clearPublicState() {
 	d.rawBufferedNext = 0
 	d.quantSource = nil
 	d.palette = nil
+	d.headerRead = false
 	d.internalDone = false
 	d.started = false
+	d.finished = false
 	d.outputPass = false
 	d.inputScan = 0
 	d.outputScan = 0
@@ -384,10 +436,74 @@ func (d *Decoder) clearPublicState() {
 }
 
 func (d *Decoder) ensureNotStarted(name string) error {
-	if d.started {
+	if d == nil {
+		return fmt.Errorf("%w: decoder must not be nil", ErrInvalidOption)
+	}
+	if d.started || d.finished {
 		return fmt.Errorf("%w: %s must be called before StartDecompress", ErrInvalidOption, name)
 	}
 	return nil
+}
+
+func rasterByteSize(r *Raster) int64 {
+	if r == nil {
+		return 0
+	}
+	return int64(len(r.Pix))
+}
+
+func rawComponentsByteSize(comps []RawComponent) int64 {
+	var sum int64
+	for _, c := range comps {
+		sum += int64(len(c.Pix))
+	}
+	return sum
+}
+
+func (d *Decoder) liveFacadeBytes() int64 {
+	if d == nil {
+		return 0
+	}
+	var sum int64
+	sum += rasterByteSize(d.scaled)
+	if d.quantSource != nil && d.quantSource != d.scaled {
+		sum += rasterByteSize(d.quantSource)
+	}
+	for _, row := range d.rawBufferedRows {
+		sum += rawComponentsByteSize(row)
+	}
+	sum += rawComponentsByteSize(d.rawBufferedAll)
+	return sum
+}
+
+func (d *Decoder) checkAdditionalMemory(add int64, purpose string) error {
+	if d == nil || d.opts.MaxMemoryBytes <= 0 || add <= 0 {
+		return nil
+	}
+	used := d.liveFacadeBytes()
+	if d.dec != nil {
+		used += d.dec.MemoryUsed()
+	}
+	if used > d.opts.MaxMemoryBytes || add > d.opts.MaxMemoryBytes-used {
+		return fmt.Errorf("%w: %s needs %d bytes (used %d, limit is %d)",
+			ErrMemoryLimit, purpose, add, used, d.opts.MaxMemoryBytes)
+	}
+	return nil
+}
+
+func (d *Decoder) checkAdditionalRasterMemory(width, height int, format PixelFormat, purpose string) error {
+	if d == nil || d.opts.MaxMemoryBytes <= 0 {
+		return nil
+	}
+	ch := format.Channels()
+	if width <= 0 || height <= 0 || ch <= 0 {
+		return nil
+	}
+	stride := int64(width) * int64(ch)
+	if int64(height) > math.MaxInt64/stride {
+		return fmt.Errorf("%w: %s dimensions %dx%d overflow memory limit %d", ErrMemoryLimit, purpose, width, height, d.opts.MaxMemoryBytes)
+	}
+	return d.checkAdditionalMemory(int64(height)*stride, purpose)
 }
 
 func (d *Decoder) syncHeaderFromDecoder() error {

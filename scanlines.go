@@ -6,10 +6,16 @@ import (
 
 // ReadScanlines reads decoded scanlines into caller-provided row buffers.
 func (d *Decoder) ReadScanlines(rows [][]byte) (int, error) {
+	if err := d.ensureEngine(); err != nil {
+		return 0, err
+	}
 	if d.opts.Context != nil {
 		if err := d.opts.Context.Err(); err != nil {
 			return 0, wrapDecodeError("read scanlines", err)
 		}
+	}
+	if !d.started || d.finished {
+		return 0, fmt.Errorf("%w: StartDecompress must be called before ReadScanlines", ErrInvalidOption)
 	}
 	if d.opts.RawDataOut {
 		return 0, fmt.Errorf("%w: raw data output requires ReadRawData", ErrInvalidOption)
@@ -58,7 +64,7 @@ func (d *Decoder) ReadScanlines(rows [][]byte) (int, error) {
 		if batchSize > maxCropBatch {
 			batchSize = maxCropBatch
 		}
-		if err := checkRasterMemoryBudget(d.opts.MaxMemoryBytes, d.dec.OutputWidth(), batchSize, cfg.PixelFormat, "crop scanline buffer"); err != nil {
+		if err := d.checkAdditionalRasterMemory(d.dec.OutputWidth(), batchSize, cfg.PixelFormat, "crop scanline buffer"); err != nil {
 			return 0, err
 		}
 		buf := make([]byte, batchSize*fullStride)
@@ -96,13 +102,16 @@ func (d *Decoder) ReadScanlines(rows [][]byte) (int, error) {
 
 // CropScanline restricts subsequent scanline output to a horizontal region.
 func (d *Decoder) CropScanline(xOffset, width int) (int, int, error) {
+	if err := d.ensureEngine(); err != nil {
+		return 0, 0, err
+	}
 	if d.opts.RawDataOut {
 		return 0, 0, fmt.Errorf("%w: raw data output does not support CropScanline", ErrInvalidOption)
 	}
 	if xOffset < 0 || width <= 0 {
 		return 0, 0, fmt.Errorf("%w: crop x offset must be non-negative and width must be positive", ErrInvalidOption)
 	}
-	if !d.started || d.output.Width == 0 || d.output.Height == 0 {
+	if !d.started || d.finished || d.output.Width == 0 || d.output.Height == 0 {
 		return 0, 0, fmt.Errorf("%w: crop requires StartDecompress", ErrInvalidOption)
 	}
 	if d.cropActive {
@@ -127,6 +136,17 @@ func (d *Decoder) CropScanline(xOffset, width int) (int, int, error) {
 
 // SkipScanlines skips output scanlines using libjpeg-style naming.
 func (d *Decoder) SkipScanlines(numLines int) (int, error) {
+	if err := d.ensureEngine(); err != nil {
+		return 0, err
+	}
+	if d.opts.Context != nil {
+		if err := d.opts.Context.Err(); err != nil {
+			return 0, wrapDecodeError("skip scanlines", err)
+		}
+	}
+	if !d.started || d.finished {
+		return 0, fmt.Errorf("%w: StartDecompress must be called before SkipScanlines", ErrInvalidOption)
+	}
 	if d.opts.RawDataOut {
 		return 0, fmt.Errorf("%w: raw data output requires ReadRawData", ErrInvalidOption)
 	}
@@ -160,10 +180,13 @@ func (d *Decoder) SkipScanlines(numLines int) (int, error) {
 // decoder-buffered raster or raw component output (intermediate partial
 // progressive passes are not reconstructed separately).
 func (d *Decoder) StartOutput(scanNumber int) (bool, error) {
+	if err := d.ensureEngine(); err != nil {
+		return false, err
+	}
 	if !d.opts.BufferedImage {
 		return false, fmt.Errorf("%w: StartOutput requires WithBufferedImage", ErrInvalidOption)
 	}
-	if !d.started || d.scaled == nil && d.rawBufferedRows == nil {
+	if !d.started || d.finished || (d.scaled == nil && d.rawBufferedRows == nil) {
 		return false, fmt.Errorf("%w: StartDecompress must be called before StartOutput", ErrInvalidOption)
 	}
 	if d.outputPass {
@@ -186,10 +209,13 @@ func (d *Decoder) StartOutput(scanNumber int) (bool, error) {
 // FinishOutput finishes the current buffered-image output pass. It mirrors
 // libjpeg's jpeg_finish_output at the facade level.
 func (d *Decoder) FinishOutput() (bool, error) {
+	if err := d.ensureEngine(); err != nil {
+		return false, err
+	}
 	if !d.opts.BufferedImage {
 		return false, fmt.Errorf("%w: FinishOutput requires WithBufferedImage", ErrInvalidOption)
 	}
-	if !d.outputPass {
+	if !d.outputPass || d.finished {
 		return false, fmt.Errorf("%w: StartOutput must be called before FinishOutput", ErrInvalidOption)
 	}
 	d.outputPass = false
@@ -198,6 +224,9 @@ func (d *Decoder) FinishOutput() (bool, error) {
 
 // OutputScanline returns the next output scanline index.
 func (d *Decoder) OutputScanline() int {
+	if d == nil {
+		return 0
+	}
 	if d.scaled != nil {
 		return d.scaledNextRow
 	}
@@ -208,35 +237,59 @@ func (d *Decoder) OutputScanline() int {
 		}
 		return scanline
 	}
+	if d.dec == nil {
+		return 0
+	}
 	return d.dec.OutputScanline()
 }
 
 // InputScanNumber returns the number of SOS markers seen by the input side.
 func (d *Decoder) InputScanNumber() int {
+	if d == nil {
+		return 0
+	}
 	if d.inputScan > 0 {
 		return d.inputScan
+	}
+	if d.dec == nil {
+		return 0
 	}
 	return d.dec.InputScanNumber()
 }
 
 // OutputScanNumber returns the nominal scan number being displayed.
 func (d *Decoder) OutputScanNumber() int {
+	if d == nil {
+		return 0
+	}
 	if d.outputScan > 0 {
 		return d.outputScan
+	}
+	if d.dec == nil {
+		return 0
 	}
 	return d.dec.OutputScanNumber()
 }
 
 // InputComplete reports whether the JPEG input has been fully consumed.
 func (d *Decoder) InputComplete() bool {
+	if d == nil {
+		return false
+	}
 	if d.inputComplete {
 		return true
+	}
+	if d.dec == nil {
+		return false
 	}
 	return d.dec.InputComplete()
 }
 
 // HasMultipleScans reports whether the JPEG header indicates multiple scans.
 func (d *Decoder) HasMultipleScans() bool {
+	if d == nil || d.dec == nil {
+		return false
+	}
 	return d.dec.HasMultipleScans()
 }
 
@@ -265,7 +318,7 @@ func (d *Decoder) readAndScaleStartedDecoder(base Config, width, height int) (*R
 	if base.PixelFormat == PixelFormatUnknown {
 		return nil, fmt.Errorf("%w: unsupported output pixel format %s", ErrUnsupported, base.PixelFormat)
 	}
-	if err := checkRasterMemoryBudget(d.opts.MaxMemoryBytes, base.Width, base.Height, base.PixelFormat, "buffered raster"); err != nil {
+	if err := d.checkAdditionalRasterMemory(base.Width, base.Height, base.PixelFormat, "buffered raster"); err != nil {
 		return nil, err
 	}
 	raster := NewRaster(base.Width, base.Height, base.PixelFormat)
@@ -273,6 +326,11 @@ func (d *Decoder) readAndScaleStartedDecoder(base Config, width, height int) (*R
 		return nil, fmt.Errorf("%w: raster dimensions %dx%d overflow", ErrMemoryLimit, base.Width, base.Height)
 	}
 	for y := 0; y < base.Height; y++ {
+		if d.opts.Context != nil {
+			if err := d.opts.Context.Err(); err != nil {
+				return nil, wrapDecodeError("read scanlines", err)
+			}
+		}
 		row := raster.Pix[y*raster.Stride : y*raster.Stride+raster.Stride]
 		n, err := d.dec.ReadScanlines([][]byte{row})
 		if err != nil {
@@ -287,11 +345,18 @@ func (d *Decoder) readAndScaleStartedDecoder(base Config, width, height int) (*R
 	}
 	d.internalDone = true
 	if width != base.Width || height != base.Height {
-		if err := checkRasterMemoryBudget(d.opts.MaxMemoryBytes, width, height, base.PixelFormat, "scaled raster"); err != nil {
-			return nil, err
+		// raster stays live while the scaled copy is allocated.
+		extra := rasterByteSize(raster)
+		if d.opts.MaxMemoryBytes > 0 {
+			ch := int64(base.PixelFormat.Channels())
+			if width > 0 && height > 0 && ch > 0 {
+				if err := d.checkAdditionalMemory(extra+int64(width)*int64(height)*ch, "scaled raster"); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
-	scaled, err := scaleRasterNearest(raster, width, height)
+	scaled, err := scaleRasterNearest(raster, width, height, d.opts.Context)
 	if err != nil {
 		return nil, err
 	}

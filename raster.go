@@ -1,6 +1,7 @@
 package djpeg
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -183,10 +184,24 @@ func (r *Raster) At(x, y int) color.Color {
 	if ch == 0 || r.Stride < 0 {
 		return color.RGBA{}
 	}
-	i := (y-r.Rect.Min.Y)*r.Stride + (x-r.Rect.Min.X)*ch
-	if i < 0 || i+ch > len(r.Pix) {
+	dy := int64(y) - int64(r.Rect.Min.Y)
+	dx := int64(x) - int64(r.Rect.Min.X)
+	if dy < 0 || dx < 0 {
 		return color.RGBA{}
 	}
+	if r.Stride > 0 && dy > math.MaxInt64/int64(r.Stride) {
+		return color.RGBA{}
+	}
+	rowOff := dy * int64(r.Stride)
+	colOff := dx * int64(ch)
+	if colOff > math.MaxInt64-rowOff {
+		return color.RGBA{}
+	}
+	off := rowOff + colOff
+	if off < 0 || int64(ch) > int64(len(r.Pix))-off {
+		return color.RGBA{}
+	}
+	i := int(off)
 	switch r.Format {
 	case PixelFormatIndexed8:
 		if len(r.Palette) == 0 {
@@ -228,10 +243,15 @@ func (r *Raster) RGBA() *image.RGBA {
 	width := r.Rect.Dx()
 	height := r.Rect.Dy()
 	ch := r.Format.Channels()
-	if width <= 0 || height <= 0 || ch == 0 || r.Stride < width*ch {
+	maxInt := int(^uint(0) >> 1)
+	if width <= 0 || height <= 0 || ch == 0 || width > maxInt/ch {
 		return out
 	}
-	if len(r.Pix) < (height-1)*r.Stride+width*ch {
+	rowBytes := width * ch
+	if r.Stride < rowBytes || len(r.Pix) < rowBytes {
+		return out
+	}
+	if height > 1 && height-1 > (len(r.Pix)-rowBytes)/r.Stride {
 		return out
 	}
 	switch r.Format {
@@ -362,21 +382,32 @@ func clampByte(v int) byte {
 	return byte(v)
 }
 
-func scaleRasterNearest(src *Raster, width, height int) (*Raster, error) {
+func scaleRasterNearest(src *Raster, width, height int, ctx context.Context) (*Raster, error) {
 	if src == nil {
 		return nil, nil
 	}
-	if width == src.Rect.Dx() && height == src.Rect.Dy() {
+	srcWidth := src.Rect.Dx()
+	srcHeight := src.Rect.Dy()
+	if width == srcWidth && height == srcHeight {
 		return src, nil
+	}
+	channels := src.Format.Channels()
+	if width <= 0 || height <= 0 || srcWidth <= 0 || srcHeight <= 0 || channels <= 0 {
+		return nil, ErrInvalidOption
+	}
+	if src.Stride < srcWidth*channels || len(src.Pix) < (srcHeight-1)*src.Stride+srcWidth*channels {
+		return nil, ErrInvalidOption
 	}
 	dst := NewRaster(width, height, src.Format)
 	if dst.Format == PixelFormatUnknown {
 		return nil, ErrInvalidOption
 	}
-	srcWidth := src.Rect.Dx()
-	srcHeight := src.Rect.Dy()
-	channels := src.Format.Channels()
 	for y := 0; y < height; y++ {
+		if ctx != nil && y&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, wrapDecodeError("scale raster", err)
+			}
+		}
 		srcY := int(int64(y) * int64(srcHeight) / int64(height))
 		srcRow := src.Pix[srcY*src.Stride : srcY*src.Stride+srcWidth*channels]
 		dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+width*channels]

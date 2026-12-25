@@ -3,6 +3,7 @@
 package marker
 
 import (
+	"context"
 	"errors"
 	"github.com/dh-kam/djpeg-go/internal/domain"
 	"io"
@@ -263,6 +264,8 @@ type Decompressor struct {
 	master *decompMaster
 	// Source reader
 	Src io.Reader
+	// Optional cancellation context checked during marker scanning.
+	ctx context.Context
 
 	// Optional pipeline callbacks installed by higher-level controllers.
 	scanlineReader ScanlineReader

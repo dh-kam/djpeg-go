@@ -98,15 +98,19 @@ func convertScanParameters(scan internaldecoder.ScanParameters) ScanParameters {
 
 func configFromHeader(width, height, inputComponents int, inputCS domain.ColorSpace) Config {
 	inputColorSpace := colorSpaceFromMarker(inputCS)
-	pixelFormat := PixelFormatRGB24
-	outputColorSpace := ColorSpaceRGB
-	if inputComponents == 1 || inputCS == domain.CSGrayScale {
+	pixelFormat := PixelFormatUnknown
+	outputColorSpace := ColorSpaceUnknown
+	switch {
+	case inputComponents == 1 || inputCS == domain.CSGrayScale:
 		pixelFormat = PixelFormatGray8
 		outputColorSpace = ColorSpaceGray
-	} else if inputCS == domain.CSBGRGB {
+	case inputComponents == 3 && inputCS == domain.CSBGRGB:
 		pixelFormat = PixelFormatRGB24
 		outputColorSpace = ColorSpaceBigGamutRGB
-	} else if inputComponents == 4 || inputCS == domain.CSCMYK || inputCS == domain.CSYCCK {
+	case inputComponents == 3:
+		pixelFormat = PixelFormatRGB24
+		outputColorSpace = ColorSpaceRGB
+	case inputComponents == 4 || inputCS == domain.CSCMYK || inputCS == domain.CSYCCK:
 		pixelFormat = PixelFormatCMYK32
 		outputColorSpace = ColorSpaceCMYK
 	}
@@ -125,19 +129,31 @@ func configFromHeader(width, height, inputComponents int, inputCS domain.ColorSp
 }
 
 func configFromOutput(dec engine) Config {
-	pixelFormat := PixelFormatRGB24
-	colorSpace := colorSpaceFromMarker(dec.OutColorSpace())
-	if dec.OutputComponents() == 1 || dec.OutColorSpace() == domain.CSGrayScale {
+	pixelFormat := PixelFormatUnknown
+	outCS := dec.OutColorSpace()
+	outComps := dec.OutputComponents()
+	colorSpace := colorSpaceFromMarker(outCS)
+	switch {
+	case outComps == 1 || outCS == domain.CSGrayScale:
 		pixelFormat = PixelFormatGray8
 		colorSpace = ColorSpaceGray
-	} else if dec.OutColorSpace() == domain.CSYCbCr {
+	case outCS == domain.CSYCbCr && (outComps == 3 || outComps == 0):
 		pixelFormat = PixelFormatYCbCr24
 		colorSpace = ColorSpaceYCbCr
-	} else if dec.OutColorSpace() == domain.CSBGYCC {
+	case outCS == domain.CSBGYCC && (outComps == 3 || outComps == 0):
 		pixelFormat = PixelFormatBigGamutYCbCr24
 		colorSpace = ColorSpaceBigGamutYCbCr
-	} else if dec.OutputComponents() == 4 || dec.OutColorSpace() == domain.CSCMYK || dec.OutColorSpace() == domain.CSYCCK {
-		if dec.OutColorSpace() == domain.CSYCCK {
+	case outCS == domain.CSBGRGB && (outComps == 3 || outComps == 0):
+		pixelFormat = PixelFormatRGB24
+		colorSpace = ColorSpaceBigGamutRGB
+	case outCS == domain.CSRGB && (outComps == 3 || outComps == 0):
+		pixelFormat = PixelFormatRGB24
+		colorSpace = ColorSpaceRGB
+	case outComps == 3 && outCS == domain.CSUnknown:
+		pixelFormat = PixelFormatRGB24
+		colorSpace = ColorSpaceRGB
+	case outComps == 4 || outCS == domain.CSCMYK || outCS == domain.CSYCCK:
+		if outCS == domain.CSYCCK {
 			pixelFormat = PixelFormatYCCK32
 			colorSpace = ColorSpaceYCCK
 		} else {

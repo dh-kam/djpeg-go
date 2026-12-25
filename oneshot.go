@@ -65,7 +65,45 @@ func DecodeRasterWithOptions(r io.Reader, opts *Options) (*Raster, error) {
 	if cfg.PixelFormat == PixelFormatUnknown {
 		return nil, fmt.Errorf("%w: unsupported output pixel format %s", ErrUnsupported, cfg.PixelFormat)
 	}
-	if err := checkRasterMemoryBudget(options.MaxMemoryBytes, cfg.Width, cfg.Height, cfg.PixelFormat, "output raster"); err != nil {
+
+	// Reuse the facade-owned buffered raster directly when available to avoid
+	// allocating a duplicate full-image copy under MaxMemoryBytes.
+	if dec.scaled != nil && !dec.cropActive {
+		if options.BufferedImage {
+			if ok, err := dec.StartOutput(dec.InputScanNumber()); err != nil {
+				return nil, err
+			} else if !ok {
+				return nil, fmt.Errorf("%w: buffered image output suspended", ErrInvalidOption)
+			}
+		}
+		for y := 0; y < cfg.Height; y++ {
+			if options.Context != nil {
+				if err := options.Context.Err(); err != nil {
+					return nil, wrapDecodeError("read scanlines", err)
+				}
+			}
+			dec.reportProgress(y, cfg.Height)
+		}
+		raster := dec.scaled
+		if cfg.PixelFormat == PixelFormatIndexed8 {
+			raster.Palette = dec.Palette()
+		}
+		dec.scaledNextRow = cfg.Height
+		if options.BufferedImage {
+			if ok, err := dec.FinishOutput(); err != nil {
+				return nil, err
+			} else if !ok {
+				return nil, fmt.Errorf("%w: buffered image output suspended", ErrInvalidOption)
+			}
+		}
+		if err := dec.Finish(); err != nil {
+			return nil, err
+		}
+		finished = true
+		return raster, nil
+	}
+
+	if err := dec.checkAdditionalRasterMemory(cfg.Width, cfg.Height, cfg.PixelFormat, "output raster"); err != nil {
 		return nil, err
 	}
 	raster := NewRaster(cfg.Width, cfg.Height, cfg.PixelFormat)

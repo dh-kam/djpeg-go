@@ -13,9 +13,11 @@ import (
 func (dec *Decoder) SetContext(ctx context.Context) {
 	if ctx == nil || ctx.Done() == nil {
 		dec.ctx = nil
+		dec.p.SetContext(nil)
 		return
 	}
 	dec.ctx = ctx
+	dec.p.SetContext(ctx)
 }
 
 func (dec *Decoder) SetIDCTMethod(method domain.IDCTMethod) {

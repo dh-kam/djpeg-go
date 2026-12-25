@@ -9,10 +9,24 @@ import (
 )
 
 const (
-	maxPPMMapPixels    = 16 << 20 // 16M pixels safety cap for -map PPM files
-	maxPPMCommentBytes = 1 << 20  // 1 MiB comment line cap
-	maxPPMHeaderDigits = 10       // max decimal digits for header integer
+	maxPPMMapPixels     = 16 << 20 // 16M pixels safety cap for -map PPM files
+	maxPPMCommentBytes  = 1 << 20  // 1 MiB comment line cap
+	maxPPMHeaderSkipped = 4 << 20  // 4 MiB cumulative whitespace/comment cap
+	maxPPMHeaderDigits  = 10       // max decimal digits for header integer
 )
+
+type ppmStream struct {
+	br      *bufio.Reader
+	skipped int
+}
+
+func (p *ppmStream) skipByte() error {
+	p.skipped++
+	if p.skipped > maxPPMHeaderSkipped {
+		return fmt.Errorf("PPM header/comments exceed maximum skipped length")
+	}
+	return nil
+}
 
 // ReadColorMap reads a color map from an external file (GIF or PPM format).
 // This is used by the "-map" option to specify a target palette for
@@ -99,15 +113,16 @@ func readPPMColormap(br *bufio.Reader) (*Colormap, error) {
 		return nil, fmt.Errorf("unsupported PPM format P%c", fmtChar)
 	}
 
-	w, err := readPBMInteger(br)
+	ps := &ppmStream{br: br}
+	w, err := ps.readPBMInteger()
 	if err != nil {
 		return nil, err
 	}
-	h, err := readPBMInteger(br)
+	h, err := ps.readPBMInteger()
 	if err != nil {
 		return nil, err
 	}
-	maxval, err := readPBMInteger(br)
+	maxval, err := ps.readPBMInteger()
 	if err != nil {
 		return nil, err
 	}
@@ -129,19 +144,19 @@ func readPPMColormap(br *bufio.Reader) (*Colormap, error) {
 
 	switch fmtChar {
 	case '3': // text PPM
-		if err := skipPBMWhitespaceAndComments(br); err != nil {
+		if err := ps.skipPBMWhitespaceAndComments(); err != nil {
 			return nil, err
 		}
 		for i := 0; i < totalPixels; i++ {
-			r, err := readPBMInteger(br)
+			r, err := ps.readPBMInteger()
 			if err != nil || r < 0 || r > 255 {
 				return nil, fmt.Errorf("invalid PPM text data")
 			}
-			g, err := readPBMInteger(br)
+			g, err := ps.readPBMInteger()
 			if err != nil || g < 0 || g > 255 {
 				return nil, fmt.Errorf("invalid PPM text data")
 			}
-			b, err := readPBMInteger(br)
+			b, err := ps.readPBMInteger()
 			if err != nil || b < 0 || b > 255 {
 				return nil, fmt.Errorf("invalid PPM text data")
 			}
@@ -194,9 +209,12 @@ func readPPMColormap(br *bufio.Reader) (*Colormap, error) {
 	}, nil
 }
 
-func skipPPMComment(br *bufio.Reader) error {
+func (p *ppmStream) skipPPMComment() error {
 	for n := 0; n < maxPPMCommentBytes; n++ {
-		b, err := br.ReadByte()
+		if err := p.skipByte(); err != nil {
+			return err
+		}
+		b, err := p.br.ReadByte()
 		if err != nil {
 			if err == io.EOF {
 				return nil
@@ -212,24 +230,27 @@ func skipPPMComment(br *bufio.Reader) error {
 
 // readPBMInteger reads an unsigned decimal integer from a PBM/PPM stream,
 // skipping comments and whitespace.
-func readPBMInteger(br *bufio.Reader) (int, error) {
+func (p *ppmStream) readPBMInteger() (int, error) {
 	// Skip whitespace and comments
 	for {
-		b, err := br.ReadByte()
+		b, err := p.br.ReadByte()
 		if err != nil {
 			return 0, err
 		}
 		if b == '#' {
-			if err := skipPPMComment(br); err != nil {
+			if err := p.skipPPMComment(); err != nil {
 				return 0, err
 			}
 			continue
 		}
 		if b >= '0' && b <= '9' {
-			_ = br.UnreadByte()
+			_ = p.br.UnreadByte()
 			break
 		}
 		if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+			if err := p.skipByte(); err != nil {
+				return 0, err
+			}
 			continue
 		}
 		return 0, fmt.Errorf("unexpected character %q in PPM header", b)
@@ -238,9 +259,12 @@ func readPBMInteger(br *bufio.Reader) (int, error) {
 	// Read digits (bounded)
 	var digits strings.Builder
 	for {
-		b, err := br.ReadByte()
+		b, err := p.br.ReadByte()
 		if err != nil {
-			break
+			if err == io.EOF {
+				break
+			}
+			return 0, err
 		}
 		if b >= '0' && b <= '9' {
 			if digits.Len() >= maxPPMHeaderDigits {
@@ -248,7 +272,7 @@ func readPBMInteger(br *bufio.Reader) (int, error) {
 			}
 			digits.WriteByte(b)
 		} else {
-			_ = br.UnreadByte()
+			_ = p.br.UnreadByte()
 			break
 		}
 	}
@@ -259,21 +283,24 @@ func readPBMInteger(br *bufio.Reader) (int, error) {
 	return strconv.Atoi(digits.String())
 }
 
-func skipPBMWhitespaceAndComments(br *bufio.Reader) error {
+func (p *ppmStream) skipPBMWhitespaceAndComments() error {
 	for {
-		b, err := br.ReadByte()
+		b, err := p.br.ReadByte()
 		if err != nil {
 			return err
 		}
 		if b == '#' {
-			if err := skipPPMComment(br); err != nil {
+			if err := p.skipPPMComment(); err != nil {
 				return err
 			}
 			continue
 		}
 		if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+			if err := p.skipByte(); err != nil {
+				return err
+			}
 			continue
 		}
-		return br.UnreadByte()
+		return p.br.UnreadByte()
 	}
 }

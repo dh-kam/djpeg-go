@@ -53,6 +53,7 @@ type Options struct {
 	BlockSmoothing    BlockSmoothingMode
 	ProgressMonitor   ProgressMonitor
 	Context           context.Context
+	fastDefaultColors bool
 }
 
 // SavedMarkerOption configures marker data retention during ReadHeader.
@@ -226,9 +227,7 @@ func WithFast() Option {
 		opts.Upsampling = UpsamplingNearest
 		opts.QuantizationMode = QuantizationOnePass
 		opts.DitherMode = DitherOrdered
-		if !opts.QuantizeColors {
-			opts.DesiredNumColors = 216
-		}
+		opts.fastDefaultColors = true
 	}
 }
 

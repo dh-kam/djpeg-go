@@ -10,6 +10,7 @@ import (
 const (
 	markerRST0         = 0xD0
 	markerRST7         = 0xD7
+	maxInitScanHint    = 64 << 10
 	maxPooledScanBytes = 2 << 20
 )
 
@@ -49,8 +50,8 @@ func (dec *Decoder) readScanData() error {
 
 	initCap := 4096
 	if hint := dec.p.SourceLenHint(); hint > initCap {
-		if hint > maxPooledScanBytes {
-			initCap = maxPooledScanBytes
+		if hint > maxInitScanHint {
+			initCap = maxInitScanHint
 		} else {
 			initCap = hint
 		}

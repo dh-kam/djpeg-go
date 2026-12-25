@@ -7,8 +7,10 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime/pprof"
 	"strconv"
+	"strings"
 
 	djpeg "github.com/dh-kam/djpeg-go"
 	"github.com/dh-kam/djpeg-go/internal/output"
@@ -34,6 +36,7 @@ type Options struct {
 	Fast             bool
 	NoSmooth         bool
 	OnePass          bool
+	OnePassSet       bool
 	DctMethod        string
 	DitherMode       string
 	MapFile          string
@@ -81,37 +84,129 @@ func (f *formatFlagValue) Set(s string) error {
 	*f.flag = v
 	if v {
 		*f.target = f.format
+	} else if *f.target == f.format {
+		*f.target = output.FormatPPM
 	}
 	return nil
 }
 
 func (f *formatFlagValue) Type() string { return "bool" }
 
-// lazyOutFile defers os.Create until the first output byte is written so failed
-// option validation or invalid JPEG inputs do not create or truncate OutFile.
+// lazyOutFile defers file creation until the first output byte is written and,
+// for regular/new files, stages output into a same-directory temp file that is
+// atomically renamed into place only on Commit. On Abort (any decode or flush
+// error), the temp file is removed and any pre-existing OutFile stays intact.
 type lazyOutFile struct {
-	path string
-	file *os.File
+	path         string
+	file         *os.File
+	tmpPath      string
+	existingPerm os.FileMode
+	hasExisting  bool
 }
 
 func (l *lazyOutFile) Write(p []byte) (int, error) {
 	if l.file == nil {
-		f, err := os.Create(l.path)
-		if err != nil {
-			return 0, fmt.Errorf("can't open %s: %w", l.path, err)
+		if err := l.open(); err != nil {
+			return 0, err
 		}
-		l.file = f
 	}
 	return l.file.Write(p)
 }
 
-func (l *lazyOutFile) Close() error {
+func (l *lazyOutFile) open() error {
+	if st, err := os.Stat(l.path); err == nil {
+		if !st.Mode().IsRegular() {
+			// Special file such as /dev/null, FIFO, or character device: open directly.
+			f, err := os.OpenFile(l.path, os.O_WRONLY, 0)
+			if err != nil {
+				return fmt.Errorf("can't open %s: %w", l.path, err)
+			}
+			l.file = f
+			return nil
+		}
+		l.existingPerm = st.Mode().Perm()
+		l.hasExisting = true
+	}
+	dir := filepath.Dir(l.path)
+	tmp, err := os.CreateTemp(dir, ".djpeg-tmp-*")
+	if err != nil {
+		return fmt.Errorf("can't open %s: %w", l.path, err)
+	}
+	l.file = tmp
+	l.tmpPath = tmp.Name()
+	return nil
+}
+
+func (l *lazyOutFile) Commit() error {
 	if l.file == nil {
 		return nil
 	}
-	err := l.file.Close()
+	f := l.file
 	l.file = nil
-	return err
+	if err := f.Close(); err != nil {
+		if l.tmpPath != "" {
+			_ = os.Remove(l.tmpPath)
+			l.tmpPath = ""
+		}
+		return err
+	}
+	if l.tmpPath != "" {
+		tmp := l.tmpPath
+		l.tmpPath = ""
+		perm := os.FileMode(0o644)
+		if l.hasExisting {
+			perm = l.existingPerm
+		}
+		_ = os.Chmod(tmp, perm)
+		if err := os.Rename(tmp, l.path); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+	}
+	return nil
+}
+
+func (l *lazyOutFile) Abort() {
+	if l.file != nil {
+		_ = l.file.Close()
+		l.file = nil
+	}
+	if l.tmpPath != "" {
+		_ = os.Remove(l.tmpPath)
+		l.tmpPath = ""
+	}
+}
+
+func sameTargetPath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if aInfo, err := os.Stat(a); err == nil {
+		if bInfo, err := os.Stat(b); err == nil {
+			return os.SameFile(aInfo, bInfo)
+		}
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA == nil && errB == nil && absA == absB {
+		return true
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func fileMatchesPath(f *os.File, target string) bool {
+	if f == nil || target == "" {
+		return false
+	}
+	inInfo, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	outInfo, err := os.Stat(target)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(inInfo, outInfo)
 }
 
 // VersionString returns the CLI version shown by --version.
@@ -142,6 +237,7 @@ func NewRootCommand() *cobra.Command {
 			if opts.Format == "" {
 				opts.Format = output.FormatPPM
 			}
+			opts.OnePassSet = cmd.Flags().Changed("onepass")
 			if len(args) > 1 {
 				_ = cmd.Usage()
 				return fmt.Errorf("only one input file allowed")
@@ -152,17 +248,20 @@ func NewRootCommand() *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			stopProfile, err := startCPUProfile(opts.CPUProfile)
-			if err != nil {
+			opts.Stderr = cmd.ErrOrStderr()
+
+			// Validate CLI options before opening output/profile files.
+			if err := validateUnsupportedOptions(opts); err != nil {
 				return err
 			}
-			defer stopProfile()
-
-			opts.Stderr = cmd.ErrOrStderr()
+			if _, _, err := decoderOptions(opts); err != nil {
+				return err
+			}
 
 			// Open input file or stdin
 			var input io.Reader
 			var inputFile *os.File
+			var statFile *os.File
 			if opts.InputFile != "" {
 				f, err := os.Open(opts.InputFile)
 				if err != nil {
@@ -170,27 +269,45 @@ func NewRootCommand() *cobra.Command {
 				}
 				input = f
 				inputFile = f
+				statFile = f
 				defer inputFile.Close()
 			} else {
 				input = cmd.InOrStdin()
-			}
-
-			// Refuse to overwrite the input file in place.
-			if inputFile != nil && opts.OutFile != "" {
-				if inInfo, err := inputFile.Stat(); err == nil {
-					if outInfo, err := os.Stat(opts.OutFile); err == nil && os.SameFile(inInfo, outInfo) {
-						return fmt.Errorf("%w: output file %s must not be the same as input file %s", djpeg.ErrInvalidOption, opts.OutFile, opts.InputFile)
-					}
+				if f, ok := input.(*os.File); ok {
+					statFile = f
 				}
 			}
 
-			// Open output lazily for files so errors never truncate existing files.
+			// Refuse to overwrite the input file (including redirected stdin) in place.
+			if fileMatchesPath(statFile, opts.OutFile) {
+				inName := opts.InputFile
+				if inName == "" {
+					inName = "stdin"
+				}
+				return fmt.Errorf("%w: output file %s must not be the same as input file %s", djpeg.ErrInvalidOption, opts.OutFile, inName)
+			}
+			if opts.CPUProfile != "" {
+				if fileMatchesPath(statFile, opts.CPUProfile) {
+					return fmt.Errorf("%w: cpuprofile %s must not be the same as input file", djpeg.ErrInvalidOption, opts.CPUProfile)
+				}
+				if sameTargetPath(opts.OutFile, opts.CPUProfile) {
+					return fmt.Errorf("%w: cpuprofile %s must not be the same as output file %s", djpeg.ErrInvalidOption, opts.CPUProfile, opts.OutFile)
+				}
+			}
+
+			stopProfile, err := startCPUProfile(opts.CPUProfile)
+			if err != nil {
+				return err
+			}
+			defer stopProfile()
+
+			// Stage file output atomically so streaming decode errors never
+			// truncate or destroy an existing OutFile.
 			var outWriter io.Writer
-			var outCloser io.Closer
+			var lazyOut *lazyOutFile
 			if opts.OutFile != "" {
-				lf := &lazyOutFile{path: opts.OutFile}
-				outWriter = lf
-				outCloser = lf
+				lazyOut = &lazyOutFile{path: opts.OutFile}
+				outWriter = lazyOut
 			} else {
 				outWriter = cmd.OutOrStdout()
 			}
@@ -198,19 +315,19 @@ func NewRootCommand() *cobra.Command {
 			// Buffer output for performance
 			bufOut := bufio.NewWriter(outWriter)
 			if err := Decompress(input, bufOut, opts); err != nil {
-				if outCloser != nil {
-					_ = outCloser.Close()
+				if lazyOut != nil {
+					lazyOut.Abort()
 				}
 				return err
 			}
 			if err := bufOut.Flush(); err != nil {
-				if outCloser != nil {
-					_ = outCloser.Close()
+				if lazyOut != nil {
+					lazyOut.Abort()
 				}
 				return fmt.Errorf("flushing output: %w", err)
 			}
-			if outCloser != nil {
-				if err := outCloser.Close(); err != nil {
+			if lazyOut != nil {
+				if err := lazyOut.Commit(); err != nil {
 					return fmt.Errorf("closing output %s: %w", opts.OutFile, err)
 				}
 			}
@@ -400,6 +517,9 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 	if outputWidth <= 0 || outputHeight <= 0 || outputComponents <= 0 {
 		return fmt.Errorf("%w: invalid decoded dimensions %dx%dx%d", djpeg.ErrInvalidJPEG, outputWidth, outputHeight, outputComponents)
 	}
+	if err := checkFormatDimensions(format, outputWidth, outputHeight); err != nil {
+		return err
+	}
 	if int64(outputWidth) > math.MaxInt64/int64(outputComponents) {
 		return fmt.Errorf("%w: output row stride overflow", djpeg.ErrMemoryLimit)
 	}
@@ -407,8 +527,9 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 
 	if info.QuantizeColors {
 		if maxMemBytes > 0 {
-			if int64(outputHeight) > math.MaxInt64/int64(rowStride) || int64(outputHeight)*int64(rowStride) > maxMemBytes {
-				return fmt.Errorf("%w: quantized output buffer exceeds maxmemory %d", djpeg.ErrMemoryLimit, maxMemBytes)
+			est, ok := estimateQuantizedCLIMemory(outputWidth, outputHeight, outputComponents, format, quantizeOptions)
+			if !ok || est > maxMemBytes {
+				return fmt.Errorf("%w: quantized output needs ~%d bytes, limit is %d", djpeg.ErrMemoryLimit, est, maxMemBytes)
 			}
 		}
 		rows, err := readDecodedRows(dec, outputHeight, rowStride)
@@ -422,6 +543,7 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 		if err != nil {
 			return fmt.Errorf("%w: quantizing output: %v", djpeg.ErrInvalidOption, err)
 		}
+		rows = nil // release decoded rows before writer allocates buffered frame
 		info.Colormap = qmap
 		info.DesiredColors = qmap.NumColors
 
@@ -441,13 +563,9 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 
 	// For buffered output writers (BMP, OS/2, GIF, RLE), enforce maxmemory before allocating full frame.
 	if maxMemBytes > 0 && formatBuffersFullFrame(format) {
-		bytesPerPx := int64(3)
-		if colorSpace == output.ColorSpaceGrayscale {
-			bytesPerPx = 1
-		}
-		est := int64(outputHeight) * int64(outputWidth) * bytesPerPx
-		if est > maxMemBytes {
-			return fmt.Errorf("%w: %s output buffer needs %d bytes, limit is %d", djpeg.ErrMemoryLimit, format, est, maxMemBytes)
+		est, ok := estimateBufferedWriterMemory(outputWidth, outputHeight, colorSpace, format, false)
+		if !ok || est > maxMemBytes {
+			return fmt.Errorf("%w: %s output buffer needs ~%d bytes, limit is %d", djpeg.ErrMemoryLimit, format, est, maxMemBytes)
 		}
 	}
 
@@ -492,6 +610,109 @@ func formatBuffersFullFrame(format output.Format) bool {
 	}
 }
 
+func checkFormatDimensions(format output.Format, width, height int) error {
+	switch format {
+	case output.FormatBMPOS2, output.FormatGIF, output.FormatGIF0, output.FormatTarga:
+		if width > 65535 || height > 65535 {
+			return fmt.Errorf("%w: %s dimensions %dx%d exceed 65535", djpeg.ErrUnsupported, format, width, height)
+		}
+	case output.FormatRLE:
+		if width > 32767 || height > 32767 {
+			return fmt.Errorf("%w: rle dimensions %dx%d exceed 32767", djpeg.ErrUnsupported, width, height)
+		}
+	}
+	return nil
+}
+
+// perRowAllocBytes models the real heap cost of a separately allocated []byte
+// row plus its 24-byte slice header in a [][]byte table.
+func perRowAllocBytes(rowLen int64) int64 {
+	if rowLen < 8 {
+		rowLen = 8
+	}
+	return rowLen + 24
+}
+
+func estimateBufferedWriterMemory(width, height int, colorSpace output.ColorSpace, format output.Format, indexed bool) (int64, bool) {
+	if width <= 0 || height <= 0 {
+		return 0, true
+	}
+	w64, h64 := int64(width), int64(height)
+	bytesPerPx := int64(3)
+	if indexed || colorSpace == output.ColorSpaceGrayscale {
+		bytesPerPx = 1
+	}
+	if w64 > math.MaxInt64/bytesPerPx {
+		return 0, false
+	}
+	rowBytes := w64 * bytesPerPx
+	if format == output.FormatBMP || format == output.FormatBMPOS2 {
+		if rowBytes > math.MaxInt64-3 {
+			return 0, false
+		}
+		rowBytes = (rowBytes + 3) &^ 3
+	}
+	rowCost := perRowAllocBytes(rowBytes)
+	if h64 > math.MaxInt64/rowCost {
+		return 0, false
+	}
+	return h64 * rowCost, true
+}
+
+func estimateQuantizedCLIMemory(width, height, components int, format output.Format, qopts output.QuantizeOptions) (int64, bool) {
+	if width <= 0 || height <= 0 || components <= 0 {
+		return 0, true
+	}
+	w64, h64, ch := int64(width), int64(height), int64(components)
+	if w64 > math.MaxInt64/ch {
+		return 0, false
+	}
+	srcRowCost := perRowAllocBytes(w64 * ch)
+	idxRowCost := perRowAllocBytes(w64)
+	if h64 > math.MaxInt64/(srcRowCost+idxRowCost) {
+		return 0, false
+	}
+	rowsBytes := h64 * srcRowCost
+	indexBytes := h64 * idxRowCost
+
+	var extra int64
+	dither := qopts.Dither
+	if dither == output.DitherDefault {
+		dither = output.DitherFS
+	}
+	if dither == output.DitherFS {
+		if w64+2 > math.MaxInt64/(ch*16) {
+			return 0, false
+		}
+		extra += 2 * (w64 + 2) * ch * 8
+	}
+	if qopts.Colormap == nil && !qopts.OnePass && ch >= 3 {
+		pixels := w64 * h64
+		if w64 > math.MaxInt64/h64 || pixels > 32768 {
+			pixels = 32768
+		}
+		extra += pixels * 64
+	}
+	phase1 := rowsBytes + indexBytes
+	if extra > math.MaxInt64-phase1 {
+		return 0, false
+	}
+	phase1 += extra
+
+	phase2 := indexBytes
+	if formatBuffersFullFrame(format) {
+		writerBytes, ok := estimateBufferedWriterMemory(width, height, output.ColorSpaceGrayscale, format, true)
+		if !ok || writerBytes > math.MaxInt64-phase2 {
+			return 0, false
+		}
+		phase2 += writerBytes
+	}
+	if phase2 > phase1 {
+		return phase2, true
+	}
+	return phase1, true
+}
+
 func prepareQuantization(opts *Options, format output.Format, info *output.ImageInfo, colormap *output.Colormap) (output.QuantizeOptions, error) {
 	dither, err := output.ParseDitherMode(opts.DitherMode)
 	if err != nil {
@@ -525,11 +746,16 @@ func prepareQuantization(opts *Options, format output.Format, info *output.Image
 		}
 	}
 
+	onePass := opts.OnePass
+	if !opts.OnePassSet && opts.Fast {
+		onePass = true
+	}
+
 	return output.QuantizeOptions{
 		DesiredColors: desiredColors,
 		Colormap:      colormap,
 		Dither:        dither,
-		OnePass:       opts.OnePass || opts.Fast,
+		OnePass:       onePass,
 	}, nil
 }
 
@@ -579,11 +805,22 @@ func validateUnsupportedOptions(opts *Options) error {
 			return fmt.Errorf("%w: --output-colorspace conflicts with --rgb", djpeg.ErrInvalidOption)
 		}
 	}
+	if opts.DitherMode != "" {
+		if _, err := output.ParseDitherMode(opts.DitherMode); err != nil {
+			return fmt.Errorf("%w: %v", djpeg.ErrInvalidOption, err)
+		}
+	}
+	if opts.TurboFancy {
+		compat := strings.ToLower(strings.TrimSpace(opts.Compatibility))
+		if compat != "" && compat != "default" {
+			return fmt.Errorf("%w: --turbo-fancy cannot be combined with --compatibility %q", djpeg.ErrInvalidOption, opts.Compatibility)
+		}
+	}
 	switch {
 	case opts.Grayscale && opts.ForceRGB:
 		return fmt.Errorf("%w: --grayscale and --rgb cannot be used together", djpeg.ErrInvalidOption)
-	case opts.NumColors < 0:
-		return fmt.Errorf("%w: --colors must be non-negative", djpeg.ErrInvalidOption)
+	case opts.NumColors < 0 || opts.NumColors == 1 || opts.NumColors > 256:
+		return fmt.Errorf("%w: --colors must be 0 or 2..256, got %d", djpeg.ErrInvalidOption, opts.NumColors)
 	default:
 		return nil
 	}

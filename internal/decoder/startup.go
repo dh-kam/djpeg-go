@@ -10,7 +10,14 @@ func (dec *Decoder) ConsumeInput() (int, error) {
 	if err := dec.checkContext(); err != nil {
 		return parserSuspended, err
 	}
-	return dec.p.ConsumeInput()
+	retcode, err := dec.p.ConsumeInput()
+	if err == nil && retcode == parserReachedSOS && !dec.headerParsed {
+		dec.recordHeaderDefaults()
+		dec.applyInputColorSpaceOverride()
+		dec.applyOutputColorSpaceOverride()
+		dec.applyColorTransformOverride()
+	}
+	return retcode, err
 }
 
 func (dec *Decoder) recordHeaderDefaults() {

@@ -8,51 +8,21 @@ import "github.com/dh-kam/djpeg-go/internal/domain"
 const (
 	islowConstBits = 13
 	islowPass1Bits = 2
-)
-
-var (
-	// ONE is 1.0 in fixed-point (1 << CONST_BITS).
-	islowOne = 1 << islowConstBits
 
 	// Pre-calculated constants for CONST_BITS = 13.
 	// Formula: FIX(x) = int(x * 8192 + 0.5)
-
-	fix0_275899379 int32 = 2260  // FIX(0.275899379)
-	fix0_298631336 int32 = 2446  // FIX(0.298631336)
-	fix0_344136286 int32 = 2818  // FIX(0.344136286)
-	fix0_390180644 int32 = 3196  // FIX(0.390180644)
-	fix0_410524528 int32 = 3363  // FIX(0.410524528)
-	fix0_509795579 int32 = 4176  // FIX(0.509795579)
-	fix0_541196100 int32 = 4433  // FIX(0.541196100)
-	fix0_601344887 int32 = 4926  // FIX(0.601344887)
-	fix0_666655658 int32 = 5461  // FIX(0.666655658)
-	fix0_714136286 int32 = 5850  // FIX(0.714136286)
-	fix0_765366865 int32 = 6270  // FIX(0.765366865)
-	fix0_766367282 int32 = 6278  // FIX(0.766367282)
-	fix0_897167586 int32 = 7349  // FIX(0.897167586)
-	fix0_899976223 int32 = 7373  // FIX(0.899976223)
-	fix1_065388962 int32 = 8728  // FIX(1.065388962)
-	fix1_093201867 int32 = 8956  // FIX(1.093201867)
-	fix1_125726048 int32 = 9222  // FIX(1.125726048)
-	fix1_175875602 int32 = 9633  // FIX(1.175875602)
-	fix1_247225013 int32 = 10217 // FIX(1.247225013)
-	fix1_306562965 int32 = 10703 // FIX(1.306562965)
-	fix1_353318001 int32 = 11086 // FIX(1.353318001)
-	fix1_387039845 int32 = 11363 // FIX(1.387039845)
-	fix1_407403738 int32 = 11530 // FIX(1.407403738)
-	fix1_501321110 int32 = 12299 // FIX(1.501321110)
-	fix1_835730603 int32 = 15038 // FIX(1.835730603)
-	fix1_847759065 int32 = 15137 // FIX(1.847759065)
-	fix1_961570560 int32 = 16069 // FIX(1.961570560)
-	fix1_971951411 int32 = 16154 // FIX(1.971951411)
-	fix2_053119869 int32 = 16819 // FIX(2.053119869)
-	fix2_286341144 int32 = 18730 // FIX(2.286341144)
-	fix2_562915447 int32 = 20995 // FIX(2.562915447)
-	fix3_072711026 int32 = 25172 // FIX(3.072711026)
-	fix3_141271809 int32 = 25733 // FIX(3.141271809)
-
-	fix0_138617169 int32 = 1136 // FIX(0.138617169)
-	fix0_071888074 int32 = 589  // FIX(0.071888074)
+	fix0_298631336 int64 = 2446  // FIX(0.298631336)
+	fix0_390180644 int64 = 3196  // FIX(0.390180644)
+	fix0_541196100 int64 = 4433  // FIX(0.541196100)
+	fix0_765366865 int64 = 6270  // FIX(0.765366865)
+	fix0_899976223 int64 = 7373  // FIX(0.899976223)
+	fix1_175875602 int64 = 9633  // FIX(1.175875602)
+	fix1_501321110 int64 = 12299 // FIX(1.501321110)
+	fix1_847759065 int64 = 15137 // FIX(1.847759065)
+	fix1_961570560 int64 = 16069 // FIX(1.961570560)
+	fix2_053119869 int64 = 16819 // FIX(2.053119869)
+	fix2_562915447 int64 = 20995 // FIX(2.562915447)
+	fix3_072711026 int64 = 25172 // FIX(3.072711026)
 )
 
 // rangeLimitGet clamps val into [0, RangeMask] and maps it through the
@@ -80,9 +50,9 @@ func rangeLimitGet64(rl *RangeLimitTable, val int64) domain.JSAMPLE {
 }
 
 // rangeLimitFloat clamps a floating-point range-limit index safely before
-// converting to an integer table index.
+// converting to an integer table index. NaN maps to 0 on all architectures.
 func rangeLimitFloat(rl *RangeLimitTable, val float64) domain.JSAMPLE {
-	if val < 0 {
+	if !(val >= 0) {
 		return 0
 	}
 	if val > domain.RangeMask {
@@ -96,6 +66,10 @@ func rangeLimitFloat(rl *RangeLimitTable, val float64) domain.JSAMPLE {
 func IDCTISlowImpl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable,
 	outputBuf []domain.BlockRow, outputCol int, rangeLimit *RangeLimitTable) {
 
+	if len(coefBlock) < domain.DCTSize2 || quantptr == nil || rangeLimit == nil ||
+		len(outputBuf) < domain.DCTSize || outputCol < 0 {
+		return
+	}
 	_ = coefBlock[domain.DCTSize2-1]
 	_ = outputBuf[domain.DCTSize-1]
 
@@ -180,6 +154,9 @@ func IDCTISlowImpl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable,
 
 	// Pass 2: process rows from work array, store into output array.
 	for ctr := 0; ctr < domain.DCTSize; ctr++ {
+		if outputCol > len(outputBuf[ctr])-domain.DCTSize {
+			return
+		}
 		outptr := outputBuf[ctr][outputCol:]
 		_ = outptr[7]
 		wsptr := ctr * domain.DCTSize

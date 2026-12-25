@@ -1,13 +1,16 @@
 package portable
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"strconv"
 
 	djpeg "github.com/dh-kam/djpeg-go"
 )
+
+func isPNMWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+}
 
 // ParsePNM decodes a binary (P5 or P6) 8-bit PGM/PPM stream.
 func ParsePNM(data []byte) (*djpeg.Raster, error) {
@@ -41,8 +44,13 @@ func ParsePNM(data []byte) (*djpeg.Raster, error) {
 	if maxval != 255 {
 		return nil, fmt.Errorf("portable: unsupported PNM maxval %d", maxval)
 	}
+	// Skip any inline # comment attached immediately to maxval before the single
+	// whitespace byte that separates the header from binary pixel samples.
+	for br.pos < len(br.data) && br.data[br.pos] == '#' {
+		br.skipComment()
+	}
 	// Exactly one whitespace byte separates the header from the samples.
-	if br.pos >= len(br.data) {
+	if br.pos >= len(br.data) || !isPNMWhitespace(br.data[br.pos]) {
 		return nil, errors.New("portable: truncated PNM header")
 	}
 	br.pos++
@@ -55,6 +63,9 @@ func ParsePNM(data []byte) (*djpeg.Raster, error) {
 		return nil, fmt.Errorf("portable: truncated PNM pixel data: have %d bytes, need %d", len(data)-br.pos, need)
 	}
 	out := djpeg.NewRaster(w, h, format)
+	if out == nil || out.Format == djpeg.PixelFormatUnknown {
+		return nil, errors.New("portable: PNM dimensions too large")
+	}
 	copy(out.Pix, data[br.pos:br.pos+need])
 	return out, nil
 }
@@ -64,20 +75,27 @@ type pnmReader struct {
 	pos  int
 }
 
+func (r *pnmReader) skipComment() {
+	for r.pos < len(r.data) && r.data[r.pos] != '\n' && r.data[r.pos] != '\r' {
+		r.pos++
+	}
+}
+
 // token returns the next whitespace separated header token, skipping # comments.
 func (r *pnmReader) token() (string, error) {
 	for r.pos < len(r.data) {
 		c := r.data[r.pos]
 		switch {
 		case c == '#':
-			for r.pos < len(r.data) && r.data[r.pos] != '\n' {
+			r.skipComment()
+			if r.pos < len(r.data) {
 				r.pos++
 			}
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+		case isPNMWhitespace(c):
 			r.pos++
 		default:
 			start := r.pos
-			for r.pos < len(r.data) && !bytes.ContainsRune([]byte(" \t\r\n"), rune(r.data[r.pos])) {
+			for r.pos < len(r.data) && !isPNMWhitespace(r.data[r.pos]) && r.data[r.pos] != '#' {
 				r.pos++
 			}
 			return string(r.data[start:r.pos]), nil
@@ -101,6 +119,9 @@ func RawRasterFromBytes(data []byte, w, h int, format djpeg.PixelFormat) (*djpeg
 		return nil, fmt.Errorf("portable: truncated raw %s data: have %d bytes, need %d", format, len(data), need)
 	}
 	out := djpeg.NewRaster(w, h, format)
+	if out == nil || out.Format == djpeg.PixelFormatUnknown {
+		return nil, fmt.Errorf("portable: raw %s dimensions %dx%d overflow", format, w, h)
+	}
 	copy(out.Pix, data[:need])
 	return out, nil
 }

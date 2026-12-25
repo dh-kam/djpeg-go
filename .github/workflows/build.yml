@@ -9,18 +9,19 @@ permissions:
 
 concurrency:
   group: build-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build:
     name: Go build and test
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
@@ -30,7 +31,7 @@ jobs:
 
       - name: Format check
         run: |
-          unformatted="$(gofmt -l $(git ls-files '*.go' | grep -v '^jpeg-9f/'))"
+          unformatted="$(git ls-files -z '*.go' | grep -zv '^jpeg-9f/' | xargs -0 -r gofmt -l --)"
           if [ -n "$unformatted" ]; then
             echo "gofmt needed for:" >&2
             echo "$unformatted" >&2
@@ -52,12 +53,13 @@ jobs:
   race:
     name: Race detector
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true

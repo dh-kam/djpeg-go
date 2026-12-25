@@ -2,6 +2,7 @@ package marker
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"math"
@@ -232,5 +233,135 @@ func TestHardeningUnsupportedMarkersAndReserved(t *testing.T) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestHardeningProgressiveCoefBitsValidation(t *testing.T) {
+	buildProg := func(scans [][3]byte) []byte {
+		var buf bytes.Buffer
+		buf.Write([]byte{0xFF, M_SOI})
+		buf.Write([]byte{0xFF, M_DQT, 0x00, 67, 0x00})
+		for i := 0; i < 64; i++ {
+			buf.WriteByte(1)
+		}
+		buf.Write([]byte{0xFF, M_SOF2, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0})
+		for _, sc := range scans {
+			buf.Write([]byte{0xFF, M_SOS, 0x00, 8, 1, 1, 0x00, sc[0], sc[1], sc[2]})
+		}
+		buf.Write([]byte{0xFF, M_EOI})
+		return buf.Bytes()
+	}
+
+	cases := []struct {
+		name  string
+		scans [][3]byte
+	}{
+		{"first_scan_refinement", [][3]byte{{0, 0, 0x10}}},
+		{"duplicate_initial_dc", [][3]byte{{0, 0, 0x00}, {0, 0, 0x00}}},
+		{"skipped_bitplane", [][3]byte{{0, 0, 0x03}, {0, 0, 0x21}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := NewDecompressor()
+			d.SetSource(bytes.NewReader(buildProg(tc.scans)))
+			_, err := d.ReadHeader(true)
+			if err == nil {
+				err = d.StartDecompress()
+			}
+			if !errors.Is(err, ErrBadProgression) {
+				t.Fatalf("err = %v, want ErrBadProgression", err)
+			}
+		})
+	}
+}
+
+func TestHardeningZeroSamplingStartInputPassNoPanic(t *testing.T) {
+	data := []byte{
+		0xFF, M_SOI,
+		0xFF, M_SOF0, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x00, 0,
+		0xFF, M_SOS, 0x00, 8, 1, 1, 0x00, 0, 63, 0,
+		0xFF, M_EOI,
+	}
+	d := NewDecompressor()
+	d.SetSource(bytes.NewReader(data))
+	if _, err := d.ReadHeader(true); !errors.Is(err, ErrBadSampling) {
+		t.Fatalf("ReadHeader err = %v, want ErrBadSampling", err)
+	}
+	if err := d.StartInputPass(); err == nil {
+		t.Fatal("expected error from StartInputPass after failed ReadHeader")
+	}
+}
+
+func TestHardeningMarkerDataProcessorBudgetAndApp14Preservation(t *testing.T) {
+	d := NewDecompressor()
+	d.MaxMarkerBytes = 128
+	d.SetMarkerDataProcessor(M_COM, func(code int, origLen uint, data []byte) error { return nil })
+	d.SetSource(bytes.NewReader([]byte{0xFF, M_SOI, 0xFF, M_COM, 0xFF, 0xFF}))
+	if _, err := d.ReadHeader(false); !errors.Is(err, ErrMarkerLimit) {
+		t.Fatalf("truncated huge COM err = %v, want ErrMarkerLimit", err)
+	}
+
+	var seenAdobe bool
+	d2 := NewDecompressor()
+	d2.SetMarkerDataProcessor(M_APP14, func(code int, origLen uint, data []byte) error {
+		seenAdobe = code == M_APP14 && len(data) == 12
+		return nil
+	})
+	adobe := []byte{
+		0xFF, M_SOI,
+		0xFF, M_APP14, 0x00, 14, 'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, 2,
+		0xFF, M_EOI,
+	}
+	d2.SetSource(bytes.NewReader(adobe))
+	if _, err := d2.ReadHeader(false); err != nil {
+		t.Fatalf("ReadHeader APP14: %v", err)
+	}
+	if !seenAdobe {
+		t.Fatal("APP14 marker processor was not invoked")
+	}
+	if !d2.SawAdobeMarker || d2.AdobeTransform != 2 {
+		t.Fatalf("Adobe metadata lost: saw=%v transform=%d", d2.SawAdobeMarker, d2.AdobeTransform)
+	}
+}
+
+func TestHardeningSampleRangeLimitInstanceIsolationAndZeroDecompressor(t *testing.T) {
+	d1 := NewDecompressor()
+	d2 := NewDecompressor()
+	prepareRangeLimitTable(d1)
+	prepareRangeLimitTable(d2)
+	if len(d1.SampleRangeLimit) < 256 || len(d2.SampleRangeLimit) < 256 {
+		t.Fatalf("unexpected SampleRangeLimit len %d/%d", len(d1.SampleRangeLimit), len(d2.SampleRangeLimit))
+	}
+	d1.SampleRangeLimit[10] = 0xFF
+	if d2.SampleRangeLimit[10] != 10 {
+		t.Fatalf("SampleRangeLimit mutated across instances: got %d, want 10", d2.SampleRangeLimit[10])
+	}
+
+	var zero Decompressor
+	if _, err := zero.ReadHeader(true); !errors.Is(err, ErrBadState) {
+		t.Fatalf("zero.ReadHeader err = %v, want ErrBadState", err)
+	}
+	if _, err := zero.ConsumeInput(); !errors.Is(err, ErrBadState) {
+		t.Fatalf("zero.ConsumeInput err = %v, want ErrBadState", err)
+	}
+	if err := zero.StartDecompress(); !errors.Is(err, ErrBadState) {
+		t.Fatalf("zero.StartDecompress err = %v, want ErrBadState", err)
+	}
+	if err := zero.FinishDecompress(); !errors.Is(err, ErrBadState) {
+		t.Fatalf("zero.FinishDecompress err = %v, want ErrBadState", err)
+	}
+	var nilD *Decompressor
+	nilD.Abort()
+	nilD.Reset()
+	nilD.SetContext(context.Background())
+	CalcOutputDimensions(nilD)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	d3 := NewDecompressor()
+	d3.SetContext(ctx)
+	d3.SetSource(bytes.NewReader([]byte{0xFF, M_SOI, 0xFF, M_EOI}))
+	if _, err := d3.ReadHeader(false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled ReadHeader err = %v, want context.Canceled", err)
 	}
 }

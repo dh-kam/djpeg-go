@@ -226,3 +226,88 @@ func TestCMYKFancyH2V2IgnoresPaddingOnOddWidth(t *testing.T) {
 		}
 	}
 }
+
+func TestHardeningRenderNilTablesShortBuffersAndNegativeCoordsNoPanic(t *testing.T) {
+	// 1. Fancy YCC converters with missing/short chroma planes and short outputRow.
+	for _, tc := range []struct {
+		name string
+		h, v int
+	}{
+		{"h2v2", 2, 2},
+		{"h2v1", 2, 1},
+		{"h1v2", 1, 2},
+	} {
+		t.Run("fancy_"+tc.name, func(t *testing.T) {
+			comps := []Component{
+				{HSampFactor: tc.h, VSampFactor: tc.v, DCHScaledSize: 8, DCVScaledSize: 8, DownsampledWidth: 16, DownsampledHeight: 16},
+				{HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8, DownsampledWidth: 8, DownsampledHeight: 8},
+				{HSampFactor: 1, VSampFactor: 1, DCHScaledSize: 8, DCVScaledSize: 8, DownsampledWidth: 8, DownsampledHeight: 8},
+			}
+			cfg := Config{
+				JPEGColorSpace:    domain.CSYCbCr,
+				OutColorSpace:     domain.CSRGB,
+				NumComponents:     3,
+				OutputComponents:  3,
+				OutputWidth:       16,
+				MaxHSampFactor:    tc.h,
+				MaxVSampFactor:    tc.v,
+				MinDCTHScaledSize: 8,
+				MinDCTVScaledSize: 8,
+				CompInfo:          comps,
+				FancyUpsampling:   true,
+			}
+			// Also test nil tables and mutating caller CompInfo slice after New.
+			rd := New(cfg, nil)
+			comps[1].DownsampledWidth = 999999
+			out := make([]byte, 16*3)
+			yPlane := [][]byte{make([]byte, 16)}
+			// Missing chroma planes (planes[:1]) must not panic.
+			rd.Row([][][]byte{yPlane}, 0, out)
+			// Zero logical plane height in RowWindow must not panic.
+			rd.RowWindow([][][]byte{yPlane, yPlane, yPlane}, []int{16, 0, 0}, 0, out)
+			// Short chroma rows must not panic.
+			shortChroma := [][]byte{make([]byte, 2)}
+			rd.Row([][][]byte{yPlane, shortChroma, shortChroma}, 0, out)
+			// Short outputRow must not panic.
+			rd.Row([][][]byte{yPlane, yPlane, yPlane}, 0, make([]byte, 1))
+			// Negative rowGroup must not panic.
+			rd.Row([][][]byte{yPlane, yPlane, yPlane}, -5, out)
+		})
+	}
+
+	// 2. Empty/nil tables + mismatched selectConverter/NewTablesFor + negative OutputWidth + short outputRow.
+	cfgs := []Config{
+		{JPEGColorSpace: domain.CSGrayScale, OutColorSpace: domain.CSGrayScale, NumComponents: 1, OutputComponents: 1, OutputWidth: -1},
+		{JPEGColorSpace: domain.CSBGRGB, OutColorSpace: domain.CSRGB, NumComponents: 3, OutputComponents: 3, OutputWidth: 4, MaxHSampFactor: 1, MaxVSampFactor: 1, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8, CompInfo: []Component{{1, 1, 8, 8, 4, 4}, {1, 1, 8, 8, 4, 4}, {1, 1, 8, 8, 4, 4}}},
+		{JPEGColorSpace: domain.CSRGB, OutColorSpace: domain.CSRGB, NumComponents: 3, OutputComponents: 1, OutputWidth: 4, MaxHSampFactor: 1, MaxVSampFactor: 1, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8, CompInfo: []Component{{1, 1, 8, 8, 4, 4}, {1, 1, 8, 8, 4, 4}, {1, 1, 8, 8, 4, 4}}},
+		{JPEGColorSpace: domain.CSRGB, OutColorSpace: domain.CSRGB, NumComponents: 3, OutputComponents: 3, OutputWidth: 4, MaxHSampFactor: 1, MaxVSampFactor: 1, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8, CompInfo: []Component{{1, 1, 8, 8, 4, 4}, {1, 1, 8, 8, 4, 4}, {1, 1, 8, 8, 4, 4}}},
+		{JPEGColorSpace: domain.CSYCbCr, OutColorSpace: domain.CSYCbCr, NumComponents: 3, OutputComponents: 3, OutputWidth: 4, MaxHSampFactor: 1, MaxVSampFactor: 1, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8, CompInfo: []Component{{1, 1, 8, 8, 4, 4}, {1, 1, 8, 8, 4, 4}, {1, 1, 8, 8, 4, 4}}},
+		{JPEGColorSpace: domain.CSYCCK, OutColorSpace: domain.CSCMYK, NumComponents: 4, OutputComponents: 4, OutputWidth: 4, MaxHSampFactor: 1, MaxVSampFactor: 1, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8, CompInfo: []Component{{1, 1, 8, 8, 4, 4}, {1, 1, 8, 8, 4, 4}, {1, 1, 8, 8, 4, 4}, {1, 1, 8, 8, 4, 4}}},
+		{JPEGColorSpace: domain.CSYCCK, OutColorSpace: domain.CSCMYK, NumComponents: 4, OutputComponents: 4, OutputWidth: -2},
+	}
+	p4 := [][]byte{{10, 20, 30, 40}}
+	planes4 := [][][]byte{p4, p4, p4, p4}
+	for i, cfg := range cfgs {
+		rd := New(cfg, colorconv.NewTables(cfg.JPEGColorSpace, cfg.OutColorSpace))
+		rd.Row(planes4, 0, make([]byte, 1))
+		rd.Row(planes4, 0, make([]byte, 32))
+		rd.Row(planes4, -3, make([]byte, 32))
+		_ = i
+	}
+
+	// 3. Stale scratch must be zeroed when componentIndex is out of bounds.
+	rd := New(Config{
+		JPEGColorSpace: domain.CSRGB, OutColorSpace: domain.CSRGB,
+		NumComponents: 3, OutputComponents: 3, OutputWidth: 4,
+		MaxHSampFactor: 1, MaxVSampFactor: 1, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8,
+		CompInfo: []Component{{1, 1, 8, 8, 4, 1}, {1, 1, 8, 8, 4, 1}, {1, 1, 8, 8, 4, 1}},
+	}, nil)
+	dst := []int{99, 99, 99, 99}
+	rd.planes = [][][]byte{p4}
+	rd.upsampleComponentToInt(2, 0, dst)
+	for idx, v := range dst {
+		if v != 0 {
+			t.Fatalf("dst[%d] = %d, want 0 (stale scratch leaked)", idx, v)
+		}
+	}
+}

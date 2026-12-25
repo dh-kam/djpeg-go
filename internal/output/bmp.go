@@ -25,20 +25,28 @@ type bmpWriter struct {
 // Start initializes the writer. The actual BMP header is deferred until
 // Finish because we need the complete image data to compute file size.
 func (b *bmpWriter) Start(w io.Writer, info *ImageInfo) error {
+	b.w = nil
+	b.info = nil
+	b.rows = nil
+	b.rowIdx = 0
+	b.rowWidth = 0
 	if err := validateWriterStart(w, info, "bmp"); err != nil {
 		return err
 	}
-	if b.os2 && (info.Width > 65535 || info.Height > 65535) {
-		return fmt.Errorf("bmp: OS/2 BMP dimensions %dx%d exceed 65535", info.Width, info.Height)
+	if b.os2 {
+		if info.Width > 65535 || info.Height > 65535 {
+			return fmt.Errorf("bmp: OS/2 BMP dimensions %dx%d exceed 65535", info.Width, info.Height)
+		}
+	} else if info.Width > math.MaxInt32 || info.Height > math.MaxInt32 {
+		return fmt.Errorf("bmp: BMP dimensions %dx%d exceed signed 32-bit limit", info.Width, info.Height)
 	}
-	b.w = w
-	b.info = info
 
+	var indexed bool
 	switch info.ColorSpace {
 	case ColorSpaceGrayscale:
-		b.indexed = true
+		indexed = true
 	case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr, ColorSpaceCMYK, ColorSpaceYCCK:
-		b.indexed = info.QuantizeColors
+		indexed = info.QuantizeColors
 	default:
 		return fmt.Errorf("bmp: unsupported color space %d", info.ColorSpace)
 	}
@@ -48,15 +56,18 @@ func (b *bmpWriter) Start(w io.Writer, info *ImageInfo) error {
 			return err
 		}
 	}
+	if _, err := expectedInputRowBytes(info); err != nil {
+		return fmt.Errorf("bmp: %w", err)
+	}
 
 	var rawRow int64
-	if b.indexed {
+	if indexed {
 		rawRow = int64(info.Width)
 	} else {
 		rawRow = int64(info.Width) * 3
 	}
 	paddedRow := (rawRow + 3) &^ 3
-	_, cmapEntries := b.headerLayout()
+	_, cmapEntries := bmpHeaderLayout(info)
 	colorEntrySize := int64(4)
 	dibHeaderSize := int64(40)
 	if b.os2 {
@@ -64,15 +75,22 @@ func (b *bmpWriter) Start(w io.Writer, info *ImageInfo) error {
 		dibHeaderSize = 12
 	}
 	headerSize := int64(14) + dibHeaderSize + int64(cmapEntries)*colorEntrySize
-	if paddedRow > math.MaxUint32 || int64(info.Height) > (math.MaxUint32-headerSize)/paddedRow {
+	maxInt := int64(int(^uint(0) >> 1))
+	if paddedRow <= 0 || paddedRow > math.MaxUint32 || paddedRow > maxInt ||
+		int64(info.Height) > (math.MaxUint32-headerSize)/paddedRow {
 		return fmt.Errorf("bmp: image %dx%d exceeds 32-bit BMP size limit", info.Width, info.Height)
 	}
-	b.rowWidth = int(paddedRow)
+	rowWidth := int(paddedRow)
 
-	b.rows = make([][]byte, info.Height)
-	for i := range b.rows {
-		b.rows[i] = make([]byte, b.rowWidth) // zeroed => padding bytes are 0
+	rows := make([][]byte, info.Height)
+	for i := range rows {
+		rows[i] = make([]byte, rowWidth) // zeroed => padding bytes are 0
 	}
+	b.w = w
+	b.info = info
+	b.indexed = indexed
+	b.rowWidth = rowWidth
+	b.rows = rows
 	b.rowIdx = 0
 	return nil
 }
@@ -87,7 +105,10 @@ func (b *bmpWriter) WriteScanline(line []byte) error {
 	if b.rowIdx >= b.info.Height {
 		return fmt.Errorf("bmp: too many scanlines")
 	}
-	need := expectedInputRowBytes(b.info)
+	need, err := expectedInputRowBytes(b.info)
+	if err != nil {
+		return fmt.Errorf("bmp: %w", err)
+	}
 	if len(line) < need {
 		return fmt.Errorf("bmp: scanline has %d bytes, want at least %d", len(line), need)
 	}
@@ -159,11 +180,15 @@ func (b *bmpWriter) Finish() error {
 }
 
 func (b *bmpWriter) headerLayout() (bitsPerPixel, cmapEntries int) {
-	switch b.info.ColorSpace {
+	return bmpHeaderLayout(b.info)
+}
+
+func bmpHeaderLayout(info *ImageInfo) (bitsPerPixel, cmapEntries int) {
+	switch info.ColorSpace {
 	case ColorSpaceGrayscale:
 		return 8, 256
 	case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr, ColorSpaceCMYK, ColorSpaceYCCK:
-		if b.info.QuantizeColors {
+		if info.QuantizeColors {
 			return 8, 256
 		}
 		return 24, 0

@@ -75,15 +75,17 @@ func (g *gifWriter) writeLE16(v uint16) {
 
 // Start validates that the image can be represented as GIF and initializes state.
 func (g *gifWriter) Start(w io.Writer, info *ImageInfo) error {
+	g.w = nil
+	g.info = nil
+	g.rows = nil
+	g.rowIdx = 0
+	g.err = nil
 	if err := validateWriterStart(w, info, "gif"); err != nil {
 		return err
 	}
 	if info.Width > 65535 || info.Height > 65535 {
 		return fmt.Errorf("gif: image dimensions %dx%d exceed 65535", info.Width, info.Height)
 	}
-	g.w = w
-	g.info = info
-	g.err = nil
 
 	// GIF requires a color palette (indexed color). Grayscale is OK (1 channel).
 	if info.ColorSpace != ColorSpaceGrayscale && !colorSpaceCanWriteRGB(info.ColorSpace) {
@@ -101,16 +103,19 @@ func (g *gifWriter) Start(w io.Writer, info *ImageInfo) error {
 	}
 
 	// Allocate row buffer
-	g.rows = make([][]byte, info.Height)
-	for i := range g.rows {
-		g.rows[i] = make([]byte, info.Width)
+	rows := make([][]byte, info.Height)
+	for i := range rows {
+		rows[i] = make([]byte, info.Width)
 	}
-	g.rowIdx = 0
-
 	if !g.uncompressed {
 		g.hashCode = make([]codeInt, hashSize)
 		g.hashValue = make([]int32, hashSize)
 	}
+	g.w = w
+	g.info = info
+	g.rows = rows
+	g.rowIdx = 0
+	g.err = nil
 
 	return nil
 }
@@ -213,13 +218,18 @@ func (g *gifWriter) Finish() error {
 	g.write([]byte{byte(initCodeSize)})
 
 	// Initialize LZW compression and write image data
+	maxIndex := byte(numColors - 1)
 	g.compressInit(initCodeSize + 1)
 	for row := 0; row < g.info.Height && g.err == nil; row++ {
 		for col := 0; col < g.info.Width && g.err == nil; col++ {
+			px := g.rows[row][col]
+			if px > maxIndex {
+				px = maxIndex
+			}
 			if g.uncompressed {
-				g.writeUncompressedByte(g.rows[row][col])
+				g.writeUncompressedByte(px)
 			} else {
-				g.compressByte(g.rows[row][col])
+				g.compressByte(px)
 			}
 		}
 	}

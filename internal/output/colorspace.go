@@ -28,20 +28,29 @@ func validateWriterStart(w io.Writer, info *ImageInfo, name string) error {
 	return nil
 }
 
-func expectedInputRowBytes(info *ImageInfo) int {
-	if info.QuantizeColors && info.Colormap != nil {
-		return info.Width
+func expectedInputRowBytes(info *ImageInfo) (int, error) {
+	if info == nil || info.Width < 0 {
+		return 0, fmt.Errorf("output: invalid image info")
 	}
+	if info.QuantizeColors && info.Colormap != nil {
+		return info.Width, nil
+	}
+	var ch int
 	switch info.ColorSpace {
 	case ColorSpaceGrayscale:
-		return info.Width
+		ch = 1
 	case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr:
-		return info.Width * 3
+		ch = 3
 	case ColorSpaceCMYK, ColorSpaceYCCK:
-		return info.Width * 4
+		ch = 4
 	default:
-		return 0
+		return 0, fmt.Errorf("output: unsupported color space %d", info.ColorSpace)
 	}
+	maxInt := int(^uint(0) >> 1)
+	if info.Width > maxInt/ch {
+		return 0, fmt.Errorf("output: row stride overflow for width %d", info.Width)
+	}
+	return info.Width * ch, nil
 }
 
 func validateColormapForSpace(cm *Colormap, cs ColorSpace, name string) error {

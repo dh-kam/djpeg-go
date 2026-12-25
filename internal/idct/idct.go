@@ -48,8 +48,8 @@ func BuildIFastMultTable(quantVals [domain.DCTSize2]int32) *IFASTMultTable {
 	const round = int32(1) << (shift - 1)
 	for i := 0; i < domain.DCTSize2; i++ {
 		// DESCALE(MULTIPLY16V16(q, aanscales[i]), CONST_BITS-IFAST_SCALE_BITS)
-		product := int32(quantVals[i]) * int32(aanscales[i])
-		tbl[i] = (product + round) >> shift
+		product := int64(quantVals[i]) * int64(aanscales[i])
+		tbl[i] = int32((product + int64(round)) >> shift)
 	}
 	return &tbl
 }
@@ -81,10 +81,16 @@ func PerformIDCT(method domain.IDCTMethod, coefBlock []domain.JCOEF, multTable i
 
 	switch method {
 	case domain.IDCTISlow:
-		IDCTISlowImpl(coefBlock, multTable.(*ISlowMultTable), outputBuf, outputCol, rangeLimit)
+		if tbl, ok := multTable.(*ISlowMultTable); ok && tbl != nil {
+			IDCTISlowImpl(coefBlock, tbl, outputBuf, outputCol, rangeLimit)
+		}
 	case domain.IDCTIFast:
-		IDCTIFastImpl(coefBlock, multTable.(*IFASTMultTable), outputBuf, outputCol, rangeLimit)
+		if tbl, ok := multTable.(*IFASTMultTable); ok && tbl != nil {
+			IDCTIFastImpl(coefBlock, tbl, outputBuf, outputCol, rangeLimit)
+		}
 	case domain.IDCTFloat:
-		IDCTFloatImpl(coefBlock, multTable.(*FloatMultTable), outputBuf, outputCol, rangeLimit)
+		if tbl, ok := multTable.(*FloatMultTable); ok && tbl != nil {
+			IDCTFloatImpl(coefBlock, tbl, outputBuf, outputCol, rangeLimit)
+		}
 	}
 }

@@ -75,6 +75,11 @@ type Renderer struct {
 
 // New returns a Renderer for cfg using the given color conversion tables.
 func New(cfg Config, tables *colorconv.Tables) *Renderer {
+	if len(cfg.CompInfo) > 0 {
+		cloned := make([]Component, len(cfg.CompInfo))
+		copy(cloned, cfg.CompInfo)
+		cfg.CompInfo = cloned
+	}
 	rd := &Renderer{cfg: cfg, tables: tables, clamp: clampTable(), hRatio: 1, vRatio: 1}
 	if cfg.NumComponents >= 3 && len(cfg.CompInfo) >= 2 {
 		rd.hRatio = chromaRatio(&rd.cfg, 0)
@@ -87,6 +92,9 @@ func New(cfg Config, tables *colorconv.Tables) *Renderer {
 // Row renders output row number rowGroup of the image from planes
 // ([component][row][column]) into outputRow.
 func (rd *Renderer) Row(planes [][][]byte, rowGroup int, outputRow []byte) {
+	if rd == nil || rd.convert == nil {
+		return
+	}
 	rd.planes = planes
 	rd.planeHeights = nil
 	rd.rowGroup = rowGroup
@@ -98,10 +106,24 @@ func (rd *Renderer) Row(planes [][][]byte, rowGroup int, outputRow []byte) {
 // planeHeights[p] gives the full logical plane height so edge clamping matches
 // full-plane rendering identically.
 func (rd *Renderer) RowWindow(planes [][][]byte, planeHeights []int, rowGroup int, outputRow []byte) {
+	if rd == nil || rd.convert == nil {
+		return
+	}
 	rd.planes = planes
 	rd.planeHeights = planeHeights
 	rd.rowGroup = rowGroup
 	rd.convert(rd, outputRow)
+}
+
+func (rd *Renderer) hasYCCTables() bool {
+	return rd.tables != nil &&
+		len(rd.tables.CrR) >= 256 && len(rd.tables.CbB) >= 256 &&
+		len(rd.tables.CbG) >= 256 && len(rd.tables.CrG) >= 256
+}
+
+func (rd *Renderer) hasRGBYTables() bool {
+	return rd.tables != nil &&
+		len(rd.tables.RY) >= 256 && len(rd.tables.GY) >= 256 && len(rd.tables.BY) >= 256
 }
 
 var sharedClamp = func() []byte {
@@ -247,20 +269,6 @@ func chromaRatio(cfg *Config, axis int) int {
 	return ratioOrOne(y.VSampFactor*y.DCVScaledSize, cb.VSampFactor*cb.DCVScaledSize)
 }
 
-// clampedRow returns plane row r, clamped to the last available row.
-func clampedRow(plane [][]byte, r int) []byte {
-	if len(plane) == 0 {
-		return nil
-	}
-	if r < 0 {
-		r = 0
-	}
-	if r >= len(plane) {
-		r = len(plane) - 1
-	}
-	return plane[r]
-}
-
 // planeRow returns row r of component plane p, clamped to the logical plane
 // height and mapped modulo len(plane) when ring-buffered.
 func (rd *Renderer) planeRow(p, r int) []byte {
@@ -293,11 +301,11 @@ func (rd *Renderer) planeRow(p, r int) []byte {
 
 // copyLuma outputs the luma plane unchanged (grayscale output).
 func (rd *Renderer) copyLuma(out []byte) {
-	if len(rd.planes) == 0 {
+	n := rd.cfg.OutputWidth
+	if n <= 0 || len(rd.planes) == 0 {
 		return
 	}
 	src := rd.planeRow(0, rd.rowGroup)
-	n := rd.cfg.OutputWidth
 	if n > len(src) {
 		n = len(src)
 	}
@@ -328,16 +336,16 @@ func (rd *Renderer) upsampleLuma(out []byte) {
 
 // grayToRGB replicates the single component into R, G and B.
 func (rd *Renderer) grayToRGB(out []byte) {
-	if len(rd.planes) == 0 {
+	width := rd.cfg.OutputWidth
+	if width <= 0 || len(rd.planes) == 0 {
 		return
 	}
 	y := rd.planeRow(0, rd.rowGroup)
 	if len(y) == 0 {
 		return
 	}
-	width := rd.cfg.OutputWidth
-	if width*3 > len(out) {
-		width = len(out) / 3
+	if maxW := len(out) / 3; width > maxW {
+		width = maxW
 	}
 	for col := 0; col < width; col++ {
 		c := col
@@ -353,7 +361,7 @@ func (rd *Renderer) grayToRGB(out []byte) {
 // sampling (asymmetric Cb/Cr, subsampled Y, or rational ratios like 3:2) to RGB.
 func (rd *Renderer) yccGeneralToRGB(out []byte) {
 	width := rd.cfg.OutputWidth
-	if width <= 0 || len(rd.planes) < 3 {
+	if width <= 0 || len(rd.planes) < 3 || len(out)/3 < width {
 		return
 	}
 	if cap(rd.vRRow) < width {
@@ -371,6 +379,14 @@ func (rd *Renderer) yccGeneralToRGB(out []byte) {
 	rd.upsampleComponentToInt(0, rd.rowGroup, yRow)
 	rd.upsampleComponentToInt(1, rd.rowGroup, cbRow)
 	rd.upsampleComponentToInt(2, rd.rowGroup, crRow)
+	if !rd.hasYCCTables() {
+		for col := 0; col < width; col++ {
+			r, g, b := ycbcrToRGB(clampSample(yRow[col]), clampSample(cbRow[col]), clampSample(crRow[col]))
+			idx := col * 3
+			out[idx], out[idx+1], out[idx+2] = byte(r), byte(g), byte(b)
+		}
+		return
+	}
 	for col := 0; col < width; col++ {
 		rd.putRGB(out, col, yRow[col], cbRow[col], crRow[col])
 	}
@@ -379,11 +395,16 @@ func (rd *Renderer) yccGeneralToRGB(out []byte) {
 // putRGB converts one YCbCr sample to RGB through the lookup tables and
 // stores it at pixel col of out.
 func (rd *Renderer) putRGB(out []byte, col, y, cb, cr int) {
+	idx := col * 3
+	if !rd.hasYCCTables() {
+		r, g, b := ycbcrToRGB(clampSample(y), clampSample(cb), clampSample(cr))
+		out[idx], out[idx+1], out[idx+2] = byte(r), byte(g), byte(b)
+		return
+	}
 	t := rd.tables
 	r := y + t.CrR[cr]
 	g := y + rd.greenContribution(cb, cr, t.CbG, t.CrG)
 	b := y + t.CbB[cb]
-	idx := col * 3
 	out[idx] = rd.clamp[r+rlColorOffset]
 	out[idx+1] = rd.clamp[g+rlColorOffset]
 	out[idx+2] = rd.clamp[b+rlColorOffset]
@@ -395,8 +416,11 @@ func (rd *Renderer) putRGB(out []byte, col, y, cb, cr int) {
 func (rd *Renderer) yccReplicateToRGB(out []byte) {
 	yRow, yData := rd.lumaRow()
 	hRatio, vRatio := rd.hRatio, rd.vRatio
-	cbRow := rd.planeRow(1, yRow/vRatio)
-	crRow := rd.planeRow(2, yRow/vRatio)
+	if vRatio <= 0 {
+		vRatio = 1
+	}
+	cbRow := rd.chromaRow(1, yRow/vRatio)
+	crRow := rd.chromaRow(2, yRow/vRatio)
 	rd.replicateRow(out, yData, cbRow, crRow, hRatio)
 }
 
@@ -406,17 +430,43 @@ func (rd *Renderer) yccReplicateToRGB(out []byte) {
 // identical to calling putRGB for every pixel.
 func (rd *Renderer) replicateRow(out, yData, cbRow, crRow []byte, hRatio int) {
 	width := rd.cfg.OutputWidth
-	if width <= 0 || len(yData) < width || len(cbRow) == 0 || len(crRow) == 0 || len(out) < width*3 {
+	if width <= 0 || hRatio <= 0 || len(yData) < width || len(cbRow) == 0 || len(crRow) == 0 || len(out)/3 < width {
+		return
+	}
+	last := len(cbRow) - 1
+	if len(crRow)-1 < last {
+		last = len(crRow) - 1
+	}
+	if len(rd.cfg.CompInfo) >= 2 {
+		if dw := rd.cfg.CompInfo[1].DownsampledWidth; dw > 0 && dw-1 < last {
+			last = dw - 1
+		}
+	}
+	if !rd.hasYCCTables() {
+		px := 0
+		oi := 0
+		for c := 0; px < width; c++ {
+			cc := c
+			if cc > last {
+				cc = last
+			}
+			cb, cr := int(cbRow[cc]), int(crRow[cc])
+			end := px + hRatio
+			if end > width {
+				end = width
+			}
+			for ; px < end; px++ {
+				r, g, b := ycbcrToRGB(int(yData[px]), cb, cr)
+				out[oi], out[oi+1], out[oi+2] = byte(r), byte(g), byte(b)
+				oi += 3
+			}
+		}
 		return
 	}
 	t := rd.tables
 	crR, cbB, cbG, crG := t.CrR, t.CbB, t.CbG, t.CrG
 	clamp := rd.clamp
 	_, _, _, _ = crR[255], cbB[255], cbG[255], crG[255]
-	last := len(cbRow) - 1
-	if len(crRow)-1 < last {
-		last = len(crRow) - 1
-	}
 	yData = yData[:width]
 	out = out[:width*3]
 
@@ -507,8 +557,10 @@ func (rd *Renderer) replicateRow(out, yData, cbRow, crRow []byte, hRatio int) {
 // the rows that exist: libjpeg replicates the first and last real row for the
 // context above the image and below it.
 func (rd *Renderer) chromaRow(p int, r int) []byte {
-	if last := rd.cfg.CompInfo[p].DownsampledHeight - 1; last >= 0 && r > last {
-		r = last
+	if p >= 0 && p < len(rd.cfg.CompInfo) {
+		if last := rd.cfg.CompInfo[p].DownsampledHeight - 1; last >= 0 && r > last {
+			r = last
+		}
 	}
 	if r < 0 {
 		r = 0
@@ -528,17 +580,30 @@ func (rd *Renderer) scratchChroma(n int) (cb, cr []int) {
 // emitUpsampled converts the luma row and the upsampled chroma rows to RGB.
 func (rd *Renderer) emitUpsampled(out []byte, yData []byte, cbUp, crUp []int) {
 	width := rd.cfg.OutputWidth
-	if width <= 0 || len(yData) < width || len(cbUp) == 0 || len(crUp) == 0 || len(out) < width*3 {
+	if width <= 0 || len(yData) < width || len(cbUp) == 0 || len(crUp) == 0 || len(out)/3 < width {
+		return
+	}
+	last := len(cbUp) - 1
+	if len(crUp)-1 < last {
+		last = len(crUp) - 1
+	}
+	if !rd.hasYCCTables() {
+		oi := 0
+		for col := 0; col < width; col++ {
+			u := col
+			if u > last {
+				u = last
+			}
+			r, g, b := ycbcrToRGB(int(yData[col]), clampSample(cbUp[u]), clampSample(crUp[u]))
+			out[oi], out[oi+1], out[oi+2] = byte(r), byte(g), byte(b)
+			oi += 3
+		}
 		return
 	}
 	t := rd.tables
 	crR, cbB, cbG, crG := t.CrR, t.CbB, t.CbG, t.CrG
 	clamp := rd.clamp
 	_, _, _, _ = crR[255], cbB[255], cbG[255], crG[255]
-	last := len(cbUp) - 1
-	if len(crUp)-1 < last {
-		last = len(crUp) - 1
-	}
 	yData = yData[:width]
 	out = out[:width*3]
 	if last >= width-1 {
@@ -624,16 +689,25 @@ func h2v2Row(dst []int, near, far []byte, srcLen int) {
 // yccFancyH2V2ToRGB converts 2x2 subsampled YCbCr to RGB with the libjpeg h2v2
 // "fancy" triangle filter.
 func (rd *Renderer) yccFancyH2V2ToRGB(out []byte) {
+	width := rd.cfg.OutputWidth
 	yRow, yData := rd.lumaRow()
+	if width <= 0 || len(yData) < width || len(out)/3 < width || len(rd.cfg.CompInfo) < 3 {
+		return
+	}
 	c := yRow / 2
 	far := c - 1
 	if yRow&1 == 1 {
 		far = c + 1
 	}
-	srcLen := rd.cfg.CompInfo[1].DownsampledWidth
+	cbNear, cbFar := rd.chromaRow(1, c), rd.chromaRow(1, far)
+	crNear, crFar := rd.chromaRow(2, c), rd.chromaRow(2, far)
+	srcLen := min(rd.cfg.CompInfo[1].DownsampledWidth, len(cbNear), len(cbFar), len(crNear), len(crFar))
+	if srcLen <= 0 {
+		return
+	}
 	cbUp, crUp := rd.scratchChroma(2 * srcLen)
-	h2v2Row(cbUp, rd.chromaRow(1, c), rd.chromaRow(1, far), srcLen)
-	h2v2Row(crUp, rd.chromaRow(2, c), rd.chromaRow(2, far), srcLen)
+	h2v2Row(cbUp, cbNear, cbFar, srcLen)
+	h2v2Row(crUp, crNear, crFar, srcLen)
 	rd.emitUpsampled(out, yData, cbUp, crUp)
 }
 
@@ -662,11 +736,19 @@ func h2v1Row(dst []int, src []byte, srcLen int) {
 // yccFancyH2V1ToRGB converts horizontally 2x subsampled YCbCr (4:2:2) with the
 // libjpeg h2v1 fancy filter.
 func (rd *Renderer) yccFancyH2V1ToRGB(out []byte) {
+	width := rd.cfg.OutputWidth
 	yRow, yData := rd.lumaRow()
-	srcLen := rd.cfg.CompInfo[1].DownsampledWidth
+	if width <= 0 || len(yData) < width || len(out)/3 < width || len(rd.cfg.CompInfo) < 3 {
+		return
+	}
+	cbRow, crRow := rd.chromaRow(1, yRow), rd.chromaRow(2, yRow)
+	srcLen := min(rd.cfg.CompInfo[1].DownsampledWidth, len(cbRow), len(crRow))
+	if srcLen <= 0 {
+		return
+	}
 	cbUp, crUp := rd.scratchChroma(2 * srcLen)
-	h2v1Row(cbUp, rd.chromaRow(1, yRow), srcLen)
-	h2v1Row(crUp, rd.chromaRow(2, yRow), srcLen)
+	h2v1Row(cbUp, cbRow, srcLen)
+	h2v1Row(crUp, crRow, srcLen)
 	rd.emitUpsampled(out, yData, cbUp, crUp)
 }
 
@@ -682,23 +764,48 @@ func h1v2Row(dst []int, near, far []byte, n, bias int) {
 // yccFancyH1V2ToRGB converts vertically 2x subsampled YCbCr (4:4:0) with the
 // libjpeg-turbo h1v2 fancy filter.
 func (rd *Renderer) yccFancyH1V2ToRGB(out []byte) {
+	width := rd.cfg.OutputWidth
 	yRow, yData := rd.lumaRow()
+	if width <= 0 || len(yData) < width || len(out)/3 < width || len(rd.cfg.CompInfo) < 3 {
+		return
+	}
 	c := yRow / 2
 	far, bias := c-1, 1
 	if yRow&1 == 1 {
 		far, bias = c+1, 2
 	}
-	n := rd.cfg.CompInfo[1].DownsampledWidth
+	cbNear, cbFar := rd.chromaRow(1, c), rd.chromaRow(1, far)
+	crNear, crFar := rd.chromaRow(2, c), rd.chromaRow(2, far)
+	n := min(rd.cfg.CompInfo[1].DownsampledWidth, len(cbNear), len(cbFar), len(crNear), len(crFar))
+	if n <= 0 {
+		return
+	}
 	cbUp, crUp := rd.scratchChroma(n)
-	h1v2Row(cbUp, rd.chromaRow(1, c), rd.chromaRow(1, far), n, bias)
-	h1v2Row(crUp, rd.chromaRow(2, c), rd.chromaRow(2, far), n, bias)
+	h1v2Row(cbUp, cbNear, cbFar, n, bias)
+	h1v2Row(crUp, crNear, crFar, n, bias)
 	rd.emitUpsampled(out, yData, cbUp, crUp)
 }
 
 func (rd *Renderer) upsampleAndConvert4(outputRow []byte) {
 	d := &rd.cfg
 	outputWidth := d.OutputWidth
-	if d.NumComponents < 4 {
+	if outputWidth <= 0 || d.NumComponents < 4 {
+		return
+	}
+	switch d.OutColorSpace {
+	case domain.CSCMYK, domain.CSYCCK:
+		if len(outputRow)/4 < outputWidth {
+			return
+		}
+	case domain.CSRGB:
+		if len(outputRow)/3 < outputWidth {
+			return
+		}
+	case domain.CSGrayScale:
+		if len(outputRow) < outputWidth {
+			return
+		}
+	default:
 		return
 	}
 	if cap(rd.vRRow) < outputWidth {
@@ -798,7 +905,7 @@ func ycbcrToRGB(y, cb, cr int) (int, int, int) {
 	cb -= 128
 	cr -= 128
 	r := y + ((91881*cr + 32768) >> 16)
-	g := y + ((-22554*cb - 46802*cr + 32768) >> 16)
+	g := y + ((-22553*cb - 46802*cr + 32768) >> 16)
 	b := y + ((116130*cb + 32768) >> 16)
 	return clampSample(r), clampSample(g), clampSample(b)
 }
@@ -819,6 +926,9 @@ func clampSample(v int) int {
 
 func (rd *Renderer) convertRGBToGray(outputRow []byte) {
 	outputWidth := rd.cfg.OutputWidth
+	if outputWidth <= 0 || len(outputRow) < outputWidth {
+		return
+	}
 	if cap(rd.vRRow) < outputWidth {
 		rd.vRRow = make([]int, outputWidth)
 	}
@@ -836,6 +946,21 @@ func (rd *Renderer) convertRGBToGray(outputRow []byte) {
 	rd.upsampleComponentToInt(1, rd.rowGroup, green)
 	rd.upsampleComponentToInt(2, rd.rowGroup, blue)
 
+	if !rd.hasRGBYTables() {
+		if rd.cfg.ColorTransform == domain.CTSubtractGreen {
+			for col := 0; col < outputWidth; col++ {
+				g := clampSample(green[col])
+				r := (red[col] + g - 128) & 0xff
+				b := (blue[col] + g - 128) & 0xff
+				outputRow[col] = byte(rgbToGrayInt(r, g, b))
+			}
+			return
+		}
+		for col := 0; col < outputWidth; col++ {
+			outputRow[col] = byte(rgbToGrayInt(clampSample(red[col]), clampSample(green[col]), clampSample(blue[col])))
+		}
+		return
+	}
 	ry := rd.tables.RY
 	gy := rd.tables.GY
 	by := rd.tables.BY
@@ -862,7 +987,7 @@ func (rd *Renderer) greenContribution(cb, cr int, cbG, crG []int) int {
 func (rd *Renderer) upsampleRGB(outputRow []byte) {
 	d := &rd.cfg
 	outputWidth := d.OutputWidth
-	if outputWidth <= 0 || len(rd.planes) < 3 {
+	if outputWidth <= 0 || len(rd.planes) < 3 || len(outputRow)/3 < outputWidth {
 		return
 	}
 
@@ -903,6 +1028,9 @@ func (rd *Renderer) upsampleRGB(outputRow []byte) {
 
 func (rd *Renderer) upsampleThreeComponents(outputRow []byte) {
 	outputWidth := rd.cfg.OutputWidth
+	if outputWidth <= 0 || len(rd.planes) < 3 || len(outputRow)/3 < outputWidth {
+		return
+	}
 	if cap(rd.vRRow) < outputWidth {
 		rd.vRRow = make([]int, outputWidth)
 	}
@@ -936,15 +1064,20 @@ func (rd *Renderer) scratchRow(n int) []int {
 func (rd *Renderer) upsampleComponentToInt(componentIndex, outputRow int, dst []int) {
 	d := &rd.cfg
 	outputWidth := len(dst)
-	if outputWidth == 0 || componentIndex < 0 || componentIndex >= len(d.CompInfo) || componentIndex >= len(rd.planes) {
+	if outputWidth == 0 {
 		return
+	}
+	if componentIndex < 0 || componentIndex >= len(d.CompInfo) || componentIndex >= len(rd.planes) {
+		clear(dst)
+		return
+	}
+	if outputRow < 0 {
+		outputRow = 0
 	}
 	comp := &d.CompInfo[componentIndex]
 	buf := rd.planes[componentIndex]
 	if len(buf) == 0 {
-		for i := range dst {
-			dst[i] = 0
-		}
+		clear(dst)
 		return
 	}
 	fullH := d.MaxHSampFactor * d.MinDCTHScaledSize
@@ -991,6 +1124,9 @@ func (rd *Renderer) upsampleComponentToInt(componentIndex, outputRow int, dst []
 }
 
 func (rd *Renderer) upsampleFancyComponentToInt(componentIndex, hRatio, vRatio, outputRow int, dst []int) bool {
+	if outputRow < 0 {
+		outputRow = 0
+	}
 	comp := &rd.cfg.CompInfo[componentIndex]
 	switch {
 	case hRatio == 2 && vRatio == 2:

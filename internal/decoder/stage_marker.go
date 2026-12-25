@@ -2,6 +2,7 @@ package decoder
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -356,6 +357,8 @@ func (m *markerParser) SetOutColorSpace(cs domain.ColorSpace) { m.d.OutColorSpac
 func (m *markerParser) SetColorTransform(ct domain.ColorTransform) { m.d.ColorTransform = ct }
 
 func (m *markerParser) SetMaxMarkerBytes(limit int64) { m.d.MaxMarkerBytes = limit }
+
+func (m *markerParser) SetContext(ctx context.Context) { m.d.SetContext(ctx) }
 
 func (m *markerParser) SaveMarkers(markerCode int, lengthLimit uint) error {
 	if markerCode != marker.M_COM && (markerCode < marker.M_APP0 || markerCode > marker.M_APP15) {

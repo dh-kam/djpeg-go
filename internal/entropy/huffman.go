@@ -136,7 +136,7 @@ func fillBitBuffer(state *BitReadWorkingState, nbits int, unreadMarker *byte) bo
 		// Fast multi-byte refill when enough bytes remain and none is 0xFF.
 		// Reads the exact same number of bytes (1..4) as the byte loop below so
 		// bit-buffer and stream state stay bit-for-bit identical.
-		if bitsLeft < minGetBits && bytesInBuffer >= 4 {
+		if bitsLeft >= 0 && bitsLeft < minGetBits && bytesInBuffer >= 4 && len(data) >= 4 {
 			switch {
 			case bitsLeft == 0:
 				v := binary.BigEndian.Uint32(data)
@@ -403,6 +403,12 @@ func DecodeMCUSequential(
 		bitsLeft := permState.BitsLeft
 		data := state.NextInputByte
 		bytesInBuffer := state.BytesInBuffer
+		if bytesInBuffer > len(data) {
+			bytesInBuffer = len(data)
+		}
+		if bitsLeft < 0 {
+			bitsLeft = 0
+		}
 		state.GetBuffer = getBuffer
 		state.BitsLeft = bitsLeft
 
@@ -701,6 +707,9 @@ func DecodeMCUDCFirst(
 	if !*insufficientData {
 		getBuffer := permState.GetBuffer
 		bitsLeft := permState.BitsLeft
+		if bitsLeft < 0 {
+			bitsLeft = 0
+		}
 		state.GetBuffer = getBuffer
 		state.BitsLeft = bitsLeft
 		saved := *savedState
@@ -942,7 +951,7 @@ func DecodeMCUACRefine(
 		EOBRUN := savedState.EOBRUN
 
 		var numNewNZ int
-		newNZPos := make([]int, domain.DCTSize2)
+		var newNZPos [domain.DCTSize2]int
 
 		// Use a closure to implement the undo-on-failure pattern
 		// (replacing the C goto undoit pattern).

@@ -60,8 +60,14 @@ func init() {
 // Frequencies above min(8, outputDim) are truncated per the JPEG scaled IDCT
 // definition so downscaled transforms do not alias high AC frequencies.
 func IDCTScaledISlowImpl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable, outputBuf []domain.BlockRow, outputCol, outputRows, outputCols int, rangeLimit *RangeLimitTable) {
-	if outputRows <= 0 || outputCols <= 0 {
+	if outputRows <= 0 || outputCols <= 0 || len(coefBlock) < domain.DCTSize2 ||
+		quantptr == nil || rangeLimit == nil || len(outputBuf) < outputRows || outputCol < 0 {
 		return
+	}
+	for outY := 0; outY < outputRows; outY++ {
+		if outputCol > len(outputBuf[outY])-outputCols {
+			return
+		}
 	}
 	maxV := outputRows
 	if maxV > domain.DCTSize {
@@ -157,6 +163,10 @@ func IDCTScaledISlowImpl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable, out
 
 // IDCT16x16Impl performs IJG's 16x16 scaled ISLOW IDCT.
 func IDCT16x16Impl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable, outputBuf []domain.BlockRow, outputCol int, rangeLimit *RangeLimitTable) {
+	if len(coefBlock) < domain.DCTSize2 || quantptr == nil || rangeLimit == nil ||
+		len(outputBuf) < 16 || outputCol < 0 {
+		return
+	}
 	_ = coefBlock[domain.DCTSize2-1]
 	_ = outputBuf[15]
 
@@ -286,6 +296,9 @@ func IDCT16x16Impl(coefBlock []domain.JCOEF, quantptr *ISlowMultTable, outputBuf
 	}
 
 	for ctr := 0; ctr < 16; ctr++ {
+		if outputCol > len(outputBuf[ctr])-16 {
+			return
+		}
 		wsptr := ctr * 8
 		outptr := outputBuf[ctr][outputCol:]
 		_ = outptr[15]

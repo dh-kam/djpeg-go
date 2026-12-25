@@ -20,6 +20,13 @@ import "github.com/dh-kam/djpeg-go/internal/domain"
 func IDCTFloatImpl(coefBlock []domain.JCOEF, quantptr *FloatMultTable,
 	outputBuf []domain.BlockRow, outputCol int, rangeLimit *RangeLimitTable) {
 
+	if len(coefBlock) < domain.DCTSize2 || quantptr == nil || rangeLimit == nil ||
+		len(outputBuf) < domain.DCTSize || outputCol < 0 {
+		return
+	}
+	_ = coefBlock[domain.DCTSize2-1]
+	_ = outputBuf[domain.DCTSize-1]
+
 	var workspace [domain.DCTSize2]float64
 
 	// Pass 1: process columns from input, store into work array.
@@ -102,9 +109,13 @@ func IDCTFloatImpl(coefBlock []domain.JCOEF, quantptr *FloatMultTable,
 	// jidctflt.c the range center and a 0.5 rounding term are folded into the
 	// DC term, so the range_limit lookup also applies the level shift.
 	for ctr := 0; ctr < domain.DCTSize; ctr++ {
+		if outputCol > len(outputBuf[ctr])-domain.DCTSize {
+			return
+		}
 		wsptr := ctr * domain.DCTSize
-		outptr := outputBuf[ctr]
-		outIdx := outputCol
+		outptr := outputBuf[ctr][outputCol:]
+		_ = outptr[7]
+		outIdx := 0
 
 		// Even part
 		fz5row := workspace[wsptr+0] + (float64(domain.RangeCenter) + 0.5)

@@ -40,6 +40,13 @@ func ifastMultiply(var_, const_ int64) int64 {
 func IDCTIFastImpl(coefBlock []domain.JCOEF, quantptr *IFASTMultTable,
 	outputBuf []domain.BlockRow, outputCol int, rangeLimit *RangeLimitTable) {
 
+	if len(coefBlock) < domain.DCTSize2 || quantptr == nil || rangeLimit == nil ||
+		len(outputBuf) < domain.DCTSize || outputCol < 0 {
+		return
+	}
+	_ = coefBlock[domain.DCTSize2-1]
+	_ = outputBuf[domain.DCTSize-1]
+
 	var workspace [domain.DCTSize2]int64
 
 	// Pass 1: process columns from input, store into work array.
@@ -127,9 +134,13 @@ func IDCTIFastImpl(coefBlock []domain.JCOEF, quantptr *IFASTMultTable,
 	shift := uint(ifastPass1Bits + 3) // 5
 
 	for ctr := 0; ctr < domain.DCTSize; ctr++ {
+		if outputCol > len(outputBuf[ctr])-domain.DCTSize {
+			return
+		}
 		wsptr := ctr * domain.DCTSize
-		outptr := outputBuf[ctr]
-		outIdx := outputCol
+		outptr := outputBuf[ctr][outputCol:]
+		_ = outptr[7]
+		outIdx := 0
 
 		z5row := workspace[wsptr+0] + bias
 

@@ -31,7 +31,7 @@ const (
 	InputSuspended     InputStatus = marker.JPEGSuspended
 	InputReachedSOS    InputStatus = marker.JPEGReachedSOS
 	InputReachedEOI    InputStatus = marker.JPEGReachedEOI
-	InputRowCompleted  InputStatus = 3
+	InputRowCompleted  InputStatus = marker.JPEGRowCompleted
 	InputScanCompleted InputStatus = 4
 )
 

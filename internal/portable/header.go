@@ -4,8 +4,10 @@
 package portable
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"math"
 
 	djpeg "github.com/dh-kam/djpeg-go"
 	"github.com/dh-kam/djpeg-go/internal/domain"
@@ -20,9 +22,12 @@ type Info struct {
 	Precision     int
 	Components    []jpegComponent
 
-	baseline    bool
-	progressive bool
-	Arithmetic  bool
+	baseline         bool
+	progressive      bool
+	Arithmetic       bool
+	hasMultipleScans bool
+	hasColorXform    bool
+	hasPseudoSOS     bool
 
 	sawJFIF          bool
 	jfifMajor        uint8
@@ -64,14 +69,18 @@ func Scan(data []byte) (*Info, error) {
 		m := data[pos]
 		pos++
 		switch {
-		case m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD8):
-			// Stuffed zero, TEM, RSTn, SOI: no payload.
+		case m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD7):
+			// Stuffed zero, TEM, RSTn: no payload.
 			continue
+		case m == 0xD8: // Duplicate SOI
+			return nil, fmt.Errorf("%w: unexpected duplicate SOI marker", djpeg.ErrInvalidJPEG)
 		case m == 0xD9: // EOI
 			if !info.haveFrameHeader {
 				return nil, fmt.Errorf("%w: EOI before frame header", djpeg.ErrInvalidJPEG)
 			}
 			return nil, fmt.Errorf("%w: SOF without SOS before EOI", djpeg.ErrInvalidJPEG)
+		case m < 0xC0:
+			return nil, fmt.Errorf("%w: reserved marker 0xFF%02X", djpeg.ErrInvalidJPEG, m)
 		}
 		if pos+2 > len(data) {
 			return nil, fmt.Errorf("%w: truncated marker 0xFF%02X", djpeg.ErrInvalidJPEG, m)
@@ -84,6 +93,9 @@ func Scan(data []byte) (*Info, error) {
 		pos += length
 
 		switch {
+		case m == 0xC8 || m == 0xDE || m == 0xDF:
+			// JPG, DHP, EXP are unsupported markers.
+			return nil, fmt.Errorf("%w: unsupported marker 0xFF%02X", djpeg.ErrUnsupported, m)
 		case isSOF(m):
 			if info.haveFrameHeader {
 				return nil, fmt.Errorf("%w: duplicate SOF marker", djpeg.ErrInvalidJPEG)
@@ -95,9 +107,33 @@ func Scan(data []byte) (*Info, error) {
 			info.parseJFIF(payload)
 		case m == 0xEE:
 			info.parseAdobe(payload)
+		case m == 0xF8: // LSE / JPG8
+			if len(payload) >= 1 && payload[0] == 0x0D {
+				info.hasColorXform = true
+			}
 		case m == 0xDA: // SOS
 			if !info.haveFrameHeader {
 				return nil, fmt.Errorf("%w: SOS before frame header", djpeg.ErrInvalidJPEG)
+			}
+			if len(payload) < 4 {
+				return nil, fmt.Errorf("%w: truncated SOS segment", djpeg.ErrInvalidJPEG)
+			}
+			ns := int(payload[0])
+			if len(payload) != 1+2*ns+3 {
+				return nil, fmt.Errorf("%w: bad SOS length %d for %d components", djpeg.ErrInvalidJPEG, len(payload), ns)
+			}
+			if ns == 0 {
+				if info.baseline {
+					return nil, fmt.Errorf("%w: pseudo-SOS in baseline JPEG", djpeg.ErrInvalidJPEG)
+				}
+				info.hasPseudoSOS = true
+				continue
+			}
+			if ns > domain.MaxCompsInScan || ns > len(info.Components) {
+				return nil, fmt.Errorf("%w: bad SOS component count %d", djpeg.ErrInvalidJPEG, ns)
+			}
+			if ns < len(info.Components) {
+				info.hasMultipleScans = true
 			}
 			return info, nil
 		}
@@ -116,26 +152,38 @@ func (i *Info) parseSOF(m byte, p []byte) error {
 	i.Height = int(p[1])<<8 | int(p[2])
 	i.Width = int(p[3])<<8 | int(p[4])
 	n := int(p[5])
-	if n < 1 || len(p) < 6+3*n {
+	if n < 1 || n > domain.MaxComponents || len(p) != 6+3*n {
 		return fmt.Errorf("%w: bad SOF component count %d", djpeg.ErrInvalidJPEG, n)
 	}
 	if i.Width == 0 || i.Height == 0 {
 		return fmt.Errorf("%w: empty image dimensions %dx%d", djpeg.ErrInvalidJPEG, i.Width, i.Height)
 	}
+	if i.Width > domain.JPEGMaxDimension || i.Height > domain.JPEGMaxDimension {
+		return fmt.Errorf("%w: image dimensions %dx%d exceed maximum %d", djpeg.ErrInvalidJPEG, i.Width, i.Height, domain.JPEGMaxDimension)
+	}
+	comps := make([]jpegComponent, 0, n)
+	maxH, maxV := 0, 0
 	for c := 0; c < n; c++ {
 		off := 6 + 3*c
 		comp := jpegComponent{id: p[off], h: int(p[off+1] >> 4), v: int(p[off+1] & 0x0F)}
-		if comp.h == 0 || comp.v == 0 {
+		qt := int(p[off+2])
+		if comp.h == 0 || comp.h > domain.MaxSampFactor || comp.v == 0 || comp.v > domain.MaxSampFactor {
 			return fmt.Errorf("%w: invalid sampling factors for component %d", djpeg.ErrInvalidJPEG, c)
 		}
-		if comp.h > i.maxH {
-			i.maxH = comp.h
+		if qt >= domain.NumQuantTbls {
+			return fmt.Errorf("%w: invalid quantization table selector %d for component %d", djpeg.ErrInvalidJPEG, qt, c)
 		}
-		if comp.v > i.maxV {
-			i.maxV = comp.v
+		if comp.h > maxH {
+			maxH = comp.h
 		}
-		i.Components = append(i.Components, comp)
+		if comp.v > maxV {
+			maxV = comp.v
+		}
+		comps = append(comps, comp)
 	}
+	i.Components = comps
+	i.maxH = maxH
+	i.maxV = maxV
 	i.baseline = m == 0xC0
 	switch m {
 	case 0xC2, 0xC6, 0xCA, 0xCE:
@@ -152,7 +200,8 @@ func (i *Info) parseSOF(m byte, p []byte) error {
 
 func (i *Info) parseJFIF(p []byte) {
 	// "JFIF\0" + major, minor, unit, xdens(2), ydens(2)
-	if len(p) < 14 || string(p[:5]) != "JFIF\x00" || i.sawJFIF {
+	// Keep the last valid JFIF APP0 marker to match libjpeg's marker reader.
+	if len(p) < 14 || string(p[:5]) != "JFIF\x00" {
 		return
 	}
 	i.sawJFIF = true
@@ -231,19 +280,73 @@ func colorSpaceOfFormat(f djpeg.PixelFormat) djpeg.ColorSpace {
 	}
 }
 
+// StdlibColorSpaceConflict reports whether Go's image/jpeg infers a different
+// input color space than libjpeg / domain.InferJPEGColorSpace for this image.
+func (i *Info) StdlibColorSpaceConflict() bool {
+	if i == nil {
+		return false
+	}
+	return i.stdlibColorSpace() != i.inputColorSpace()
+}
+
+// Progressive reports whether the frame uses progressive mode.
+func (i *Info) Progressive() bool {
+	return i != nil && i.progressive
+}
+
+func (i *Info) stdlibColorSpace() djpeg.ColorSpace {
+	switch len(i.Components) {
+	case 1:
+		return djpeg.ColorSpaceGray
+	case 3:
+		if i.sawJFIF {
+			return djpeg.ColorSpaceYCbCr
+		}
+		if i.SawAdobe && i.adobeTransform == 0 {
+			return djpeg.ColorSpaceRGB
+		}
+		if i.Components[0].id == 'R' && i.Components[1].id == 'G' && i.Components[2].id == 'B' {
+			return djpeg.ColorSpaceRGB
+		}
+		return djpeg.ColorSpaceYCbCr
+	case 4:
+		if !i.SawAdobe {
+			return djpeg.ColorSpaceUnknown
+		}
+		if i.adobeTransform != 0 {
+			return djpeg.ColorSpaceYCCK
+		}
+		return djpeg.ColorSpaceCMYK
+	default:
+		return djpeg.ColorSpaceUnknown
+	}
+}
+
 // PlanFormat decides the output pixel format for a decode of this image under
 // the given djpeg options, or fails with djpeg.ErrUnsupported when the
 // requested combination cannot be produced by a non-djpeg backend.
 func (i *Info) PlanFormat(o *djpeg.Options) (djpeg.PixelFormat, error) {
+	if i == nil || o == nil {
+		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: nil plan input", djpeg.ErrInvalidOption)
+	}
 	if err := checkPortableOptions(o); err != nil {
 		return djpeg.PixelFormatUnknown, err
+	}
+	if i.Precision < 8 || i.Precision > 12 {
+		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: invalid %d-bit sample precision", djpeg.ErrInvalidJPEG, i.Precision)
+	}
+	if i.Precision != 8 {
+		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: %d-bit sample precision", djpeg.ErrUnsupported, i.Precision)
+	}
+	if i.hasColorXform {
+		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: JPEG color transform LSE marker", djpeg.ErrUnsupported)
+	}
+	if i.hasPseudoSOS {
+		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: non-8x8 pseudo-SOS JPEG", djpeg.ErrUnsupported)
 	}
 	native, err := i.NativeFormat()
 	if err != nil {
 		return djpeg.PixelFormatUnknown, err
-	}
-	if i.Precision != 8 {
-		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: %d-bit sample precision", djpeg.ErrUnsupported, i.Precision)
 	}
 	switch i.frameMarkerValue {
 	case 0xC0, 0xC1, 0xC2, 0xC9, 0xCA:
@@ -274,19 +377,98 @@ func (i *Info) PlanFormat(o *djpeg.Options) (djpeg.PixelFormat, error) {
 	return want, nil
 }
 
-// checkPortableOptions rejects options that change the decoded data layout or
-// semantics in ways only the pure-Go djpeg backend implements. Pure quality
-// knobs (IDCT method, upsampling, compatibility profile, ...) are ignored.
-func checkPortableOptions(o *djpeg.Options) error {
+// ValidateOptions validates option values that are invalid across all backends
+// (returning djpeg.ErrInvalidOption) before checking backend-specific support.
+func ValidateOptions(o *djpeg.Options) error {
+	if o == nil {
+		return fmt.Errorf("%w: nil options", djpeg.ErrInvalidOption)
+	}
 	if o.MaxMemoryBytes < 0 {
 		return fmt.Errorf("%w: max memory must be non-negative", djpeg.ErrInvalidOption)
 	}
 	if o.ScaleNumerator < 0 || o.ScaleDenominator < 0 || (o.ScaleNumerator == 0) != (o.ScaleDenominator == 0) {
 		return fmt.Errorf("%w: scale must be positive", djpeg.ErrInvalidOption)
 	}
+	if o.OutputGamma != 0 && (o.OutputGamma < 0 || math.IsNaN(o.OutputGamma) || math.IsInf(o.OutputGamma, 0)) {
+		return fmt.Errorf("%w: output gamma must be positive and finite", djpeg.ErrInvalidOption)
+	}
+	if o.IDCT < djpeg.IDCTDefault || o.IDCT > djpeg.IDCTFloat {
+		return fmt.Errorf("%w: unknown IDCT method %d", djpeg.ErrInvalidOption, o.IDCT)
+	}
+	if o.Upsampling < djpeg.UpsamplingDefault || o.Upsampling > djpeg.UpsamplingNearest {
+		return fmt.Errorf("%w: unknown upsampling mode %d", djpeg.ErrInvalidOption, o.Upsampling)
+	}
+	if o.Compatibility < djpeg.CompatibilityDefault || o.Compatibility > djpeg.CompatibilityLibjpegTurbo {
+		return fmt.Errorf("%w: unknown compatibility mode %d", djpeg.ErrInvalidOption, o.Compatibility)
+	}
+	if o.ChromaIDCTScaling < djpeg.ChromaIDCTScalingDefault || o.ChromaIDCTScaling > djpeg.ChromaIDCTScalingDisabled {
+		return fmt.Errorf("%w: unknown chroma IDCT scaling mode %d", djpeg.ErrInvalidOption, o.ChromaIDCTScaling)
+	}
+	if o.InputColorSpace < djpeg.InputAuto || o.InputColorSpace > djpeg.InputBigGamutYCbCr {
+		return fmt.Errorf("%w: unknown input color space %d", djpeg.ErrInvalidOption, o.InputColorSpace)
+	}
+	if o.OutputColorSpace < djpeg.ColorSpaceUnknown || o.OutputColorSpace > djpeg.ColorSpaceBigGamutYCbCr {
+		return fmt.Errorf("%w: unknown output color space %d", djpeg.ErrInvalidOption, o.OutputColorSpace)
+	}
+	if o.ColorTransform < djpeg.ColorTransformDefault || o.ColorTransform > djpeg.ColorTransformSubtractGreen {
+		return fmt.Errorf("%w: unknown color transform %d", djpeg.ErrInvalidOption, o.ColorTransform)
+	}
+	if o.DitherMode < djpeg.DitherDefault || o.DitherMode > djpeg.DitherFloydSteinberg {
+		return fmt.Errorf("%w: unknown dither mode %d", djpeg.ErrInvalidOption, o.DitherMode)
+	}
+	if o.QuantizationMode < djpeg.QuantizationDefault || o.QuantizationMode > djpeg.QuantizationOnePass {
+		return fmt.Errorf("%w: unknown quantization mode %d", djpeg.ErrInvalidOption, o.QuantizationMode)
+	}
+	if o.BlockSmoothing < djpeg.BlockSmoothingDefault || o.BlockSmoothing > djpeg.BlockSmoothingDisabled {
+		return fmt.Errorf("%w: unknown block smoothing mode %d", djpeg.ErrInvalidOption, o.BlockSmoothing)
+	}
+	if o.QuantizeColors {
+		if len(o.Colormap) > 0 {
+			if len(o.Colormap) > 256 {
+				return fmt.Errorf("%w: colormap has %d entries (max 256)", djpeg.ErrInvalidOption, len(o.Colormap))
+			}
+			for idx, c := range o.Colormap {
+				if c == nil {
+					return fmt.Errorf("%w: colormap entry %d is nil", djpeg.ErrInvalidOption, idx)
+				}
+			}
+		} else if o.DesiredNumColors < 0 || o.DesiredNumColors == 1 || o.DesiredNumColors > 256 {
+			return fmt.Errorf("%w: desired colors must be 0 or 2..256, got %d", djpeg.ErrInvalidOption, o.DesiredNumColors)
+		}
+	}
+	for _, sm := range o.SavedMarkers {
+		if !validMarkerCode(sm.Code) {
+			return fmt.Errorf("%w: unsupported marker code 0x%02X", djpeg.ErrInvalidOption, sm.Code)
+		}
+	}
+	for _, mp := range o.MarkerProcessors {
+		if !validMarkerCode(mp.Code) {
+			return fmt.Errorf("%w: unsupported marker code 0x%02X", djpeg.ErrInvalidOption, mp.Code)
+		}
+		if mp.Processor == nil {
+			return fmt.Errorf("%w: nil marker processor for 0x%02X", djpeg.ErrInvalidOption, mp.Code)
+		}
+	}
+	return nil
+}
+
+func validMarkerCode(code int) bool {
+	return code == djpeg.MarkerCOM || (code >= djpeg.MarkerAPP0 && code <= djpeg.MarkerAPP0+15)
+}
+
+// checkPortableOptions rejects options that change the decoded data layout or
+// semantics in ways only the pure-Go djpeg backend implements. Pure quality
+// knobs (IDCT method, upsampling, compatibility profile, ...) are ignored.
+func checkPortableOptions(o *djpeg.Options) error {
+	if err := ValidateOptions(o); err != nil {
+		return err
+	}
 	var bad []string
 	if o.RawDataOut {
 		bad = append(bad, "raw data output")
+	}
+	if o.BufferedImage {
+		bad = append(bad, "buffered image")
 	}
 	if o.ScaleNumerator != 0 && o.ScaleNumerator != o.ScaleDenominator {
 		bad = append(bad, "scaling")
@@ -315,36 +497,48 @@ func checkPortableOptions(o *djpeg.Options) error {
 	return nil
 }
 
-// config builds the djpeg.Config for a decode that produces format f.
+// Config builds the djpeg.Config for a decode that produces format f.
 func (i *Info) Config(f djpeg.PixelFormat) djpeg.Config {
 	ch := f.Channels()
+	jfifMajor, jfifMinor := i.jfifMajor, i.jfifMinor
+	xDensity, yDensity := i.xDensity, i.yDensity
+	if !i.sawJFIF {
+		jfifMajor, jfifMinor = 1, 1
+		xDensity, yDensity = 1, 1
+	}
 	return djpeg.Config{
-		Width:            i.Width,
-		Height:           i.Height,
-		ImageWidth:       i.Width,
-		ImageHeight:      i.Height,
-		Components:       ch,
-		Stride:           i.Width * ch,
-		PixelFormat:      f,
-		ColorSpace:       colorSpaceOfFormat(f),
-		InputComponents:  len(i.Components),
-		InputColorSpace:  i.inputColorSpace(),
-		DataPrecision:    i.Precision,
-		MaxHSampFactor:   i.maxH,
-		MaxVSampFactor:   i.maxV,
-		Baseline:         i.baseline,
-		Progressive:      i.progressive,
-		Arithmetic:       i.Arithmetic,
-		HasMultipleScans: i.progressive,
-		InputComplete:    true,
-		SawJFIFMarker:    i.sawJFIF,
-		JFIFMajorVersion: i.jfifMajor,
-		JFIFMinorVersion: i.jfifMinor,
-		DensityUnit:      i.densityUnit,
-		XDensity:         i.xDensity,
-		YDensity:         i.yDensity,
-		SawAdobeMarker:   i.SawAdobe,
-		AdobeTransform:   i.adobeTransform,
+		Width:             i.Width,
+		Height:            i.Height,
+		ImageWidth:        i.Width,
+		ImageHeight:       i.Height,
+		Components:        ch,
+		Stride:            i.Width * ch,
+		PixelFormat:       f,
+		ColorSpace:        colorSpaceOfFormat(f),
+		InputComponents:   len(i.Components),
+		InputColorSpace:   i.inputColorSpace(),
+		DataPrecision:     i.Precision,
+		MaxHSampFactor:    i.maxH,
+		MaxVSampFactor:    i.maxV,
+		MinDCTHScaledSize: domain.DCTSize,
+		MinDCTVScaledSize: domain.DCTSize,
+		BlockSize:         domain.DCTSize,
+		ScaleNum:          1,
+		ScaleDenom:        1,
+		OutputGamma:       1.0,
+		Baseline:          i.baseline,
+		Progressive:       i.progressive,
+		Arithmetic:        i.Arithmetic,
+		HasMultipleScans:  i.progressive || i.hasMultipleScans,
+		InputComplete:     true,
+		SawJFIFMarker:     i.sawJFIF,
+		JFIFMajorVersion:  jfifMajor,
+		JFIFMinorVersion:  jfifMinor,
+		DensityUnit:       i.densityUnit,
+		XDensity:          xDensity,
+		YDensity:          yDensity,
+		SawAdobeMarker:    i.SawAdobe,
+		AdobeTransform:    i.adobeTransform,
 	}
 }
 
@@ -371,12 +565,54 @@ func ResolveOptions(opts []djpeg.Option) djpeg.Options {
 
 // ReadAll buffers a JPEG input so that several decoders can replay it.
 func ReadAll(r io.Reader) ([]byte, error) {
+	return ReadAllContextLimit(context.Background(), r, 0)
+}
+
+// ReadAllContextLimit buffers a JPEG input, stopping if ctx is cancelled or if
+// the input exceeds limit bytes (when limit > 0).
+func ReadAllContextLimit(ctx context.Context, r io.Reader, limit int64) ([]byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if r == nil {
 		return nil, fmt.Errorf("%w: nil reader", djpeg.ErrInvalidJPEG)
 	}
-	data, err := io.ReadAll(r)
+	var src io.Reader = r
+	if ctx != nil && ctx.Done() != nil {
+		src = ctxReader{ctx: ctx, r: r}
+	}
+	if limit > 0 && limit < math.MaxInt64 {
+		src = io.LimitReader(src, limit+1)
+	}
+	data, err := io.ReadAll(src)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read JPEG input: %v", djpeg.ErrInvalidJPEG, err)
+		if ctx != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+		}
+		return nil, fmt.Errorf("%w: read JPEG input: %w", djpeg.ErrInvalidJPEG, err)
+	}
+	if limit > 0 && int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: input exceeds memory limit %d bytes", djpeg.ErrMemoryLimit, limit)
 	}
 	return data, nil
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := c.r.Read(p)
+	if cerr := c.ctx.Err(); cerr != nil {
+		return n, cerr
+	}
+	return n, err
 }

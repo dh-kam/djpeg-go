@@ -13,42 +13,34 @@ type decompMaster struct {
 	// (for color quantization mode switching)
 }
 
-// sharedRangeLimit is the read-only sample_range_limit table shared across
-// decompressors (jdmaster.c prepare_range_limit_table).
-var sharedRangeLimit = func() []uint8 {
-	const (
-		maxJSample  = 255
-		rangeCenter = (maxJSample + 1) / 2 // 128
-	)
-
-	// Total table size: entries from -rangeCenter to maxJSample + rangeCenter
-	tableSize := 2*(maxJSample+1) + maxJSample + 1
-	table := make([]uint8, tableSize)
-
-	offset := rangeCenter
-	limit := table[offset:]
-
-	// Main part: limit[x] = x for 0..maxJSample
-	for i := 0; i <= maxJSample; i++ {
+// sharedRangeLimitTemplate is the read-only template for sample_range_limit
+// (0..255 identity followed by 255-clamped overflow entries).
+var sharedRangeLimitTemplate = func() [256 + 128]uint8 {
+	var limit [256 + 128]uint8
+	for i := 0; i <= 255; i++ {
 		limit[i] = uint8(i)
 	}
-
-	// End: limit[x] = maxJSample for x > maxJSample
-	for i := maxJSample + 1; i <= maxJSample+rangeCenter; i++ {
-		limit[i] = maxJSample
+	for i := 256; i < len(limit); i++ {
+		limit[i] = 255
 	}
 	return limit
 }()
 
-// prepareRangeLimitTable attaches the sample_range_limit table.
+// prepareRangeLimitTable attaches an isolated per-decompressor sample_range_limit
+// slice so mutating d.SampleRangeLimit cannot affect other instances.
 // Ported from jdmaster.c prepare_range_limit_table().
 func prepareRangeLimitTable(d *Decompressor) {
-	d.SampleRangeLimit = sharedRangeLimit
+	limit := make([]uint8, len(sharedRangeLimitTemplate))
+	copy(limit, sharedRangeLimitTemplate[:])
+	d.SampleRangeLimit = limit
 }
 
 // CalcOutputDimensions computes output image dimensions for full decompression.
 // Ported from jdmaster.c jpeg_calc_output_dimensions().
 func CalcOutputDimensions(d *Decompressor) {
+	if d == nil {
+		return
+	}
 	// Compute core output dimensions
 	coreOutputDimensions(d)
 
@@ -165,6 +157,7 @@ func defaultDecompressParms(d *Decompressor) {
 	d.RawDataOut = false
 	d.DCTMethod = domain.IDCTISlow
 	d.DoFancyUpsampling = true
+	d.DisableChromaIDCTScaling = false
 	d.DoBlockSmoothing = true
 	d.QuantizeColors = false
 	d.DitherMode = domain.DitherFS

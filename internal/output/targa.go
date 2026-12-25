@@ -19,21 +19,23 @@ type targaWriter struct {
 
 // Start writes the TGA file header.
 func (t *targaWriter) Start(w io.Writer, info *ImageInfo) error {
+	t.w = nil
+	t.info = nil
+	t.useColormap = false
+	t.buf = nil
 	if err := validateWriterStart(w, info, "targa"); err != nil {
 		return err
 	}
 	if info.Width > 65535 || info.Height > 65535 {
 		return fmt.Errorf("targa: image dimensions %dx%d exceed 65535", info.Width, info.Height)
 	}
-	t.w = w
-	t.info = info
-	t.useColormap = false
-	t.buf = nil
 
 	// Determine image type and bits per pixel
 	var imageType byte
 	var bitsPerPixel byte
 	var numColors int
+	var useColormap bool
+	var buf []byte
 
 	switch info.ColorSpace {
 	case ColorSpaceGrayscale:
@@ -41,7 +43,7 @@ func (t *targaWriter) Start(w io.Writer, info *ImageInfo) error {
 			if err := validateColormapForSpace(info.Colormap, info.ColorSpace, "targa"); err != nil {
 				return err
 			}
-			t.buf = make([]byte, info.Width)
+			buf = make([]byte, info.Width)
 		}
 		// Targa doesn't have a mapped grayscale format; demap if quantized.
 		imageType = 3 // uncompressed grayscale
@@ -55,20 +57,24 @@ func (t *targaWriter) Start(w io.Writer, info *ImageInfo) error {
 			numColors = info.Colormap.NumColors
 			imageType = 1 // colormapped
 			bitsPerPixel = 8
-			t.useColormap = true
+			useColormap = true
 		} else {
 			imageType = 2 // uncompressed true-color
 			bitsPerPixel = 24
+			buf = make([]byte, info.Width*3)
 		}
 
 	default:
 		return fmt.Errorf("targa: unsupported color space")
 	}
+	if _, err := expectedInputRowBytes(info); err != nil {
+		return fmt.Errorf("targa: %w", err)
+	}
 
 	// Build the 18-byte TGA header
 	var header [18]byte
 
-	if t.useColormap {
+	if useColormap {
 		header[1] = 1 // color map type 1 (has colormap)
 		header[5] = byte(numColors & 0xFF)
 		header[6] = byte(numColors >> 8)
@@ -88,7 +94,7 @@ func (t *targaWriter) Start(w io.Writer, info *ImageInfo) error {
 	}
 
 	// Write the colormap if present (BGR order)
-	if t.useColormap && info.Colormap != nil {
+	if useColormap && info.Colormap != nil {
 		cm := rgbColormap(info.Colormap, info.ColorSpace, info.InvertedCMYK)
 		for i := 0; i < numColors; i++ {
 			// TGA colormap is BGR
@@ -101,11 +107,10 @@ func (t *targaWriter) Start(w io.Writer, info *ImageInfo) error {
 		}
 	}
 
-	// Allocate row buffer if needed for RGB -> BGR conversion
-	if colorSpaceCanWriteRGB(info.ColorSpace) && !t.useColormap {
-		t.buf = make([]byte, info.Width*3)
-	}
-
+	t.w = w
+	t.info = info
+	t.useColormap = useColormap
+	t.buf = buf
 	return nil
 }
 
@@ -116,7 +121,10 @@ func (t *targaWriter) WriteScanline(line []byte) error {
 	if t.info == nil {
 		return fmt.Errorf("targa: writer not started")
 	}
-	need := expectedInputRowBytes(t.info)
+	need, err := expectedInputRowBytes(t.info)
+	if err != nil {
+		return fmt.Errorf("targa: %w", err)
+	}
 	if len(line) < need {
 		return fmt.Errorf("targa: scanline has %d bytes, want at least %d", len(line), need)
 	}

@@ -225,3 +225,170 @@ func TestWithContextCancelsCooperatively(t *testing.T) {
 		t.Fatalf("progressive pre-cancelled err = %v, want context.Canceled", err)
 	}
 }
+
+func TestNilDecoderAndNewDecoderNilNeverPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		dec  *djpeg.Decoder
+	}{
+		{"nil_receiver", nil},
+		{"nil_reader", djpeg.NewDecoder(nil)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := tc.dec
+			if _, err := d.ReadHeader(); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("ReadHeader err = %v", err)
+			}
+			if _, _, err := d.ReadHeaderRequireImage(true); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("ReadHeaderRequireImage err = %v", err)
+			}
+			if _, err := d.ConsumeInput(); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("ConsumeInput err = %v", err)
+			}
+			if err := d.Start(); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("Start err = %v", err)
+			}
+			if _, err := d.ReadScanlines([][]byte{{0}}); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("ReadScanlines err = %v", err)
+			}
+			if _, _, err := d.CropScanline(0, 1); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("CropScanline err = %v", err)
+			}
+			if _, err := d.SkipScanlines(1); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("SkipScanlines err = %v", err)
+			}
+			if _, err := d.StartOutput(1); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("StartOutput err = %v", err)
+			}
+			if _, err := d.FinishOutput(); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("FinishOutput err = %v", err)
+			}
+			if _, err := d.ReadRawData(); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("ReadRawData err = %v", err)
+			}
+			if _, _, err := d.ReadRawDataRows(8); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("ReadRawDataRows err = %v", err)
+			}
+			if _, err := d.ReadCoefficients(); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("ReadCoefficients err = %v", err)
+			}
+			if err := d.NewColormap(color.Palette{color.Black}); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("NewColormap err = %v", err)
+			}
+			if err := d.Finish(); !errors.Is(err, djpeg.ErrInvalidOption) {
+				t.Errorf("Finish err = %v", err)
+			}
+			if d == nil {
+				if err := d.SetSource(bytes.NewReader(nil)); !errors.Is(err, djpeg.ErrInvalidOption) {
+					t.Errorf("nil SetSource err = %v", err)
+				}
+				if err := d.SetIDCT(djpeg.IDCTInt); !errors.Is(err, djpeg.ErrInvalidOption) {
+					t.Errorf("nil SetIDCT err = %v", err)
+				}
+			}
+			// Accessors must return zero values without panic.
+			_ = d.OutputScanline()
+			_ = d.InputScanNumber()
+			_ = d.OutputScanNumber()
+			_ = d.InputComplete()
+			_ = d.HasMultipleScans()
+			_ = d.RawDataLinesPerIMCURow()
+			_ = d.Palette()
+			_ = d.Markers()
+			_, _ = d.QuantizationTable(0)
+			_, _ = d.HuffmanTable(0, djpeg.HuffmanTableDC)
+			_, _ = d.ArithmeticConditioningTable(0)
+			_ = d.ArithmeticConditioningTables()
+			_ = d.Components()
+			_ = d.RestartInterval()
+			_ = d.ScanParameters()
+			_ = d.CCIR601Sampling()
+			_ = d.OutputConfig()
+			_ = d.Header()
+			_ = d.IsBaseline()
+			_ = d.IsProgressive()
+			_ = d.IsArithmetic()
+			d.SetProgressMonitor(nil)
+			d.SetContext(nil)
+			d.Abort()
+		})
+	}
+}
+
+func TestSecondReadCoefficientsAndPostFinishGuards(t *testing.T) {
+	data := readRootFixture(t, "gray_8x8.jpg")
+
+	// Second ReadCoefficients call must fail instead of returning all-zero blocks.
+	dec := djpeg.NewDecoder(bytes.NewReader(data))
+	if _, err := dec.ReadCoefficients(); err != nil {
+		t.Fatalf("first ReadCoefficients: %v", err)
+	}
+	if _, err := dec.ReadCoefficients(); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("second ReadCoefficients err = %v, want ErrInvalidOption", err)
+	}
+
+	// Post-Finish ReadScanlines and CropScanline must fail instead of returning (0, nil) / succeeding.
+	dec2 := djpeg.NewDecoder(bytes.NewReader(data))
+	if err := dec2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := dec2.CropScanline(0, 4); err != nil {
+		t.Fatal(err)
+	}
+	row := make([]byte, dec2.OutputConfig().Stride)
+	for y := 0; y < dec2.OutputConfig().Height; y++ {
+		if _, err := dec2.ReadScanlines([][]byte{row}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := dec2.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dec2.ReadScanlines([][]byte{row}); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("ReadScanlines after Finish err = %v, want ErrInvalidOption", err)
+	}
+	if _, _, err := dec2.CropScanline(0, 2); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("CropScanline after Finish err = %v, want ErrInvalidOption", err)
+	}
+}
+
+func TestWithFast216ColorsRawDataScaleAndHugeStrideRaster(t *testing.T) {
+	data := readRootFixture(t, "test_color.jpg")
+
+	// Both option orders of WithFast + WithQuantizeColors(0) must pick 216 colors.
+	for _, opts := range [][]djpeg.Option{
+		{djpeg.WithFast(), djpeg.WithQuantizeColors(0)},
+		{djpeg.WithQuantizeColors(0), djpeg.WithFast()},
+	} {
+		cfg, err := djpeg.DecodeRasterConfig(bytes.NewReader(data), opts...)
+		if err != nil {
+			t.Fatalf("DecodeRasterConfig: %v", err)
+		}
+		if cfg.DesiredNumColors != 216 {
+			t.Fatalf("DesiredNumColors = %d, want 216", cfg.DesiredNumColors)
+		}
+	}
+
+	// WithRawDataOutput + WithScale(1, 2) must agree between DecodeRasterConfig and DecodeRawComponents.
+	cfgHeader, err := djpeg.DecodeRasterConfig(bytes.NewReader(data), djpeg.WithRawDataOutput(), djpeg.WithScale(1, 2))
+	if err != nil {
+		t.Fatalf("DecodeRasterConfig raw+scale: %v", err)
+	}
+	_, cfgRaw, err := djpeg.DecodeRawComponents(bytes.NewReader(data), djpeg.WithScale(1, 2))
+	if err != nil {
+		t.Fatalf("DecodeRawComponents raw+scale: %v", err)
+	}
+	if cfgHeader.Width != cfgRaw.Width || cfgHeader.Height != cfgRaw.Height {
+		t.Fatalf("raw+scale header %dx%d != raw output %dx%d", cfgHeader.Width, cfgHeader.Height, cfgRaw.Width, cfgRaw.Height)
+	}
+
+	// Manually constructed Raster with huge Stride must not overflow/panic in At or RGBA.
+	r := &djpeg.Raster{
+		Pix:    make([]byte, 16),
+		Stride: math.MaxInt / 2,
+		Rect:   image.Rect(0, 0, 2, 4),
+		Format: djpeg.PixelFormatRGB24,
+	}
+	_ = r.At(1, 3)
+	_ = r.RGBA()
+}
