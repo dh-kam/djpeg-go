@@ -1,30 +1,136 @@
 # djpeg-go
 
+[English](README.md) | [한국어](README.ko.md)
+
 `djpeg-go`는 Independent JPEG Group의 JPEG 소프트웨어 중 decompressor 경로를
 Pure Go로 포팅한 프로젝트입니다. 라이브러리 목표는 libjpeg 호환 decompressor
 API이고, `cmd/djpeg` 바이너리는 그 API 위에 얹힌 CLI 호환/디버그 도구입니다.
 현재 기준 upstream은 2024년 1월 14일에 배포된 IJG libjpeg 9f입니다.
 
-디코더는 Go로 구현되어 있으며 런타임에 libjpeg를 링크하지 않습니다. 로컬의
-`jpeg-9f/` 트리는 parity와 성능 테스트를 위한 upstream 기준 구현으로
-보관합니다.
+디코더는 CGo 없이 순수 Go로 구현되어 있으며 런타임에 libjpeg를 링크하지
+않습니다. 로컬의 `jpeg-9f/` 트리는 parity와 과거 비교를 위한 upstream 기준
+소스로 보관합니다.
 
 ## 현재 상태
 
-- 모든 JPEG coding process(baseline, extended sequential, progressive)를
-  Huffman/arithmetic entropy coding 모두에서 지원하며 테스트로 검증합니다
-  (scanline, raw component, coefficient).
-- CLI 출력 중 PPM/PGM 경로가 가장 많이 검증되어 있습니다.
-- BMP, Targa, RLE, 제한적인 GIF writer 코드가 있지만 exact parity 측정은
-  현재 PPM/PGM 출력 기준입니다.
-- `CompatibilityLibjpegTurbo`(동작 동일: `CompatibilityPopplerPDF`)는 random100 및 fixture 코퍼스(모든 샘플링 레이아웃,
-  progressive, arithmetic, restart interval)에서 libjpeg-turbo 2.1
-  (ImageMagick 7)과 픽셀 단위로 일치합니다. [docs/known-issues.md](docs/known-issues.md) 참고.
+- **전체 JPEG coding process 지원 (behavior fixture 32/32)**: baseline,
+  extended sequential, progressive 모드를 Huffman 및 arithmetic entropy
+  coding 모두에서 지원하며, restart interval, 모든 주요 샘플링 레이아웃
+  (4:4:4, 4:2:2, 4:4:0, 4:2:0, 4:1:1), grayscale, RGB, CMYK/YCCK, big-gamut
+  YCC/RGB(`LSE` / subtract-green)와 scanline·raw component·DCT 계수 출력을
+  제공합니다.
+- **정확한 렌더링 일치성**:
+  - `CompatibilityLibjpegTurbo`(별칭: `CompatibilityPopplerPDF`)는
+    `random100` 코퍼스, GeoTopo PDF 픽스처, IJG 참조 장미 사진, behavior
+    픽스처 코퍼스(단, `libjpeg-turbo`가 미지원하는 big-gamut YCC 제외)에서
+    `libjpeg-turbo 2.1.5`(Poppler / ImageMagick 7 / Pillow)와 **픽셀 단위
+    100.00% 일치(diff 픽셀 0개)**합니다. [docs/known-issues.md](docs/known-issues.md) 참고.
+  - 기본 모드는 `tests/testdata/random100`에서 IJG 9f `djpeg -dct int`와
+    기본 smooth 및 `--nosmooth` 모두 **Exact-100 일치**를 달성했습니다.
+- **신뢰할 수 없는 입력 대비 하드닝**:
+  - 저장 마커, 스캔 세그먼트, iMCU 스트리밍 링 버퍼, 렌더러 스크래치 버퍼,
+    계수 배열, 양자화기, `codec` 입력 버퍼링, CLI 출력 writer 전반에 통합
+    `MaxMemoryBytes` 예산 적용.
+  - 마커 파싱, 엔트로피 디코딩, restart 재동기화, 복원, 렌더링, `codec`
+    변환 루프 전체에 협력적 `context.Context` 취소 전파.
+  - DHT/DQT 원자적 스테이징 커밋, 조기 마커 충돌 시 `insufficient_data`
+    래치(Huffman CPU 증폭 차단), `0xFF` 패딩 상한, `umask`/심볼릭 링크를
+    안전하게 처리하는 원자적 CLI 파일 쓰기, 퍼징 검증.
+- **CLI 출력**: PPM/PGM 경로가 가장 철저히 검증되어 있으며 BMP, OS/2 BMP,
+  Targa, RLE, GIF/GIF0 writer도 포함되어 있습니다.
 
-API 등급, 버전 정책, 호환성 약속: [docs/stability.md](docs/stability.ko.md).
+API 등급, 버전 정책, 호환성 약속: [docs/stability.ko.md](docs/stability.ko.md).
 
-최신 측정 결과는 [docs/exact-100-result.md](docs/exact-100-result.md)와
+## 성능 및 라이브러리 비교
+
+**2026-12-27** 측정, Linux x86-64, Intel Core i7-12700K (논리 CPU 20개),
+Go 1.25.7, 이미지당 단일 스레드 디코딩 기준입니다(Go: `go test -bench
+-benchmem`으로 `benchtime=5x` 3회 중앙값, Pillow: 인메모리 배치 15–25회
+중앙값, CLI: 워밍업 후 전체 코퍼스 5회 중앙값). 상세 방법론과 최적화 이력은
 [docs/performance.md](docs/performance.md)를 참고하세요.
+
+### 1. 고엔트로피 코퍼스 (`tests/testdata/random100/*.jpg`)
+
+baseline JPEG 100장, 압축 입력 20.02 MB, 출력 픽셀 **21,262,941**개.
+
+| 라이브러리 / 모드 | 런타임 | 출력 | 중앙값 시간 | 처리량 | `djpeg-go` 기본 대비 | Heap Alloc / op | Allocs / op |
+|---|---|---|---:|---:|---:|---:|---:|
+| Pillow 12.1.1 (`libjpeg-turbo 2.1.5`) | Native C + SIMD | RGB24 | 162.1 ms | 131.2 MP/s | 1.91× 빠름 | — (C heap) | — |
+| `djpeg-go` (`DecodeRaster` + `WithFast`) | Pure Go | RGB24 | 285.9 ms | 74.4 MP/s | 1.08× 빠름 | 70.2 MB | 6,724 |
+| `djpeg-go` (`DecodeRaster` + `WithNoSmooth`) | Pure Go | RGB24 | 294.4 ms | 72.2 MP/s | 1.05× 빠름 | 71.5 MB | 6,330 |
+| **`djpeg-go` (`DecodeRaster`, 기본 IJG 9f)** | **Pure Go** | **RGB24** | **309.7 ms** | **68.7 MP/s** | **1.00×** | **71.0 MB** | **6,325** |
+| `djpeg-go` (스트리밍 `ReadScanlines`, 기본) | Pure Go | RGB24 행 | 311.5 ms | 68.3 MP/s | 0.99× | **6.90 MB** | **6,108** |
+| `djpeg-go` (`DecodeRaster`, `CompatibilityLibjpegTurbo`) | Pure Go | RGB24 | 318.2 ms | 66.8 MP/s | 0.97× | 72.7 MB | 6,483 |
+| `gen2brain/jpegli` v0.4.2 | Go + WASM (`wazero`) | `*image.YCbCr` | 420.8 ms | 50.5 MP/s | 1.36× 느림 | 331.9 MB | 50,497 |
+| Go 표준 `image/jpeg` (`jpeg.Decode` 원본) | Pure Go | `*image.YCbCr` | 484.0 ms | 43.9 MP/s | 1.56× 느림 | 42.5 MB | 540 |
+| Go 표준 `image/jpeg` → RGB24 (`codec.BackendStdlib`) | Pure Go | RGB24 | 604.0 ms | 35.2 MP/s | 1.95× 느림 | 151.9 MB | 3,522 |
+
+> `random100` 기준 순수 Go `djpeg-go`는 RGB 변환을 생략한 Go 표준 `image/jpeg`
+> 보다도 **1.56× 빠르며**, 동일한 RGB24 출력 기준으로는 **1.95× 빠르고 힙
+> 할당을 2.1× 절감**(스트리밍 스캔라인 모드에서는 **22× 절감**, 6.90 MB)합니다.
+> `gen2brain/jpegli`(WASM) 대비 **1.36× 빠르고 힙 할당은 4.7× 적으며**,
+> 네이티브 C+SIMD `libjpeg-turbo`와도 **1.91×** 격차 이내입니다.
+
+### 2. 사진 및 PDF 다이어그램 코퍼스 (GeoTopo + IJG Rose, ×50)
+
+일반적인 압축률의 실제 이미지 100회 디코딩(GeoTopo 359×372 PDF 다이어그램 +
+IJG Rose 227×149 사진 × 50회), 출력 픽셀 **8,368,550**개.
+
+| 라이브러리 / 모드 | 런타임 | 출력 | 중앙값 시간 | 처리량 | Heap Alloc / op | Allocs / op |
+|---|---|---|---:|---:|---:|---:|
+| Pillow 12.1.1 (`libjpeg-turbo 2.1.5`) | Native C + SIMD | RGB24 | 22.3 ms | 376.1 MP/s | — (C heap) | — |
+| `djpeg-go` (`DecodeRaster` + `WithFast`) | Pure Go | RGB24 | 51.1 ms | 163.6 MP/s | 29.6 MB | 6,729 |
+| `djpeg-go` (`DecodeRaster` + `WithNoSmooth`) | Pure Go | RGB24 | 51.5 ms | 162.6 MP/s | 29.5 MB | 6,331 |
+| Go 표준 `image/jpeg` (`jpeg.Decode` 원본) | Pure Go | `*image.YCbCr` | 61.8 ms | 135.5 MP/s | 15.3 MB | 600 |
+| **`djpeg-go` (`DecodeRaster`, 기본 IJG 9f)** | **Pure Go** | **RGB24** | **63.8 ms** | **131.3 MP/s** | **30.3 MB** | **6,327** |
+| `djpeg-go` (`DecodeRaster`, `CompatibilityLibjpegTurbo`) | Pure Go | RGB24 | 70.3 ms | 119.0 MP/s | 31.8 MB | 6,528 |
+| `gen2brain/jpegli` v0.4.2 | Go + WASM (`wazero`) | `*image.YCbCr` | 102.1 ms | 82.0 MP/s | 135.3 MB | 49,970 |
+| Go 표준 `image/jpeg` → RGB24 (`codec.BackendStdlib`) | Pure Go | RGB24 | 115.4 ms | 72.5 MP/s | 43.3 MB | 2,901 |
+
+### 3. CLI 배치 처리량 및 기능 지원 범위
+
+- **CLI 배치 (`random100`, 프로세스 100회 실행 → PPM)**: `djpeg-go`는
+  **551.0 ms**(`--nosmooth`), **576.3 ms**(`--compatibility libjpeg-turbo`),
+  **577.2 ms**(기본)로 ImageMagick 7.1.2-18(`magick <in> ppm:-`, **735.2 ms**)
+  대비 프로세스 기동 오버헤드가 작아 파일당 CLI 실행 기준 **1.27× 빠릅니다**.
+- **포맷/코딩 프로세스 지원 범위 (`tests/testdata/behavior/*.jpg`, 32개 픽스처)**:
+
+| 라이브러리 | 성공 수 | Arithmetic (7) | Progressive + DRI | `libjpeg-turbo` 4:2:0 완전 일치 | IJG 9 LSE / BG-YCC | Zero CGo |
+|---|---:|:---:|:---:|:---:|:---:|:---:|
+| **`djpeg-go`** | **32 / 32** | 지원 | 지원 | **지원** (`CompatibilityLibjpegTurbo`) | **지원** | **지원** |
+| Pillow 12.1.1 / ImageMagick 7.1.2 (`libjpeg-turbo 2.1.5`) | 31 / 32 | 지원 | 지원 | 기준 구현 | 미지원 (`0xF8` LSE 실패) | 미지원 (C) |
+| `gen2brain/jpegli` v0.4.2 | 24 / 32 | 미지원 (WASM trap) | 미지원 | 미지원 (`*image.YCbCr`) | 미지원 (건너뜀) | 지원 (WASM) |
+| Go 표준 `image/jpeg` (Go 1.25.7) | 23 / 32 | 미지원 | 미지원 | 미지원 (`*image.YCbCr`) | 미지원 | 지원 |
+
+## 결과물 및 픽셀 Diff 비교
+
+**`libjpeg-turbo 2.1.5`** 기준 출력(Poppler `pdfimages`, Pillow 12.1.1,
+ImageMagick 7.1.2-18과 바이트 단위 동일)과의 시각적 비교입니다. 하단 행은
+픽셀별 최대 채널 오차를 **10배 증폭**한 히트맵(`max(|ΔR|, |ΔG|, |ΔB|) × 10`)이며,
+완전한 검은색(`Δ = 0`)이 비트 단위 일치 픽셀을 의미합니다.
+
+### GeoTopo PDF 다이어그램 (`359×372`, 4:2:0 Baseline)
+
+![GeoTopo PDF 다이어그램 출력 및 픽셀 diff 비교](docs/images/diff-geotopo-p76.png)
+
+### IJG 참조 장미 사진 (`227×149`, 4:2:0 Baseline)
+
+![IJG 참조 장미 사진 출력 및 픽셀 diff 비교](docs/images/diff-ijg-rose.png)
+
+| 디코더 | GeoTopo 완전 일치 픽셀 | GeoTopo `max \|Δ\|` / MAE / PSNR | Rose 완전 일치 픽셀 | Rose `max \|Δ\|` / MAE / PSNR |
+|---|---:|---:|---:|---:|
+| **`djpeg-go` (`CompatibilityLibjpegTurbo`)** | **133,548 / 133,548 (100.00%)** | **0 / 0.0000 / ∞** | **33,823 / 33,823 (100.00%)** | **0 / 0.0000 / ∞** |
+| `djpeg-go` (기본 / IJG 9f scaled chroma IDCT) | 83,613 / 133,548 (62.61%) | 108 / 1.0066 / 37.40 dB | 14,939 / 33,823 (44.17%) | 28 / 0.7442 / 43.91 dB |
+| `djpeg-go` (`--nosmooth`, box upsampling) | 81,453 / 133,548 (60.99%) | 114 / 1.3412 / 35.23 dB | 10,944 / 33,823 (32.36%) | 34 / 1.2762 / 39.88 dB |
+| Go 표준 `image/jpeg` (Go 1.25.7) | 65,873 / 133,548 (49.33%) | 113 / 1.3971 / 35.23 dB | 6,073 / 33,823 (17.96%) | 34 / 1.3635 / 39.81 dB |
+| `gen2brain/jpegli` v0.4.2 (WASM → `*image.YCbCr`) | 15,013 / 133,548 (11.24%) | 118 / 2.0355 / 34.48 dB | 5,353 / 33,823 (15.83%) | 34 / 1.4988 / 39.34 dB |
+
+> 차이가 발생하는 이유: `CompatibilityLibjpegTurbo`는 `libjpeg-turbo`의 8×8
+> 정수 IDCT, triangle fancy 4:2:0/4:2:2/4:4:0 크로마 필터, 고정소수점 YCbCr→RGB
+> 테이블을 비트 단위로 재현합니다. 기본 `djpeg-go`는 IJG 9f의 16×16 scaled
+> chroma IDCT를 따릅니다(IJG 9f `djpeg`와 Exact-100 일치). Go 표준 `image/jpeg`와
+> `gen2brain/jpegli`는 `*image.YCbCr`(`SubsampleRatio420`)을 반환하므로 RGB
+> 변환 시 최근접 크로마 업샘플링과 Go `color.YCbCrToRGB`를 거치게 됩니다.
 
 ## Upstream
 
@@ -60,20 +166,20 @@ go install ./cmd/djpeg
 단일 release 타깃 빌드:
 
 ```bash
-make linux-amd64-release VERSION=v0.1.0-202605.1-9f
+make linux-amd64-release VERSION=v0.11.1-202612.1-9f
 ```
 
 전체 release 타깃 빌드:
 
 ```bash
-make release VERSION=v0.1.0-202605.1-9f
+make release VERSION=v0.11.1-202612.1-9f
 ```
 
 릴리스 태그는 `vSEMVER-YYYYMM.seq-upstreamversion` 형식을 사용합니다.
-예시는 `v0.1.0-202605.1-9f`입니다. 현재 월 기준 다음 태그를 출력하려면:
+예시는 `v0.11.1-202612.1-9f`입니다. 현재 월 기준 다음 태그를 출력하려면:
 
 ```bash
-make bump-up SEMVER=0.1.0 UPSTREAM_VERSION=9f
+make bump-up SEMVER=0.11.1 UPSTREAM_VERSION=9f
 ```
 
 ## 빠른 사용법
@@ -114,17 +220,20 @@ func main() {
 }
 ```
 
-정확한 byte layout이 필요하면 raw pixel raster를 사용할 수 있습니다.
+정확한 바이트 레이아웃, 컨텍스트 취소, 메모리 상한이 필요하면 raw pixel
+raster API를 사용합니다.
 
 ```go
 raster, err := libjpeg.DecodeRaster(
 	input,
+	libjpeg.WithContext(ctx),
+	libjpeg.WithMaxMemory(64<<20),
 	libjpeg.WithCompatibility(libjpeg.CompatibilityPopplerPDF),
 )
 if err != nil {
 	return err
 }
-// raster.Pix는 top-down Gray8 또는 RGB24 데이터이며 row당 raster.Stride byte입니다.
+// raster.Pix는 top-down Gray8, RGB24 또는 CMYK32 데이터이며 row당 raster.Stride byte입니다.
 ```
 
 현재 import path는 repository 이름을 따릅니다. 예제에서 root package를 `libjpeg`로
@@ -152,7 +261,7 @@ PDF 4:2:0 DCT stream에서 Poppler/ImageMagick 방식 출력과 맞추기:
 기존 `--turbo-fancy` 플래그는 이 compatibility profile의 deprecated alias로
 유지합니다.
 
-파일로 출력:
+파일로 출력(`umask` 준수 및 기존 파일 권한을 보존하는 원자적 임시 파일 스테이징):
 
 ```bash
 ./dist/djpeg-linux-amd64-debug --ppm --outfile output.ppm input.jpg
@@ -166,8 +275,9 @@ PDF 4:2:0 DCT stream에서 Poppler/ImageMagick 방식 출력과 맞추기:
 
 `codec` 하위 패키지는 순수 Go 디코더와 Go 표준 `image/jpeg`를 하나의 `codec.Decoder`
 인터페이스로 묶습니다. 백엔드를 하나만 지정하면 해당 구현을 그대로 반환하고, 여러 개를
-지정하면 순서대로 시도하는 폴백 체인이 됩니다(입력은 한 번만 읽어 버퍼링한 뒤 각 백엔드에
-다시 제공합니다). 공개 API는 모두 순수 Go이며 외부 프로세스를 실행하지 않습니다.
+지정하면 순서대로 시도하는 폴백 체인이 됩니다(입력은 한 번만 읽어 버퍼링하며
+`MaxMemoryBytes` 예산에서 차감한 뒤 각 백엔드에 다시 제공합니다). 공개 API는
+모두 순수 Go이며 외부 프로세스를 실행하지 않습니다.
 
 ```go
 dec, err := codec.NewDecoder(codec.Config{
@@ -183,9 +293,10 @@ res, err := dec.DecodeRasterContext(ctx, input)
 ```
 
 두 백엔드 모두 Gray8, RGB24, CMYK32 래스터를 반환합니다. CMYK32 샘플은 libjpeg의 원본
-극성(Adobe 파일은 반전된 CMYK, 0 = 잉크 최대)을 유지하며, `DecodeConfig`는 Adobe/컴포넌트
-메타데이터를 일관되게 보고합니다. `BackendStdlib`은 지원할 수 없는 옵션(스케일링, 양자화,
-raw 출력 등)에 `djpeg.ErrUnsupported`를 반환하므로 폴백 체인은 다음 백엔드로 넘어갑니다.
+극성(Adobe 파일은 반전된 CMYK, 0 = 잉크 최대)을 유지하며, `DecodeConfig`는 SOS까지만
+스트리밍 파싱하고 Adobe/컴포넌트 메타데이터를 일관되게 보고합니다. `BackendStdlib`은
+지원할 수 없는 옵션(스케일링, 양자화, raw 출력 등)에 `djpeg.ErrUnsupported`를 반환하므로
+폴백 체인은 다음 백엔드로 넘어갑니다.
 
 ### ImageMagick (내부 전용, 렌더링 일치성 검증용)
 
@@ -203,18 +314,26 @@ ImageMagick/Poppler 출력에 맞추기 위한 `CompatibilityLibjpegTurbo` 프�
 
 ## 검증
 
-Go 테스트 실행:
+Go 테스트, vet, race detector 실행:
 
 ```bash
-make test
 make vet
+make test
+go test -race -count=1 ./...
 ```
 
 `go test ./...`에는 behavior-golden 스위트(`tests/behavior_golden_test.go`, 약
-3,500개 고정 케이스), cross-encoding correctness 테스트, 아키텍처 규칙 테스트
-(`internal/archtest`)가 포함됩니다. 의도한 동작 변경 후에는
+3,500개 고정 케이스), cross-encoding correctness 테스트, 전 패키지 보안/견고성
+하드닝 회귀 테스트, 아키텍처 규칙 테스트(`internal/archtest`)가 포함됩니다.
+의도한 동작 변경 후에는
 `go test ./tests -run 'TestBehaviorGolden$' -update-golden`으로 재기록하고
 diff를 검토하세요.
+
+공개 API 퍼저 실행:
+
+```bash
+go test -fuzz=^FuzzDecodeRasterPublicAPI$ -fuzztime=30s .
+```
 
 ImageMagick parity 테스트 (ImageMagick이 없으면 skip):
 
@@ -234,15 +353,10 @@ scripts/exact100_compare.py \
 ```
 
 C와 Go 성능 비교 (동일한 C 기준 필요. [docs/performance.md](docs/performance.md)에는
-`go test -bench`로 측정한 Go 단독 수치가 있습니다):
+최신 Go 및 타 라이브러리 비교 벤치마크 수치가 있습니다):
 
 ```bash
-go build -o /tmp/djpeg_go_perf ./cmd/djpeg
-scripts/perf_compare.py \
-  --go-djpeg /tmp/djpeg_go_perf \
-  --mode both \
-  --warmup 1 \
-  --repeat 5
+scripts/benchmark.sh --mode both --warmup 1 --repeat 5
 ```
 
 ## 저장소 구조
@@ -250,7 +364,7 @@ scripts/perf_compare.py \
 - package root (`github.com/dh-kam/djpeg-go`): 공개 Go 라이브러리 API
 - `codec`: SDK facade (백엔드 팩토리, 폴백 체인, context와 크기 제한)
 - `cmd/djpeg`: `djpeg` 워크플로와 맞춘 CLI
-- `internal/djpegcli`: CLI용 Cobra/Viper command orchestration
+- `internal/djpegcli`: CLI용 Cobra command orchestration
 - `internal/decoder`: 디코딩 세션 (use-case 계층)
 - `internal/domain`: 공유 어휘(color space, table, 상수, zigzag)
 - `internal/marker`: marker parsing과 decompressor metadata
@@ -259,22 +373,23 @@ scripts/perf_compare.py \
 - `internal/colorconv`: color conversion lookup table
 - `internal/render`: upsampling 및 output row로의 color conversion
 - `internal/output`: PPM/PGM, BMP, GIF, Targa, RLE writer
+- `internal/portable`: `codec`용 헤더 스캐너 및 래스터 변환 헬퍼
 - `internal/archtest`: 계층 간 의존 규칙 검증
 - `internal/magick`: parity 테스트 전용 ImageMagick 참조 디코더
 - `tests`: 통합, CLI, parity, golden 동작, benchmark 테스트와 공용 fixture
 - `scripts`: parity 및 성능 측정 하네스, fixture 생성기
-- `docs`: [아키텍처](docs/architecture.md), [안정성](docs/stability.ko.md), [known-issues](docs/known-issues.md), [library-api](docs/library-api.ko.md), [examples](docs/examples.ko.md), [성능](docs/performance.md), [exact-100-result](docs/exact-100-result.md) (과거 기록)
-- `jpeg-9f`: upstream IJG 기준 소스와 로컬 C reference build
+- `docs`: [아키텍처](docs/architecture.md), [안정성](docs/stability.ko.md), [known-issues](docs/known-issues.md), [library-api](docs/library-api.ko.md), [examples](docs/examples.ko.md), [성능](docs/performance.md), [exact-100-result](docs/exact-100-result.md) (과거 기록), `docs/images/` (시각적 diff 이미지)
+- `jpeg-9f`: upstream IJG 기준 소스
 
 ## CI와 Release
 
-GitHub Actions는 push와 pull request마다 gofmt 검사, `make vet`, `make test`,
-command build, `-race` job을 실행합니다. 수동 Release workflow(*Actions >
-Release*, `main`에서 실행)는 vet/test/race를 다시 돌리고, 다음 bump-up 태그를
-계산하고, Linux/macOS/Windows amd64/arm64 정적 release 바이너리를 빌드하고,
-`SHA256SUMS`를 만들고, git tag를 생성한 뒤 자동 생성 노트와 함께 GitHub
-Release를 게시하며 Go module proxy를 미리 데워 `go get ...@<tag>`가 바로
-동작하게 합니다.
+GitHub Actions는 push와 pull request마다 `gofmt` 검사, `make vet`, `make test`,
+command build, `-race` job을 `persist-credentials: false` 및 읽기 전용 권한으로
+실행합니다. 수동 Release workflow(*Actions > Release*, `main`에서 실행)는 읽기
+전용 검증(`verify`)과 배포(`release`) 잡을 분리하고, 다음 bump-up 태그를 계산해
+Linux/macOS/Windows amd64/arm64 정적 release 바이너리와 `SHA256SUMS`를 빌드한 뒤
+git tag와 자동 생성 노트 기반 GitHub Release를 게시하며 Go module proxy를
+미리 데워 `go get ...@<tag>`가 바로 동작하게 합니다.
 
 ## 라이선스
 
