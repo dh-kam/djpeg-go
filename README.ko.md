@@ -43,11 +43,12 @@ API 등급, 버전 정책, 호환성 약속: [docs/stability.ko.md](docs/stabili
 
 ## 성능 및 라이브러리 비교
 
-**2026-12-27** 측정, Linux x86-64, Intel Core i7-12700K (논리 CPU 20개),
-Go 1.25.7, 이미지당 단일 스레드 디코딩 기준입니다(Go: `go test -bench
--benchmem`으로 `benchtime=5x` 3회 중앙값, Pillow: 인메모리 배치 15–25회
-중앙값, CLI: 워밍업 후 전체 코퍼스 5회 중앙값). 상세 방법론과 최적화 이력은
-[docs/performance.md](docs/performance.md)를 참고하세요.
+**2026-12-27** 측정, Linux x86-64, Intel Core i7-12700K (P/E-코어 스케줄링
+편차 제거를 위해 `taskset -c 0` 단일 P-코어 고정), Go 1.25.7, 이미지당 단일
+스레드 디코딩 기준입니다(Go: `go test -bench -benchmem`으로 `benchtime=5x`
+3회 중앙값, Pillow: 인메모리 배치 15–25회 중앙값, CLI: 워밍업 후 전체 코퍼스
+5회 중앙값). 상세 방법론과 최적화 이력은 [docs/performance.md](docs/performance.md)를
+참고하세요.
 
 ### 1. 고엔트로피 코퍼스 (`tests/testdata/random100/*.jpg`)
 
@@ -55,21 +56,22 @@ baseline JPEG 100장, 압축 입력 20.02 MB, 출력 픽셀 **21,262,941**개.
 
 | 라이브러리 / 모드 | 런타임 | 출력 | 중앙값 시간 | 처리량 | `djpeg-go` 기본 대비 | Heap Alloc / op | Allocs / op |
 |---|---|---|---:|---:|---:|---:|---:|
-| Pillow 12.1.1 (`libjpeg-turbo 2.1.5`) | Native C + SIMD | RGB24 | 162.1 ms | 131.2 MP/s | 1.91× 빠름 | — (C heap) | — |
-| `djpeg-go` (`DecodeRaster` + `WithFast`) | Pure Go | RGB24 | 285.9 ms | 74.4 MP/s | 1.08× 빠름 | 70.2 MB | 6,724 |
-| `djpeg-go` (`DecodeRaster` + `WithNoSmooth`) | Pure Go | RGB24 | 294.4 ms | 72.2 MP/s | 1.05× 빠름 | 71.5 MB | 6,330 |
-| **`djpeg-go` (`DecodeRaster`, 기본 IJG 9f)** | **Pure Go** | **RGB24** | **309.7 ms** | **68.7 MP/s** | **1.00×** | **71.0 MB** | **6,325** |
-| `djpeg-go` (스트리밍 `ReadScanlines`, 기본) | Pure Go | RGB24 행 | 311.5 ms | 68.3 MP/s | 0.99× | **6.90 MB** | **6,108** |
-| `djpeg-go` (`DecodeRaster`, `CompatibilityLibjpegTurbo`) | Pure Go | RGB24 | 318.2 ms | 66.8 MP/s | 0.97× | 72.7 MB | 6,483 |
-| `gen2brain/jpegli` v0.4.2 | Go + WASM (`wazero`) | `*image.YCbCr` | 420.8 ms | 50.5 MP/s | 1.36× 느림 | 331.9 MB | 50,497 |
-| Go 표준 `image/jpeg` (`jpeg.Decode` 원본) | Pure Go | `*image.YCbCr` | 484.0 ms | 43.9 MP/s | 1.56× 느림 | 42.5 MB | 540 |
-| Go 표준 `image/jpeg` → RGB24 (`codec.BackendStdlib`) | Pure Go | RGB24 | 604.0 ms | 35.2 MP/s | 1.95× 느림 | 151.9 MB | 3,522 |
+| Pillow 12.1.1 (`libjpeg-turbo 2.1.5`) | Native C + SIMD | RGB24 | 158.0 ms | 134.6 MP/s | 1.48× 빠름 | — (C heap) | — |
+| `djpeg-go` (`DecodeRaster` + `WithFast`) | Pure Go | RGB24 | 196.8 ms | 108.0 MP/s | 1.19× 빠름 | 67.4 MB | 2,338 |
+| `djpeg-go` (`DecodeRaster` + `WithNoSmooth`) | Pure Go | RGB24 | 205.7 ms | 103.4 MP/s | 1.14× 빠름 | 67.3 MB | 2,238 |
+| `djpeg-go` (`DecodeRaster`, `CompatibilityLibjpegTurbo`) | Pure Go | RGB24 | 221.8 ms | 95.9 MP/s | 1.06× 빠름 | 67.3 MB | 2,238 |
+| `djpeg-go` (스트리밍 `ReadScanlines`, 기본) | Pure Go | RGB24 행 | 225.9 ms | 94.1 MP/s | 1.04× 빠름 | **3.15 MB** | **2,011** |
+| **`djpeg-go` (`DecodeRaster`, 기본 IJG 9f)** | **Pure Go** | **RGB24** | **234.1 ms** | **90.8 MP/s** | **1.00×** | **67.3 MB** | **2,241** |
+| `gen2brain/jpegli` v0.4.2 | Go + WASM (`wazero`) | `*image.YCbCr` | 408.4 ms | 52.1 MP/s | 1.74× 느림 | 331.8 MB | 50,460 |
+| Go 표준 `image/jpeg` (`jpeg.Decode` 원본) | Pure Go | `*image.YCbCr` | 479.0 ms | 44.4 MP/s | 2.05× 느림 | 42.5 MB | 540 |
+| Go 표준 `image/jpeg` → RGB24 (`codec.BackendStdlib`) | Pure Go | RGB24 | 596.8 ms | 35.6 MP/s | 2.55× 느림 | 151.9 MB | 3,522 |
 
 > `random100` 기준 순수 Go `djpeg-go`는 RGB 변환을 생략한 Go 표준 `image/jpeg`
-> 보다도 **1.56× 빠르며**, 동일한 RGB24 출력 기준으로는 **1.95× 빠르고 힙
-> 할당을 2.1× 절감**(스트리밍 스캔라인 모드에서는 **22× 절감**, 6.90 MB)합니다.
-> `gen2brain/jpegli`(WASM) 대비 **1.36× 빠르고 힙 할당은 4.7× 적으며**,
-> 네이티브 C+SIMD `libjpeg-turbo`와도 **1.91×** 격차 이내입니다.
+> 보다도 **2.05× 빠르며**, 동일한 RGB24 출력 기준으로는 **2.55× 빠르고 힙
+> 할당을 2.3× 절감**(스트리밍 스캔라인 모드에서는 **48× 절감**, 3.15 MB)합니다.
+> `gen2brain/jpegli`(WASM) 대비 **1.74× 빠르고 힙 할당은 4.9× 적으며**,
+> 네이티브 C+SIMD `libjpeg-turbo`와도 **`CompatibilityLibjpegTurbo` 기준
+> 1.40×**(기본 1.48×) 격차 이내입니다.
 
 ### 2. 사진 및 PDF 다이어그램 코퍼스 (GeoTopo + IJG Rose, ×50)
 
@@ -78,21 +80,35 @@ IJG Rose 227×149 사진 × 50회), 출력 픽셀 **8,368,550**개.
 
 | 라이브러리 / 모드 | 런타임 | 출력 | 중앙값 시간 | 처리량 | Heap Alloc / op | Allocs / op |
 |---|---|---|---:|---:|---:|---:|
-| Pillow 12.1.1 (`libjpeg-turbo 2.1.5`) | Native C + SIMD | RGB24 | 22.3 ms | 376.1 MP/s | — (C heap) | — |
-| `djpeg-go` (`DecodeRaster` + `WithFast`) | Pure Go | RGB24 | 51.1 ms | 163.6 MP/s | 29.6 MB | 6,729 |
-| `djpeg-go` (`DecodeRaster` + `WithNoSmooth`) | Pure Go | RGB24 | 51.5 ms | 162.6 MP/s | 29.5 MB | 6,331 |
-| Go 표준 `image/jpeg` (`jpeg.Decode` 원본) | Pure Go | `*image.YCbCr` | 61.8 ms | 135.5 MP/s | 15.3 MB | 600 |
-| **`djpeg-go` (`DecodeRaster`, 기본 IJG 9f)** | **Pure Go** | **RGB24** | **63.8 ms** | **131.3 MP/s** | **30.3 MB** | **6,327** |
-| `djpeg-go` (`DecodeRaster`, `CompatibilityLibjpegTurbo`) | Pure Go | RGB24 | 70.3 ms | 119.0 MP/s | 31.8 MB | 6,528 |
-| `gen2brain/jpegli` v0.4.2 | Go + WASM (`wazero`) | `*image.YCbCr` | 102.1 ms | 82.0 MP/s | 135.3 MB | 49,970 |
-| Go 표준 `image/jpeg` → RGB24 (`codec.BackendStdlib`) | Pure Go | RGB24 | 115.4 ms | 72.5 MP/s | 43.3 MB | 2,901 |
+| Pillow 12.1.1 (`libjpeg-turbo 2.1.5`) | Native C + SIMD | RGB24 | 17.4 ms | 481.0 MP/s | — (C heap) | — |
+| `djpeg-go` (`DecodeRaster` + `WithFast`) | Pure Go | RGB24 | 33.8 ms | 247.3 MP/s | 27.2 MB | 2,320 |
+| `djpeg-go` (`DecodeRaster` + `WithNoSmooth`) | Pure Go | RGB24 | 34.6 ms | 241.7 MP/s | 27.1 MB | 2,220 |
+| **`djpeg-go` (`DecodeRaster`, 기본 IJG 9f)** | **Pure Go** | **RGB24** | **42.1 ms** | **198.9 MP/s** | **27.1 MB** | **2,216** |
+| `djpeg-go` (`DecodeRaster`, `CompatibilityLibjpegTurbo`) | Pure Go | RGB24 | 42.9 ms | 195.1 MP/s | 27.1 MB | 2,220 |
+| Go 표준 `image/jpeg` (`jpeg.Decode` 원본) | Pure Go | `*image.YCbCr` | 56.3 ms | 148.6 MP/s | 15.3 MB | 600 |
+| `gen2brain/jpegli` v0.4.2 | Go + WASM (`wazero`) | `*image.YCbCr` | 74.0 ms | 113.0 MP/s | 135.1 MB | 49,820 |
+| Go 표준 `image/jpeg` → RGB24 (`codec.BackendStdlib`) | Pure Go | RGB24 | 101.7 ms | 82.3 MP/s | 43.3 MB | 2,900 |
 
-### 3. CLI 배치 처리량 및 기능 지원 범위
+### 3. Progressive JPEG 코퍼스 (사진 20장, 3.45 MB, 3.77M px)
+
+`random100` 상위 20장을 다중 스캔 progressive JPEG(`-interlace Plane
+-quality 85`)으로 변환한 코퍼스, 출력 픽셀 **3,767,280**개.
+
+| 라이브러리 / 모드 | 런타임 | 출력 | 중앙값 시간 | 처리량 | Heap Alloc / op | Allocs / op |
+|---|---|---|---:|---:|---:|---:|
+| Pillow 12.1.1 (`libjpeg-turbo 2.1.5`) | Native C + SIMD | RGB24 | 84.0 ms | 44.8 MP/s | — (C heap) | — |
+| `djpeg-go` (`DecodeRaster`, `CompatibilityLibjpegTurbo`) | Pure Go | RGB24 | 120.6 ms | 31.2 MP/s | 36.6 MB | 1,080 |
+| **`djpeg-go` (`DecodeRaster`, 기본 IJG 9f)** | **Pure Go** | **RGB24** | **122.4 ms** | **30.8 MP/s** | **40.4 MB** | **1,086** |
+| Go 표준 `image/jpeg` (`jpeg.Decode` 원본) | Pure Go | `*image.YCbCr` | 157.0 ms | 24.0 MP/s | 40.4 MB | 256 |
+| Go 표준 `image/jpeg` → RGB24 (`codec.BackendStdlib`) | Pure Go | RGB24 | 178.4 ms | 21.1 MP/s | 59.5 MB | 849 |
+
+### 4. CLI 배치 처리량 및 기능 지원 범위
 
 - **CLI 배치 (`random100`, 프로세스 100회 실행 → PPM)**: `djpeg-go`는
-  **551.0 ms**(`--nosmooth`), **576.3 ms**(`--compatibility libjpeg-turbo`),
-  **577.2 ms**(기본)로 ImageMagick 7.1.2-18(`magick <in> ppm:-`, **735.2 ms**)
-  대비 프로세스 기동 오버헤드가 작아 파일당 CLI 실행 기준 **1.27× 빠릅니다**.
+  **329.7 ms**(`--fast`), **338.1 ms**(`--nosmooth`), **353.4 ms**
+  (`--compatibility libjpeg-turbo`), **369.0 ms**(기본)로 ImageMagick
+  7.1.2-18(`magick <in> ppm:-`, **432.0 ms**) 대비 프로세스 기동 오버헤드가
+  작아 파일당 CLI 실행 기준 **1.17×–1.31× 빠릅니다**.
 - **포맷/코딩 프로세스 지원 범위 (`tests/testdata/behavior/*.jpg`, 32개 픽스처)**:
 
 | 라이브러리 | 성공 수 | Arithmetic (7) | Progressive + DRI | `libjpeg-turbo` 4:2:0 완전 일치 | IJG 9 LSE / BG-YCC | Zero CGo |

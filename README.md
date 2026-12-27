@@ -46,11 +46,12 @@ API tiers, versioning and compatibility promises: [docs/stability.md](docs/stabi
 
 ## Performance & Library Comparison
 
-Measured **2026-12-27** on Linux x86-64, Intel Core i7-12700K (20 logical CPUs),
-Go 1.25.7, single-threaded per-image decoding (Go: median of 3 × `benchtime=5x`
-via `go test -bench -benchmem`; Pillow: median of 15–25 in-memory batch runs;
-CLI: median of 5 full-corpus runs after warmup). Full methodology and history
-are in [docs/performance.md](docs/performance.md).
+Measured **2026-12-27** on Linux x86-64, Intel Core i7-12700K (pinned to a single
+P-core via `taskset -c 0` to eliminate P/E-core scheduling jitter), Go 1.25.7,
+single-threaded per-image decoding (Go: median of 3 × `benchtime=5x` via
+`go test -bench -benchmem`; Pillow: median of 15–25 in-memory batch runs; CLI:
+median of 5 full-corpus runs after warmup). Full methodology and optimization
+history are in [docs/performance.md](docs/performance.md).
 
 ### 1. High-Entropy Corpus (`tests/testdata/random100/*.jpg`)
 
@@ -58,21 +59,22 @@ are in [docs/performance.md](docs/performance.md).
 
 | Library / Mode | Runtime | Output | Median Time | Throughput | vs `djpeg-go` Default | Heap Alloc / op | Allocs / op |
 |---|---|---|---:|---:|---:|---:|---:|
-| Pillow 12.1.1 (`libjpeg-turbo 2.1.5`) | Native C + SIMD | RGB24 | 162.1 ms | 131.2 MP/s | 1.91× faster | — (C heap) | — |
-| `djpeg-go` (`DecodeRaster` + `WithFast`) | Pure Go | RGB24 | 285.9 ms | 74.4 MP/s | 1.08× faster | 70.2 MB | 6,724 |
-| `djpeg-go` (`DecodeRaster` + `WithNoSmooth`) | Pure Go | RGB24 | 294.4 ms | 72.2 MP/s | 1.05× faster | 71.5 MB | 6,330 |
-| **`djpeg-go` (`DecodeRaster`, Default IJG 9f)** | **Pure Go** | **RGB24** | **309.7 ms** | **68.7 MP/s** | **1.00×** | **71.0 MB** | **6,325** |
-| `djpeg-go` (Streaming `ReadScanlines`, Default) | Pure Go | RGB24 row | 311.5 ms | 68.3 MP/s | 0.99× | **6.90 MB** | **6,108** |
-| `djpeg-go` (`DecodeRaster`, `CompatibilityLibjpegTurbo`) | Pure Go | RGB24 | 318.2 ms | 66.8 MP/s | 0.97× | 72.7 MB | 6,483 |
-| `gen2brain/jpegli` v0.4.2 | Go + WASM (`wazero`) | `*image.YCbCr` | 420.8 ms | 50.5 MP/s | 1.36× slower | 331.9 MB | 50,497 |
-| Go stdlib `image/jpeg` (`jpeg.Decode` raw) | Pure Go | `*image.YCbCr` | 484.0 ms | 43.9 MP/s | 1.56× slower | 42.5 MB | 540 |
-| Go stdlib `image/jpeg` → RGB24 (`codec.BackendStdlib`) | Pure Go | RGB24 | 604.0 ms | 35.2 MP/s | 1.95× slower | 151.9 MB | 3,522 |
+| Pillow 12.1.1 (`libjpeg-turbo 2.1.5`) | Native C + SIMD | RGB24 | 158.0 ms | 134.6 MP/s | 1.48× faster | — (C heap) | — |
+| `djpeg-go` (`DecodeRaster` + `WithFast`) | Pure Go | RGB24 | 196.8 ms | 108.0 MP/s | 1.19× faster | 67.4 MB | 2,338 |
+| `djpeg-go` (`DecodeRaster` + `WithNoSmooth`) | Pure Go | RGB24 | 205.7 ms | 103.4 MP/s | 1.14× faster | 67.3 MB | 2,238 |
+| `djpeg-go` (`DecodeRaster`, `CompatibilityLibjpegTurbo`) | Pure Go | RGB24 | 221.8 ms | 95.9 MP/s | 1.06× faster | 67.3 MB | 2,238 |
+| `djpeg-go` (Streaming `ReadScanlines`, Default) | Pure Go | RGB24 row | 225.9 ms | 94.1 MP/s | 1.04× faster | **3.15 MB** | **2,011** |
+| **`djpeg-go` (`DecodeRaster`, Default IJG 9f)** | **Pure Go** | **RGB24** | **234.1 ms** | **90.8 MP/s** | **1.00×** | **67.3 MB** | **2,241** |
+| `gen2brain/jpegli` v0.4.2 | Go + WASM (`wazero`) | `*image.YCbCr` | 408.4 ms | 52.1 MP/s | 1.74× slower | 331.8 MB | 50,460 |
+| Go stdlib `image/jpeg` (`jpeg.Decode` raw) | Pure Go | `*image.YCbCr` | 479.0 ms | 44.4 MP/s | 2.05× slower | 42.5 MB | 540 |
+| Go stdlib `image/jpeg` → RGB24 (`codec.BackendStdlib`) | Pure Go | RGB24 | 596.8 ms | 35.6 MP/s | 2.55× slower | 151.9 MB | 3,522 |
 
-> On `random100`, pure-Go `djpeg-go` is **1.56× faster** than raw `image/jpeg`
-> (even without RGB conversion), **1.95× faster** when both output RGB24 (with
-> **2.1× less heap** in one-shot mode and **22× less heap** in streaming
-> scanline mode), **1.36× faster** than `gen2brain/jpegli` (WASM) with **4.7×
-> less heap**, and within **1.91×** of native SIMD `libjpeg-turbo`.
+> On `random100`, pure-Go `djpeg-go` is **2.05× faster** than raw `image/jpeg`
+> (even without RGB conversion), **2.55× faster** when both output RGB24 (with
+> **2.3× less heap** in one-shot mode and **48× less heap** in streaming
+> scanline mode), **1.74× faster** than `gen2brain/jpegli` (WASM) with **4.9×
+> less heap**, and within **1.40×** (`CompatibilityLibjpegTurbo`) / **1.48×**
+> (Default) of native SIMD `libjpeg-turbo`.
 
 ### 2. Photographic & PDF Diagram Corpus (GeoTopo + IJG Rose, ×50)
 
@@ -81,22 +83,35 @@ are in [docs/performance.md](docs/performance.md).
 
 | Library / Mode | Runtime | Output | Median Time | Throughput | Heap Alloc / op | Allocs / op |
 |---|---|---|---:|---:|---:|---:|
-| Pillow 12.1.1 (`libjpeg-turbo 2.1.5`) | Native C + SIMD | RGB24 | 22.3 ms | 376.1 MP/s | — (C heap) | — |
-| `djpeg-go` (`DecodeRaster` + `WithFast`) | Pure Go | RGB24 | 51.1 ms | 163.6 MP/s | 29.6 MB | 6,729 |
-| `djpeg-go` (`DecodeRaster` + `WithNoSmooth`) | Pure Go | RGB24 | 51.5 ms | 162.6 MP/s | 29.5 MB | 6,331 |
-| Go stdlib `image/jpeg` (`jpeg.Decode` raw) | Pure Go | `*image.YCbCr` | 61.8 ms | 135.5 MP/s | 15.3 MB | 600 |
-| **`djpeg-go` (`DecodeRaster`, Default IJG 9f)** | **Pure Go** | **RGB24** | **63.8 ms** | **131.3 MP/s** | **30.3 MB** | **6,327** |
-| `djpeg-go` (`DecodeRaster`, `CompatibilityLibjpegTurbo`) | Pure Go | RGB24 | 70.3 ms | 119.0 MP/s | 31.8 MB | 6,528 |
-| `gen2brain/jpegli` v0.4.2 | Go + WASM (`wazero`) | `*image.YCbCr` | 102.1 ms | 82.0 MP/s | 135.3 MB | 49,970 |
-| Go stdlib `image/jpeg` → RGB24 (`codec.BackendStdlib`) | Pure Go | RGB24 | 115.4 ms | 72.5 MP/s | 43.3 MB | 2,901 |
+| Pillow 12.1.1 (`libjpeg-turbo 2.1.5`) | Native C + SIMD | RGB24 | 17.4 ms | 481.0 MP/s | — (C heap) | — |
+| `djpeg-go` (`DecodeRaster` + `WithFast`) | Pure Go | RGB24 | 33.8 ms | 247.3 MP/s | 27.2 MB | 2,320 |
+| `djpeg-go` (`DecodeRaster` + `WithNoSmooth`) | Pure Go | RGB24 | 34.6 ms | 241.7 MP/s | 27.1 MB | 2,220 |
+| **`djpeg-go` (`DecodeRaster`, Default IJG 9f)** | **Pure Go** | **RGB24** | **42.1 ms** | **198.9 MP/s** | **27.1 MB** | **2,216** |
+| `djpeg-go` (`DecodeRaster`, `CompatibilityLibjpegTurbo`) | Pure Go | RGB24 | 42.9 ms | 195.1 MP/s | 27.1 MB | 2,220 |
+| Go stdlib `image/jpeg` (`jpeg.Decode` raw) | Pure Go | `*image.YCbCr` | 56.3 ms | 148.6 MP/s | 15.3 MB | 600 |
+| `gen2brain/jpegli` v0.4.2 | Go + WASM (`wazero`) | `*image.YCbCr` | 74.0 ms | 113.0 MP/s | 135.1 MB | 49,820 |
+| Go stdlib `image/jpeg` → RGB24 (`codec.BackendStdlib`) | Pure Go | RGB24 | 101.7 ms | 82.3 MP/s | 43.3 MB | 2,900 |
 
-### 3. CLI Throughput & Feature Coverage
+### 3. Progressive JPEG Corpus (20 Photos, 3.45 MB, 3.77M px)
+
+First 20 images of `random100` re-encoded as multi-scan progressive JPEGs
+(`-interlace Plane -quality 85`, **3,767,280** output pixels).
+
+| Library / Mode | Runtime | Output | Median Time | Throughput | Heap Alloc / op | Allocs / op |
+|---|---|---|---:|---:|---:|---:|
+| Pillow 12.1.1 (`libjpeg-turbo 2.1.5`) | Native C + SIMD | RGB24 | 84.0 ms | 44.8 MP/s | — (C heap) | — |
+| `djpeg-go` (`DecodeRaster`, `CompatibilityLibjpegTurbo`) | Pure Go | RGB24 | 120.6 ms | 31.2 MP/s | 36.6 MB | 1,080 |
+| **`djpeg-go` (`DecodeRaster`, Default IJG 9f)** | **Pure Go** | **RGB24** | **122.4 ms** | **30.8 MP/s** | **40.4 MB** | **1,086** |
+| Go stdlib `image/jpeg` (`jpeg.Decode` raw) | Pure Go | `*image.YCbCr` | 157.0 ms | 24.0 MP/s | 40.4 MB | 256 |
+| Go stdlib `image/jpeg` → RGB24 (`codec.BackendStdlib`) | Pure Go | RGB24 | 178.4 ms | 21.1 MP/s | 59.5 MB | 849 |
+
+### 4. CLI Throughput & Feature Coverage
 
 - **CLI batch (`random100`, 100 process invocations → PPM)**: `djpeg-go`
-  decodes in **551.0 ms** (`--nosmooth`), **576.3 ms** (`--compatibility
-  libjpeg-turbo`), and **577.2 ms** (default) vs **735.2 ms** for ImageMagick
-  7.1.2-18 (`magick <in> ppm:-`) — **1.27× faster** per-file CLI turnaround
-  thanks to lower process startup overhead.
+  decodes in **329.7 ms** (`--fast`), **338.1 ms** (`--nosmooth`), **353.4 ms**
+  (`--compatibility libjpeg-turbo`), and **369.0 ms** (default) vs **432.0 ms**
+  for ImageMagick 7.1.2-18 (`magick <in> ppm:-`) — **1.17×–1.31× faster**
+  per-file CLI turnaround thanks to lower process startup overhead.
 - **Format & coding-process support (`tests/testdata/behavior/*.jpg`, 32 fixtures)**:
 
 | Library | Decoded | Arithmetic (7) | Progressive + DRI | `libjpeg-turbo` Exact 4:2:0 | IJG 9 LSE / BG-YCC | Zero CGo |
