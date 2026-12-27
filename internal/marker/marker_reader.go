@@ -78,7 +78,7 @@ func (mr *markerReader) readUint16(d *Decompressor) (uint16, error) {
 	return binary.BigEndian.Uint16(mr.scratch[:2]), nil
 }
 
-// skipBytes skips n bytes from the source.
+// skipBytes skips n bytes from the source, checking context periodically.
 func (mr *markerReader) skipBytes(d *Decompressor, n int64) error {
 	if n <= 0 {
 		return nil
@@ -86,8 +86,21 @@ func (mr *markerReader) skipBytes(d *Decompressor, n int64) error {
 	if d.Src == nil {
 		return ErrBadState
 	}
-	_, err := io.CopyN(io.Discard, d.Src, n)
-	return err
+	const chunk = 4096
+	for n > 0 {
+		if err := d.checkContext(); err != nil {
+			return err
+		}
+		step := n
+		if step > chunk {
+			step = chunk
+		}
+		if _, err := io.CopyN(io.Discard, d.Src, step); err != nil {
+			return err
+		}
+		n -= step
+	}
+	return nil
 }
 
 // getSOI processes an SOI marker.
@@ -367,6 +380,13 @@ func getDHT(d *Decompressor) error {
 		return ErrBadLength
 	}
 
+	type stagedHuff struct {
+		ac  bool
+		idx int
+		tbl *domain.HuffTable
+	}
+	var staged []stagedHuff
+
 	for length > 16 {
 		index, err := mr.readByte(d)
 		if err != nil {
@@ -402,31 +422,34 @@ func getDHT(d *Decompressor) error {
 
 		length -= count
 
-		var htblptr **domain.HuffTable
-		if index&0x10 != 0 { // AC table
-			idx := int(index - 0x10)
-			if idx < 0 || idx >= domain.NumHuffTbls {
-				return ErrBadDHTIndex
-			}
-			htblptr = &d.ACHuffTbls[idx]
-		} else { // DC table
-			idx := int(index)
-			if idx < 0 || idx >= domain.NumHuffTbls {
-				return ErrBadDHTIndex
-			}
-			htblptr = &d.DCHuffTbls[idx]
+		ac := index&0x10 != 0
+		var idx int
+		if ac {
+			idx = int(index - 0x10)
+		} else {
+			idx = int(index)
 		}
-
-		if *htblptr == nil {
-			t := new(domain.HuffTable)
-			*htblptr = t
+		if idx < 0 || idx >= domain.NumHuffTbls {
+			return ErrBadDHTIndex
 		}
-		(*htblptr).Bits = bits
-		(*htblptr).HuffVal = huffval
+		staged = append(staged, stagedHuff{
+			ac:  ac,
+			idx: idx,
+			tbl: &domain.HuffTable{Bits: bits, HuffVal: huffval},
+		})
 	}
 
 	if length != 0 {
 		return ErrBadLength
+	}
+
+	// Commit atomically only after the entire DHT segment validates cleanly.
+	for _, s := range staged {
+		if s.ac {
+			d.ACHuffTbls[s.idx] = s.tbl
+		} else {
+			d.DCHuffTbls[s.idx] = s.tbl
+		}
 	}
 
 	return nil
@@ -445,6 +468,12 @@ func getDQT(d *Decompressor) error {
 		return ErrBadLength
 	}
 
+	type stagedQuant struct {
+		idx int
+		qt  *domain.QuantTable
+	}
+	var staged []stagedQuant
+
 	for length > 0 {
 		length--
 		nprec, err := mr.readByte(d)
@@ -454,83 +483,52 @@ func getDQT(d *Decompressor) error {
 		prec := int(nprec >> 4)
 		n := int(nprec & 0x0F)
 
+		// ITU-T T.81 Table B.5 permits only 8-bit (0) and 16-bit (1) DQT precision.
+		if prec > 1 {
+			return ErrInvalidPrecision
+		}
 		if n >= domain.NumQuantTbls {
 			return ErrBadDQTIndex
 		}
 
-		var count int
+		const count = domain.DCTSize2
+		need := count
 		if prec != 0 {
-			if length < domain.DCTSize2*2 {
-				if length <= 0 || length%2 != 0 {
-					return ErrBadLength
-				}
-				count = length / 2
-			} else {
-				count = domain.DCTSize2
-			}
-		} else {
-			if length < domain.DCTSize2 {
-				if length <= 0 {
-					return ErrBadLength
-				}
-				count = length
-			} else {
-				count = domain.DCTSize2
-			}
+			need = count * 2
+		}
+		if length < need {
+			return ErrBadLength
 		}
 
 		// Stage into a fresh table so truncated or invalid DQT data never
 		// corrupts an existing permanent quantization table.
 		qt := new(domain.QuantTable)
-		if count < domain.DCTSize2 {
-			// Initialize full table for safety on short tables
-			for i := 0; i < domain.DCTSize2; i++ {
-				qt.QuantVal[i] = 1
-			}
-		}
-
-		// Choose the natural order table based on count
-		naturalOrder := domain.NaturalOrder
-		switch count {
-		case 2 * 2:
-			naturalOrder = domain.NaturalOrder2
-		case 3 * 3:
-			naturalOrder = domain.NaturalOrder3
-		case 4 * 4:
-			naturalOrder = domain.NaturalOrder4
-		case 5 * 5:
-			naturalOrder = domain.NaturalOrder5
-		case 6 * 6:
-			naturalOrder = domain.NaturalOrder6
-		case 7 * 7:
-			naturalOrder = domain.NaturalOrder7
-		}
-
 		for i := 0; i < count; i++ {
 			if prec != 0 {
 				v, err := mr.readUint16(d)
 				if err != nil {
 					return err
 				}
-				qt.QuantVal[naturalOrder[i]] = v
+				qt.QuantVal[domain.NaturalOrder[i]] = v
 			} else {
 				v, err := mr.readByte(d)
 				if err != nil {
 					return err
 				}
-				qt.QuantVal[naturalOrder[i]] = uint16(v)
+				qt.QuantVal[domain.NaturalOrder[i]] = uint16(v)
 			}
 		}
-		d.QuantTbls[n] = qt
-		if prec != 0 {
-			length -= count * 2
-		} else {
-			length -= count
-		}
+		staged = append(staged, stagedQuant{idx: n, qt: qt})
+		length -= need
 	}
 
 	if length != 0 {
 		return ErrBadLength
+	}
+
+	// Commit atomically only after the entire DQT segment validates cleanly.
+	for _, s := range staged {
+		d.QuantTbls[s.idx] = s.qt
 	}
 
 	return nil
@@ -805,10 +803,19 @@ func getInterestingAppn(d *Decompressor) error {
 	return nil
 }
 
+const markerStructOverhead = 64
+
 // saveMarker saves an APPn or COM marker into the marker list.
 func saveMarker(d *Decompressor) error {
 	mr := d.marker
 	curMarker := mr.curMarker
+	if curMarker != nil && int(curMarker.Marker) != d.UnreadMarker {
+		// Discard stale partial marker if a different marker is now active.
+		d.releaseMarkerReservation(int64(curMarker.DataLength) + markerStructOverhead)
+		mr.curMarker = nil
+		mr.bytesRead = 0
+		curMarker = nil
+	}
 
 	var dataLength uint
 	var data []byte
@@ -835,11 +842,7 @@ func saveMarker(d *Decompressor) error {
 			limit = uint(length)
 		}
 
-		maxBytes := int64(MaxSavedMarkerBytes)
-		if d.MaxMarkerBytes > 0 && d.MaxMarkerBytes < maxBytes {
-			maxBytes = d.MaxMarkerBytes
-		}
-		const markerStructOverhead = 64
+		maxBytes := d.effectiveMaxMarkerBytes()
 		needBytes := int64(limit) + markerStructOverhead
 		if d.savedMarkers >= MaxSavedMarkers || needBytes > maxBytes-d.savedBytes {
 			return ErrMarkerLimit
@@ -886,7 +889,9 @@ func saveMarker(d *Decompressor) error {
 		length = int32(curMarker.OriginalLength - curMarker.DataLength)
 		if length > 0 {
 			if err := mr.skipBytes(d, int64(length)); err != nil {
+				d.releaseMarkerReservation(int64(curMarker.DataLength) + markerStructOverhead)
 				mr.curMarker = nil
+				mr.bytesRead = 0
 				return err
 			}
 		}
@@ -909,7 +914,31 @@ func saveMarker(d *Decompressor) error {
 
 	// Reset to initial state for next marker
 	mr.curMarker = nil
+	mr.bytesRead = 0
 	return nil
+}
+
+func (d *Decompressor) effectiveMaxMarkerBytes() int64 {
+	if d.MaxMarkerBytes < 0 {
+		return 0
+	}
+	maxBytes := int64(MaxSavedMarkerBytes)
+	if d.MaxMarkerBytes > 0 && d.MaxMarkerBytes < maxBytes {
+		maxBytes = d.MaxMarkerBytes
+	}
+	return maxBytes
+}
+
+func (d *Decompressor) releaseMarkerReservation(bytes int64) {
+	if d.savedMarkers > 0 {
+		d.savedMarkers--
+	}
+	if bytes > 0 {
+		d.savedBytes -= bytes
+		if d.savedBytes < 0 {
+			d.savedBytes = 0
+		}
+	}
 }
 
 // skipVariable skips over an unknown or uninteresting variable-length marker.
@@ -947,11 +976,9 @@ func processMarkerData(processor MarkerDataProcessor) markerProcessor {
 			return ErrBadLength
 		}
 
-		maxBytes := int64(MaxSavedMarkerBytes)
-		if d.MaxMarkerBytes > 0 && d.MaxMarkerBytes < maxBytes {
-			maxBytes = d.MaxMarkerBytes
-		}
-		if d.savedMarkers >= MaxSavedMarkers || int64(length) > maxBytes-d.savedBytes {
+		maxBytes := d.effectiveMaxMarkerBytes()
+		needBytes := int64(length) + markerStructOverhead
+		if d.savedMarkers >= MaxSavedMarkers || needBytes > maxBytes-d.savedBytes-d.processedBytes {
 			return ErrMarkerLimit
 		}
 
@@ -960,6 +987,7 @@ func processMarkerData(processor MarkerDataProcessor) markerProcessor {
 			return err
 		}
 		d.savedMarkers++
+		d.processedBytes += needBytes
 		// Preserve built-in JFIF/Adobe metadata inference when callers attach
 		// custom APP0/APP14 payload processors.
 		switch d.UnreadMarker {
@@ -1301,6 +1329,15 @@ func (d *Decompressor) SaveMarkers(markerCode int, lengthLimit uint) {
 		}
 	}
 
+	if mr.curMarker != nil && int(mr.curMarker.Marker) == markerCode {
+		d.releaseMarkerReservation(int64(mr.curMarker.DataLength) + markerStructOverhead)
+		mr.curMarker = nil
+		mr.bytesRead = 0
+		if d.UnreadMarker == markerCode {
+			d.UnreadMarker = 0
+		}
+	}
+
 	if markerCode == M_COM {
 		mr.processCOM = processor
 		mr.lengthLimitCOM = lengthLimit
@@ -1317,6 +1354,14 @@ func (d *Decompressor) SetMarkerProcessor(markerCode int, processor func(d *Deco
 		return
 	}
 	mr := d.marker
+	if mr.curMarker != nil && int(mr.curMarker.Marker) == markerCode {
+		d.releaseMarkerReservation(int64(mr.curMarker.DataLength) + markerStructOverhead)
+		mr.curMarker = nil
+		mr.bytesRead = 0
+		if d.UnreadMarker == markerCode {
+			d.UnreadMarker = 0
+		}
+	}
 	if processor == nil {
 		if markerCode == M_APP0 || markerCode == M_APP14 {
 			processor = getInterestingAppn

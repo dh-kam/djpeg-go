@@ -166,6 +166,20 @@ type contextBackend interface {
 	DecodeConfigContext(ctx context.Context, r io.Reader, opts ...djpeg.Option) (djpeg.Config, error)
 }
 
+// configContextBackend is implemented by backends that can stream and cancel
+// header-only DecodeConfig cooperatively even when full raster decode is
+// non-cooperative.
+type configContextBackend interface {
+	DecodeConfigContext(ctx context.Context, r io.Reader, opts ...djpeg.Option) (djpeg.Config, error)
+}
+
+// bytesBackend is optionally implemented by backends that can consume an
+// already-buffered input slice directly without copying it via io.ReadAll.
+type bytesBackend interface {
+	DecodeRasterBytes(ctx context.Context, data []byte, opts ...djpeg.Option) (*djpeg.Raster, error)
+	DecodeConfigBytes(ctx context.Context, data []byte, opts ...djpeg.Option) (djpeg.Config, error)
+}
+
 // backendFactories maps each known backend to its constructor. Supporting a
 // new backend means adding an entry here and implementing backendImpl; neither
 // Validate nor NewDecoder changes. The table is deliberately unexported so
@@ -216,6 +230,21 @@ func (d *decoder) DecodeConfig(r io.Reader, opts ...djpeg.Option) (djpeg.Config,
 	return res.Config, nil
 }
 
+func (d *decoder) adjustBufferedOptions(data []byte, resolved *djpeg.Options, opts []djpeg.Option, impl backendImpl) ([]djpeg.Option, error) {
+	if len(data) == 0 || resolved.MaxMemoryBytes <= 0 {
+		return opts, nil
+	}
+	if _, isBytes := impl.(bytesBackend); isBytes {
+		return opts, nil
+	}
+	remaining := resolved.MaxMemoryBytes - int64(len(data))
+	if remaining <= 0 {
+		return nil, fmt.Errorf("%w: buffered input (%d bytes) leaves no memory budget under limit %d",
+			djpeg.ErrMemoryLimit, len(data), resolved.MaxMemoryBytes)
+	}
+	return append(append([]djpeg.Option(nil), opts...), djpeg.WithMaxMemory(remaining)), nil
+}
+
 func (d *decoder) DecodeRasterContext(ctx context.Context, r io.Reader, opts ...djpeg.Option) (*Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -223,19 +252,44 @@ func (d *decoder) DecodeRasterContext(ctx context.Context, r io.Reader, opts ...
 	resolved := portable.ResolveOptions(portable.Merge(d.defaults, opts))
 	effectiveCtx, stop := mergeContexts(ctx, resolved.Context)
 	defer stop()
+	if err := effectiveCtx.Err(); err != nil {
+		return nil, fmt.Errorf("codec: %w", err)
+	}
+	if err := portable.ValidateOptions(&resolved); err != nil {
+		return nil, err
+	}
+	if resolved.RawDataOut {
+		allStdlib := len(d.names) > 0
+		for _, name := range d.names {
+			if name != BackendStdlib {
+				allStdlib = false
+				break
+			}
+		}
+		if allStdlib {
+			return nil, fmt.Errorf("%w: raw data output is not supported by the stdlib backend", djpeg.ErrUnsupported)
+		}
+		return nil, fmt.Errorf("%w: raw data output requires DecodeRawComponents or Decoder.ReadRawData", djpeg.ErrInvalidOption)
+	}
 
 	var res Result
-	err := d.run(effectiveCtx, r, resolved.MaxMemoryBytes, func(src func() io.Reader) error {
+	err := d.run(effectiveCtx, r, resolved.MaxMemoryBytes, false, func(data []byte, src func() io.Reader) error {
 		return d.try(effectiveCtx, func(i int) error {
-			var (
-				raster *djpeg.Raster
-				err    error
-			)
+			callOpts, err := d.adjustBufferedOptions(data, &resolved, opts, d.impls[i])
+			if err != nil {
+				return err
+			}
+			var raster *djpeg.Raster
 			if cb, ok := d.impls[i].(contextBackend); ok {
-				raster, err = cb.DecodeRasterContext(effectiveCtx, src(), opts...)
+				raster, err = cb.DecodeRasterContext(effectiveCtx, src(), callOpts...)
+			} else if bb, ok := d.impls[i].(bytesBackend); ok && data != nil {
+				raster, err = runNonCooperative(effectiveCtx, callOpts, func(co []djpeg.Option) (*djpeg.Raster, error) {
+					return bb.DecodeRasterBytes(effectiveCtx, data, co...)
+				})
 			} else {
-				raster, err = runNonCooperative(effectiveCtx, opts, func(callOpts []djpeg.Option) (*djpeg.Raster, error) {
-					return d.impls[i].DecodeRaster(src(), callOpts...)
+				raster, err = runNonCooperative(effectiveCtx, callOpts, func(co []djpeg.Option) (*djpeg.Raster, error) {
+					coWithCtx := append(append([]djpeg.Option(nil), co...), djpeg.WithContext(effectiveCtx))
+					return d.impls[i].DecodeRaster(src(), coWithCtx...)
 				})
 			}
 			if err == nil && raster == nil {
@@ -260,19 +314,31 @@ func (d *decoder) DecodeConfigContext(ctx context.Context, r io.Reader, opts ...
 	resolved := portable.ResolveOptions(portable.Merge(d.defaults, opts))
 	effectiveCtx, stop := mergeContexts(ctx, resolved.Context)
 	defer stop()
+	if err := effectiveCtx.Err(); err != nil {
+		return nil, fmt.Errorf("codec: %w", err)
+	}
+	if err := portable.ValidateOptions(&resolved); err != nil {
+		return nil, err
+	}
 
 	var res ConfigResult
-	err := d.run(effectiveCtx, r, resolved.MaxMemoryBytes, func(src func() io.Reader) error {
+	err := d.run(effectiveCtx, r, resolved.MaxMemoryBytes, true, func(data []byte, src func() io.Reader) error {
 		return d.try(effectiveCtx, func(i int) error {
-			var (
-				cfg djpeg.Config
-				err error
-			)
-			if cb, ok := d.impls[i].(contextBackend); ok {
-				cfg, err = cb.DecodeConfigContext(effectiveCtx, src(), opts...)
+			callOpts, err := d.adjustBufferedOptions(data, &resolved, opts, d.impls[i])
+			if err != nil {
+				return err
+			}
+			var cfg djpeg.Config
+			if cb, ok := d.impls[i].(configContextBackend); ok && data == nil {
+				cfg, err = cb.DecodeConfigContext(effectiveCtx, src(), callOpts...)
+			} else if bb, ok := d.impls[i].(bytesBackend); ok && data != nil {
+				cfg, err = bb.DecodeConfigBytes(effectiveCtx, data, callOpts...)
+			} else if cb, ok := d.impls[i].(contextBackend); ok {
+				cfg, err = cb.DecodeConfigContext(effectiveCtx, src(), callOpts...)
 			} else {
-				cfg, err = runNonCooperative(effectiveCtx, opts, func(callOpts []djpeg.Option) (djpeg.Config, error) {
-					return d.impls[i].DecodeConfig(src(), callOpts...)
+				cfg, err = runNonCooperative(effectiveCtx, callOpts, func(co []djpeg.Option) (djpeg.Config, error) {
+					coWithCtx := append(append([]djpeg.Option(nil), co...), djpeg.WithContext(effectiveCtx))
+					return d.impls[i].DecodeConfig(src(), coWithCtx...)
 				})
 			}
 			if err == nil {
@@ -343,9 +409,9 @@ func (d *decoder) try(ctx context.Context, attempt func(i int) error) error {
 	return fmt.Errorf("codec: all backends failed: %w", errors.Join(errs...))
 }
 
-// run prepares the input and executes fn. fn receives a factory returning a
-// fresh reader over the full input for each backend attempt.
-func (d *decoder) run(ctx context.Context, r io.Reader, maxMemory int64, fn func(src func() io.Reader) error) error {
+// run prepares the input and executes fn. When buffering is required, data is
+// non-nil and src returns a fresh reader over data for each backend attempt.
+func (d *decoder) run(ctx context.Context, r io.Reader, maxMemory int64, configOnly bool, fn func(data []byte, src func() io.Reader) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -356,18 +422,18 @@ func (d *decoder) run(ctx context.Context, r io.Reader, maxMemory int64, fn func
 		return fmt.Errorf("%w: nil reader", djpeg.ErrInvalidJPEG)
 	}
 	cancellable := ctx.Done() != nil
-	if len(d.impls) == 1 && d.maxInput == 0 && d.allCooperative() {
+	if len(d.impls) == 1 && d.maxInput == 0 && (d.allCooperative() || (configOnly && d.allConfigCooperative())) {
 		// Single cooperative backend with no MaxInputBytes: stream directly
 		// without buffering the entire input in memory.
 		stream := r
 		if cancellable {
 			stream = ctxReader{ctx: ctx, r: r}
 		}
-		return fn(func() io.Reader { return stream })
+		return fn(nil, func() io.Reader { return stream })
 	}
 	if len(d.impls) == 1 && d.maxInput == 0 && !cancellable {
 		// Nothing needs the input twice: let the backend read it directly.
-		return fn(func() io.Reader { return r })
+		return fn(nil, func() io.Reader { return r })
 	}
 
 	limit := d.maxInput
@@ -381,12 +447,21 @@ func (d *decoder) run(ctx context.Context, r io.Reader, maxMemory int64, fn func
 	if err != nil {
 		return err
 	}
-	return fn(func() io.Reader { return bytes.NewReader(data) })
+	return fn(data, func() io.Reader { return bytes.NewReader(data) })
 }
 
 func (d *decoder) allCooperative() bool {
 	for _, impl := range d.impls {
 		if _, ok := impl.(contextBackend); !ok {
+			return false
+		}
+	}
+	return len(d.impls) > 0
+}
+
+func (d *decoder) allConfigCooperative() bool {
+	for _, impl := range d.impls {
+		if _, ok := impl.(configContextBackend); !ok {
 			return false
 		}
 	}

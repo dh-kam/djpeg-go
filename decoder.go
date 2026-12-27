@@ -460,6 +460,14 @@ func rawComponentsByteSize(comps []RawComponent) int64 {
 	return sum
 }
 
+func rawComponentsAllocBytes(comps []RawComponent) int64 {
+	var sum int64
+	for _, c := range comps {
+		sum += int64(cap(c.Pix))
+	}
+	return sum
+}
+
 func (d *Decoder) liveFacadeBytes() int64 {
 	if d == nil {
 		return 0
@@ -469,11 +477,29 @@ func (d *Decoder) liveFacadeBytes() int64 {
 	if d.quantSource != nil && d.quantSource != d.scaled {
 		sum += rasterByteSize(d.quantSource)
 	}
-	for _, row := range d.rawBufferedRows {
-		sum += rawComponentsByteSize(row)
+	// rawBufferedRows views slice into rawBufferedAll's flat buffers.
+	if len(d.rawBufferedAll) > 0 {
+		sum += rawComponentsAllocBytes(d.rawBufferedAll)
+	} else {
+		for _, row := range d.rawBufferedRows {
+			sum += rawComponentsByteSize(row)
+		}
 	}
-	sum += rawComponentsByteSize(d.rawBufferedAll)
 	return sum
+}
+
+// MemoryUsed returns the approximate number of bytes currently held by the
+// decoder's internal buffers (saved markers, scan segments, component planes,
+// coefficient arrays) and facade-owned buffered rasters.
+func (d *Decoder) MemoryUsed() int64 {
+	if d == nil {
+		return 0
+	}
+	used := d.liveFacadeBytes()
+	if d.dec != nil {
+		used += d.dec.MemoryUsed()
+	}
+	return used
 }
 
 func (d *Decoder) checkAdditionalMemory(add int64, purpose string) error {

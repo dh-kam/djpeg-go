@@ -239,21 +239,21 @@ func (r *Raster) RGBA() *image.RGBA {
 	if r == nil {
 		return image.NewRGBA(image.Rectangle{})
 	}
-	out := image.NewRGBA(r.Rect)
 	width := r.Rect.Dx()
 	height := r.Rect.Dy()
 	ch := r.Format.Channels()
 	maxInt := int(^uint(0) >> 1)
-	if width <= 0 || height <= 0 || ch == 0 || width > maxInt/ch {
-		return out
+	if width <= 0 || height <= 0 || ch == 0 || width > maxInt/ch || width > maxInt/4 || height > maxInt/(width*4) {
+		return image.NewRGBA(image.Rectangle{})
 	}
 	rowBytes := width * ch
 	if r.Stride < rowBytes || len(r.Pix) < rowBytes {
-		return out
+		return image.NewRGBA(image.Rectangle{})
 	}
 	if height > 1 && height-1 > (len(r.Pix)-rowBytes)/r.Stride {
-		return out
+		return image.NewRGBA(image.Rectangle{})
 	}
+	out := image.NewRGBA(r.Rect)
 	switch r.Format {
 	case PixelFormatIndexed8:
 		for y := 0; y < height; y++ {

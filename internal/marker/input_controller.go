@@ -231,7 +231,7 @@ func perScanSetup(d *Decompressor) error {
 		if err := validateProgressiveScan(d); err != nil {
 			return err
 		}
-	} else if d.Ss != 0 || d.Ah != 0 || d.Al != 0 {
+	} else if d.Ss != 0 || d.Se != d.LimSe || d.Ah != 0 || d.Al != 0 {
 		return ErrBadProgression
 	}
 
@@ -464,6 +464,9 @@ func consumeMarkers(d *Decompressor) (int, error) {
 func startInputPass(d *Decompressor) error {
 	if err := d.ensureInitialized(); err != nil {
 		return err
+	}
+	if d.GlobalState < DStateReady || d.inputCtl.inheaders != 0 || d.BlockSize <= 0 {
+		return ErrBadState
 	}
 	if err := perScanSetup(d); err != nil {
 		return err

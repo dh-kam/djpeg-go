@@ -105,15 +105,28 @@ func (d *Decoder) quantizeRaster(src *Raster) (*Raster, error) {
 		if effDither == internaloutput.DitherDefault {
 			effDither = internaloutput.DitherFS
 		}
+		if ch == 3 && effDither == internaloutput.DitherOrdered && (colormap != nil || !onePass) {
+			effDither = internaloutput.DitherFS
+		}
 		if effDither == internaloutput.DitherFS {
 			est += 2 * (w64 + 2) * ch * 8
 		}
 		if colormap == nil && !onePass && ch >= 3 {
+			// collectRGBHistogram uses 5-6-5 16-bit keys (up to 65,536 bins)
+			// holding map[uint16]*rgbBin + *rgbBin + []rgbHistPoint (~128 B/bin).
 			bins := pixels
-			if bins > 32768 {
-				bins = 32768
+			if bins > 65536 {
+				bins = 65536
 			}
-			est += bins * 64
+			est += bins * 128
+		}
+		if effDither == internaloutput.DitherNone && ch == 3 {
+			// quantizeNearest allocates a map[uint32]byte cache up to 65,536 entries.
+			cacheEntries := pixels
+			if cacheEntries > 65536 {
+				cacheEntries = 65536
+			}
+			est += cacheEntries * 48
 		}
 		if err := d.checkAdditionalMemory(est, "quantized raster"); err != nil {
 			return nil, err
@@ -146,6 +159,9 @@ func (d *Decoder) quantizeRaster(src *Raster) (*Raster, error) {
 	}
 
 	out := NewRaster(width, height, PixelFormatIndexed8)
+	if out.Format == PixelFormatUnknown {
+		return nil, fmt.Errorf("%w: quantized raster dimensions %dx%d overflow", ErrMemoryLimit, width, height)
+	}
 	for y, row := range indexRows {
 		copy(out.Pix[y*out.Stride:y*out.Stride+width], row)
 	}

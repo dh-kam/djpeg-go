@@ -51,18 +51,23 @@ func (c *scanCursor) resetState(segment []byte) {
 
 // beginMCU resynchronizes at a restart marker when the restart interval has
 // elapsed. onRestart lets a decoder reset its own statistics.
-func (c *scanCursor) beginMCU(onRestart func()) {
+func (c *scanCursor) beginMCU(onRestart func()) error {
 	if c.d.RestartInterval == 0 {
-		return
+		return nil
 	}
 	if c.restartsToGo == 0 {
-		c.processRestart(onRestart)
+		if err := c.processRestart(onRestart); err != nil {
+			return err
+		}
 	}
 	c.restartsToGo--
+	return nil
 }
 
-func (c *scanCursor) processRestart(onRestart func()) {
-	c.consumeRestartMarker()
+func (c *scanCursor) processRestart(onRestart func()) error {
+	if err := c.consumeRestartMarker(); err != nil {
+		return err
+	}
 	c.saved = entropy.SavableState{}
 	c.insufficient = false
 	c.restartsToGo = int(c.d.RestartInterval)
@@ -72,6 +77,7 @@ func (c *scanCursor) processRestart(onRestart func()) {
 	if onRestart != nil {
 		onRestart()
 	}
+	return nil
 }
 
 // matchRestartAction classifies a found marker against the expected modulo-8
@@ -94,7 +100,7 @@ func matchRestartAction(found byte, nextRestartNum int) int {
 	return 2
 }
 
-func (c *scanCursor) consumeRestartMarker() {
+func (c *scanCursor) consumeRestartMarker() error {
 	desired := c.nextRestartNum
 	c.nextRestartNum = (c.nextRestartNum + 1) & 7
 
@@ -102,9 +108,9 @@ func (c *scanCursor) consumeRestartMarker() {
 		switch matchRestartAction(c.unreadMarker, desired) {
 		case 0:
 			c.unreadMarker = 0
-			return
+			return nil
 		case 1:
-			return
+			return nil
 		default:
 			c.unreadMarker = 0
 		}
@@ -112,7 +118,14 @@ func (c *scanCursor) consumeRestartMarker() {
 
 	data := c.work.NextInputByte
 	bytesInBuffer := c.work.BytesInBuffer
-	for bytesInBuffer > 0 {
+	for scanned := 0; bytesInBuffer > 0; scanned++ {
+		if scanned&4095 == 4095 {
+			if err := c.d.ContextErr(); err != nil {
+				c.work.NextInputByte = data
+				c.work.BytesInBuffer = bytesInBuffer
+				return err
+			}
+		}
 		b := data[0]
 		data = data[1:]
 		bytesInBuffer--
@@ -136,18 +149,19 @@ func (c *scanCursor) consumeRestartMarker() {
 		case 0:
 			c.work.NextInputByte = data
 			c.work.BytesInBuffer = bytesInBuffer
-			return
+			return nil
 		case 1:
 			c.unreadMarker = next
 			c.work.NextInputByte = data
 			c.work.BytesInBuffer = bytesInBuffer
-			return
+			return nil
 		default:
 			// Past/out-of-sequence restart marker: discard and keep scanning.
 		}
 	}
 	c.work.NextInputByte = data
 	c.work.BytesInBuffer = bytesInBuffer
+	return nil
 }
 
 func validateProgressiveParams(d *marker.Decompressor) error {
@@ -285,7 +299,9 @@ func (h *huffmanDecoder) Start(segment []byte) {
 }
 
 func (h *huffmanDecoder) DecodeMCU(blocks []domain.Block) error {
-	h.beginMCU(nil)
+	if err := h.beginMCU(nil); err != nil {
+		return err
+	}
 	return h.decode(blocks)
 }
 
@@ -415,7 +431,9 @@ func (a *arithmeticDecoder) Start(segment []byte) {
 }
 
 func (a *arithmeticDecoder) DecodeMCU(blocks []domain.Block) error {
-	a.beginArithMCU()
+	if err := a.beginArithMCU(); err != nil {
+		return err
+	}
 	d := a.d
 	if d.ProgressiveMode {
 		a.arith.DecodeMCUProgressive(blocks, d.BlocksInMCU, a.membership, a.comps,
@@ -427,21 +445,24 @@ func (a *arithmeticDecoder) DecodeMCU(blocks []domain.Block) error {
 	return nil
 }
 
-func (a *arithmeticDecoder) beginArithMCU() {
+func (a *arithmeticDecoder) beginArithMCU() error {
 	if a.d.RestartInterval == 0 {
-		return
+		return nil
 	}
 	if a.restartsToGo == 0 {
-		a.consumeArithRestartMarker()
+		if err := a.consumeArithRestartMarker(); err != nil {
+			return err
+		}
 		a.saved = entropy.SavableState{}
 		a.insufficient = false
 		a.restartsToGo = int(a.d.RestartInterval)
 		a.resetStats()
 	}
 	a.restartsToGo--
+	return nil
 }
 
-func (a *arithmeticDecoder) consumeArithRestartMarker() {
+func (a *arithmeticDecoder) consumeArithRestartMarker() error {
 	desired := a.nextRestartNum
 	a.nextRestartNum = (a.nextRestartNum + 1) & 7
 
@@ -449,15 +470,20 @@ func (a *arithmeticDecoder) consumeArithRestartMarker() {
 		switch matchRestartAction(a.unreadMarker, desired) {
 		case 0:
 			a.unreadMarker = 0
-			return
+			return nil
 		case 1:
-			return
+			return nil
 		default:
 			a.unreadMarker = 0
 		}
 	}
 
-	for a.srcPos < len(a.segment) {
+	for scanned := 0; a.srcPos < len(a.segment); scanned++ {
+		if scanned&4095 == 4095 {
+			if err := a.d.ContextErr(); err != nil {
+				return err
+			}
+		}
 		b := a.segment[a.srcPos]
 		a.srcPos++
 		if b != 0xFF {
@@ -476,14 +502,15 @@ func (a *arithmeticDecoder) consumeArithRestartMarker() {
 		}
 		switch matchRestartAction(next, desired) {
 		case 0:
-			return
+			return nil
 		case 1:
 			a.unreadMarker = next
-			return
+			return nil
 		default:
 			// Past/out-of-sequence restart marker: discard and keep scanning.
 		}
 	}
+	return nil
 }
 
 func (a *arithmeticDecoder) resetStats() {

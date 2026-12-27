@@ -42,7 +42,7 @@ func decodeMCUSequentialRef(
 			htbl := dcTables[blkn]
 
 			// Section F.2.2.1: decode the DC coefficient difference
-			s, err := HuffDecodeFast(state, htbl, unreadMarker)
+			s, err := huffDecodeFast(state, htbl, unreadMarker, insufficientData)
 			if err != nil {
 				if err != ErrHuffBadCode {
 					return false
@@ -56,7 +56,7 @@ func decodeMCUSequentialRef(
 			}
 			if s != 0 {
 				if state.BitsLeft < s {
-					if !fillBitBuffer(state, s, unreadMarker) || state.BitsLeft < s {
+					if !fillBitBufferFlag(state, s, unreadMarker, insufficientData) || state.BitsLeft < s {
 						return false
 					}
 				}
@@ -77,7 +77,7 @@ func decodeMCUSequentialRef(
 			// Section F.2.2.2: decode the AC coefficients
 			htbl = acTables[blkn]
 			for k := 1; k < domain.DCTSize2; k++ {
-				s, err = HuffDecodeFast(state, htbl, unreadMarker)
+				s, err = huffDecodeFast(state, htbl, unreadMarker, insufficientData)
 				if err != nil {
 					if err != ErrHuffBadCode {
 						return false
@@ -91,7 +91,7 @@ func decodeMCUSequentialRef(
 				if s != 0 {
 					k += r
 					if state.BitsLeft < s {
-						if !fillBitBuffer(state, s, unreadMarker) || state.BitsLeft < s {
+						if !fillBitBufferFlag(state, s, unreadMarker, insufficientData) || state.BitsLeft < s {
 							return false
 						}
 					}

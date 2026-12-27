@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"image/color"
 	"math"
 	"testing"
 
@@ -238,5 +239,124 @@ func TestHardeningPortableScanOptionsConvertAndPNM(t *testing.T) {
 	r, err := ParsePNM([]byte("P5#inline\r2#w\n1\n255#c\n\x11\x22"))
 	if err != nil || !bytes.Equal(r.Pix, []byte{0x11, 0x22}) {
 		t.Fatalf("ParsePNM inline comments = %v, %v", r, err)
+	}
+}
+
+func TestHardeningAdversarialPortableDifferentialAndConvertPanics(t *testing.T) {
+	// [H5] Post-SOS APP14(transform=0) on 3-comp {1,2,3} triggers StdlibColorSpaceConflict.
+	postSOS := []byte{
+		0xFF, 0xD8,
+		0xFF, 0xC0, 0x00, 17, 8, 0, 8, 0, 8, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+		0xFF, 0xDA, 0x00, 12, 3, 1, 0, 2, 0, 3, 0, 0, 63, 0,
+		0x00,
+		0xFF, 0xEE, 0x00, 14, 'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, 0,
+		0xFF, 0xD9,
+	}
+	infoPost, err := Scan(postSOS)
+	if err != nil {
+		t.Fatalf("Scan postSOS: %v", err)
+	}
+	if !infoPost.StdlibColorSpaceConflict() {
+		t.Fatal("post-SOS APP14(transform=0) failed to trigger StdlibColorSpaceConflict")
+	}
+
+	// [H5] Short JFIF APP0 (5..13 bytes) + APP14(transform=0) triggers conflict,
+	// and valid JFIF APP0 followed by JFXX APP0 + APP14(transform=0) triggers conflict.
+	shortJFIF := []byte{
+		0xFF, 0xD8,
+		0xFF, 0xE0, 0x00, 7, 'J', 'F', 'I', 'F', 0,
+		0xFF, 0xEE, 0x00, 14, 'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, 0,
+		0xFF, 0xC0, 0x00, 17, 8, 0, 8, 0, 8, 3, 'R', 0x11, 0, 'G', 0x11, 0, 'B', 0x11, 0,
+		0xFF, 0xDA, 0x00, 12, 3, 'R', 0, 'G', 0, 'B', 0, 0, 63, 0,
+		0xFF, 0xD9,
+	}
+	if info, err := Scan(shortJFIF); err != nil || !info.StdlibColorSpaceConflict() {
+		t.Fatalf("short JFIF conflict = (%v, %v), want conflict=true", info != nil && info.StdlibColorSpaceConflict(), err)
+	}
+	jfifThenJFXX := []byte{
+		0xFF, 0xD8,
+		0xFF, 0xE0, 0x00, 16, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0,
+		0xFF, 0xE0, 0x00, 8, 'J', 'F', 'X', 'X', 0, 0x10,
+		0xFF, 0xEE, 0x00, 14, 'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, 0,
+		0xFF, 0xC0, 0x00, 17, 8, 0, 8, 0, 8, 3, 10, 0x11, 0, 20, 0x11, 0, 30, 0x11, 0,
+		0xFF, 0xDA, 0x00, 12, 3, 10, 0, 20, 0, 30, 0, 0, 63, 0,
+		0xFF, 0xD9,
+	}
+	if info, err := Scan(jfifThenJFXX); err != nil || !info.StdlibColorSpaceConflict() {
+		t.Fatalf("JFIF+JFXX conflict = (%v, %v), want conflict=true", info != nil && info.StdlibColorSpaceConflict(), err)
+	}
+
+	// [H5] Duplicate SOF component IDs [0x01, 0x22, 0x22] must infer BG-YCC and fail PlanFormat.
+	dupBGYCC := []byte{
+		0xFF, 0xD8,
+		0xFF, 0xC0, 0x00, 17, 8, 0, 8, 0, 8, 3, 0x01, 0x11, 0, 0x22, 0x11, 0, 0x22, 0x11, 0,
+		0xFF, 0xDA, 0x00, 12, 3, 0x01, 0, 0x22, 0, 0x22, 0, 0, 63, 0,
+		0xFF, 0xD9,
+	}
+	infoDup, err := Scan(dupBGYCC)
+	if err != nil {
+		t.Fatalf("Scan dupBGYCC: %v", err)
+	}
+	if !infoDup.HasDuplicateComponentID() || infoDup.InputColorSpace() != djpeg.ColorSpaceBigGamutYCbCr {
+		t.Fatalf("dupBGYCC dup=%v cs=%s", infoDup.HasDuplicateComponentID(), infoDup.InputColorSpace())
+	}
+	var zeroOpts djpeg.Options
+	if _, err := infoDup.PlanFormat(&zeroOpts); !errors.Is(err, djpeg.ErrUnsupported) {
+		t.Fatalf("dupBGYCC PlanFormat err = %v, want ErrUnsupported", err)
+	}
+
+	// [L1] Valid 16-bit lossless SOF3 must report ErrUnsupported, not ErrInvalidJPEG.
+	sof3_16 := []byte{
+		0xFF, 0xD8,
+		0xFF, 0xC3, 0x00, 11, 16, 0, 8, 0, 8, 1, 1, 0x11, 0,
+		0xFF, 0xDA, 0x00, 8, 1, 1, 0, 0, 0, 0,
+		0xFF, 0xD9,
+	}
+	infoLossless, err := Scan(sof3_16)
+	if err != nil {
+		t.Fatalf("Scan sof3_16: %v", err)
+	}
+	if _, err := infoLossless.PlanFormat(&zeroOpts); !errors.Is(err, djpeg.ErrUnsupported) {
+		t.Fatalf("16-bit SOF3 PlanFormat err = %v, want ErrUnsupported", err)
+	}
+
+	// [L1] Empty colormap returns ErrInvalidOption; nil *Info NativeFormat/Config safe.
+	oEmptyMap := ResolveOptions([]djpeg.Option{djpeg.WithColormap(color.Palette{})})
+	if err := ValidateOptions(&oEmptyMap); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("empty Colormap ValidateOptions err = %v, want ErrInvalidOption", err)
+	}
+	if _, err := (*Info)(nil).NativeFormat(); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("nil Info NativeFormat err = %v, want ErrInvalidOption", err)
+	}
+	_ = (*Info)(nil).Config(djpeg.PixelFormatGray8)
+
+	// [H6] Non-canonical negative Rect (including Stride==0 div-by-zero) and negative YCbCr stride must not panic.
+	badGrayZeroStride := &image.Gray{
+		Pix:    []byte{},
+		Stride: 0,
+		Rect:   image.Rectangle{Min: image.Pt(10, 0), Max: image.Pt(5, 2)}, // w = -5, h = 2
+	}
+	if _, err := RasterFromImage(badGrayZeroStride); !errors.Is(err, djpeg.ErrInvalidJPEG) {
+		t.Fatalf("negative w Stride=0 err = %v, want ErrInvalidJPEG", err)
+	}
+	badGrayPosStride := &image.Gray{
+		Pix:    make([]byte, 32),
+		Stride: 8,
+		Rect:   image.Rectangle{Min: image.Pt(10, 0), Max: image.Pt(5, 2)},
+	}
+	if _, err := RasterFromImage(badGrayPosStride); !errors.Is(err, djpeg.ErrInvalidJPEG) {
+		t.Fatalf("negative w Stride>0 err = %v, want ErrInvalidJPEG", err)
+	}
+	badYCbCr := &image.YCbCr{
+		Y:              make([]byte, 10),
+		Cb:             make([]byte, 10),
+		Cr:             make([]byte, 10),
+		YStride:        -5,
+		CStride:        -5,
+		SubsampleRatio: image.YCbCrSubsampleRatio444,
+		Rect:           image.Rect(0, 0, 10, 2),
+	}
+	if _, err := RasterFromImage(badYCbCr); !errors.Is(err, djpeg.ErrInvalidJPEG) {
+		t.Fatalf("negative YCbCr stride err = %v, want ErrInvalidJPEG", err)
 	}
 }

@@ -21,6 +21,9 @@ func (dec *Decoder) SetContext(ctx context.Context) {
 }
 
 func (dec *Decoder) SetIDCTMethod(method domain.IDCTMethod) {
+	if dec.isActiveOutput() {
+		return
+	}
 	switch method {
 	case domain.IDCTIFast, domain.IDCTFloat:
 		dec.idctMethod = method
@@ -30,32 +33,50 @@ func (dec *Decoder) SetIDCTMethod(method domain.IDCTMethod) {
 }
 
 func (dec *Decoder) SetFancyUpsampling(fancy bool) {
+	if dec.isActiveOutput() {
+		return
+	}
 	dec.DoFancyUpsampling = fancy
 	dec.p.SetDoFancyUpsampling(fancy)
 }
 
 func (dec *Decoder) SetChromaIDCTScaling(enabled bool) {
+	if dec.isActiveOutput() {
+		return
+	}
 	dec.DisableChromaIDCTScaling = !enabled
 	dec.p.SetDisableChromaIDCTScaling(!enabled)
 }
 
 // SetRawDataOut configures libjpeg-style raw_data_out mode.
 func (dec *Decoder) SetRawDataOut(enabled bool) {
+	if dec.isActiveOutput() {
+		return
+	}
 	dec.p.SetRawDataOut(enabled)
 }
 
 // SetScale configures libjpeg's scale_num and scale_denom parameters.
 func (dec *Decoder) SetScale(numerator, denominator uint) {
+	if dec.isActiveOutput() {
+		return
+	}
 	dec.p.SetScale(numerator, denominator)
 }
 
 // SetOutputGamma configures libjpeg's output_gamma parameter.
 func (dec *Decoder) SetOutputGamma(gamma float64) {
+	if dec.isActiveOutput() {
+		return
+	}
 	dec.p.SetOutputGamma(gamma)
 }
 
 // SetBlockSmoothing configures libjpeg's do_block_smoothing parameter.
 func (dec *Decoder) SetBlockSmoothing(enabled bool) {
+	if dec.isActiveOutput() {
+		return
+	}
 	dec.p.SetBlockSmoothing(enabled)
 }
 
@@ -63,6 +84,9 @@ func (dec *Decoder) SetBlockSmoothing(enabled bool) {
 // markers and component IDs. Passing domain.CSUnknown resets to the
 // header-inferred default.
 func (dec *Decoder) SetInputColorSpace(space domain.ColorSpace) error {
+	if dec.isActiveOutput() {
+		return errBadState
+	}
 	switch space {
 	case domain.CSUnknown:
 		dec.inputColorSpace.clear()
@@ -85,6 +109,9 @@ func (dec *Decoder) SetInputColorSpace(space domain.ColorSpace) error {
 // SetOutputColorSpace forces the decoded output colorspace. Passing
 // domain.CSUnknown resets to the default output color space.
 func (dec *Decoder) SetOutputColorSpace(space domain.ColorSpace) error {
+	if dec.isActiveOutput() {
+		return errBadState
+	}
 	switch space {
 	case domain.CSUnknown:
 		dec.outputColorSpace.clear()
@@ -112,6 +139,9 @@ func (dec *Decoder) SetOutputColorSpace(space domain.ColorSpace) error {
 // SetColorTransform overrides the inverse color transform inferred from the
 // stream metadata. Passing domain.CTAuto resets to the header-inferred value.
 func (dec *Decoder) SetColorTransform(transform domain.ColorTransform) error {
+	if dec.isActiveOutput() {
+		return errBadState
+	}
 	switch transform {
 	case domain.CTAuto:
 		dec.colorTransform.clear()

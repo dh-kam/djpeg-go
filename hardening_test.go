@@ -382,7 +382,8 @@ func TestWithFast216ColorsRawDataScaleAndHugeStrideRaster(t *testing.T) {
 		t.Fatalf("raw+scale header %dx%d != raw output %dx%d", cfgHeader.Width, cfgHeader.Height, cfgRaw.Width, cfgRaw.Height)
 	}
 
-	// Manually constructed Raster with huge Stride must not overflow/panic in At or RGBA.
+	// Manually constructed Raster with huge Stride or overflowing Rect must not
+	// overflow, panic, or allocate huge memory in At or RGBA.
 	r := &djpeg.Raster{
 		Pix:    make([]byte, 16),
 		Stride: math.MaxInt / 2,
@@ -391,4 +392,59 @@ func TestWithFast216ColorsRawDataScaleAndHugeStrideRaster(t *testing.T) {
 	}
 	_ = r.At(1, 3)
 	_ = r.RGBA()
+
+	hugeInvalid := &djpeg.Raster{
+		Rect:   image.Rect(0, 0, 1<<30, 1<<30),
+		Format: djpeg.PixelFormatUnknown,
+	}
+	if out := hugeInvalid.RGBA(); !out.Bounds().Empty() {
+		t.Fatalf("hugeInvalid.RGBA() bounds = %v, want empty", out.Bounds())
+	}
+
+	// [L4] Invalid CompatibilityMode must still be rejected when ChromaIDCTScaling is set.
+	if _, err := djpeg.DecodeRaster(bytes.NewReader(data), djpeg.WithChromaIDCTScaling(false), djpeg.WithCompatibility(djpeg.CompatibilityMode(99))); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("invalid CompatibilityMode with explicit ChromaIDCTScaling err = %v, want ErrInvalidOption", err)
+	}
+
+	// Round-2: Ordered dither promoted to Floyd-Steinberg in 2-pass RGB must count FS error buffers.
+	if _, err := djpeg.DecodeRaster(bytes.NewReader(data),
+		djpeg.WithQuantizeColors(16),
+		djpeg.WithDitherMode(djpeg.DitherOrdered),
+		djpeg.WithMaxMemory(16*1024)); !errors.Is(err, djpeg.ErrMemoryLimit) {
+		t.Fatalf("2-pass ordered-promoted-to-FS with tight budget err = %v, want ErrMemoryLimit", err)
+	}
+
+	// Round-2: BufferedImage + RawDataOut shares flat planes and returns identical component data.
+	decRaw := djpeg.NewDecoder(bytes.NewReader(data), djpeg.WithRawDataOutput(), djpeg.WithBufferedImage())
+	if _, err := decRaw.ReadHeader(); err != nil {
+		t.Fatalf("ReadHeader raw buffered: %v", err)
+	}
+	if err := decRaw.StartDecompress(); err != nil {
+		t.Fatalf("StartDecompress raw buffered: %v", err)
+	}
+	if _, err := decRaw.StartOutput(1); err != nil {
+		t.Fatalf("StartOutput raw buffered: %v", err)
+	}
+	allComps, err := decRaw.ReadRawData()
+	if err != nil {
+		t.Fatalf("ReadRawData buffered: %v", err)
+	}
+	if _, err := decRaw.FinishOutput(); err != nil {
+		t.Fatalf("FinishOutput: %v", err)
+	}
+	if err := decRaw.Finish(); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	refComps, _, err := djpeg.DecodeRawComponents(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("DecodeRawComponents ref: %v", err)
+	}
+	if len(allComps) != len(refComps) {
+		t.Fatalf("raw component count = %d, want %d", len(allComps), len(refComps))
+	}
+	for i := range allComps {
+		if !bytes.Equal(allComps[i].Pix, refComps[i].Pix) {
+			t.Fatalf("buffered raw component %d differs from reference", i)
+		}
+	}
 }

@@ -16,13 +16,14 @@ const (
 )
 
 type ppmStream struct {
-	br      *bufio.Reader
-	skipped int
+	br        *bufio.Reader
+	skipped   int
+	skipLimit int
 }
 
 func (p *ppmStream) skipByte() error {
 	p.skipped++
-	if p.skipped > maxPPMHeaderSkipped {
+	if p.skipLimit > 0 && p.skipped > p.skipLimit {
 		return fmt.Errorf("PPM header/comments exceed maximum skipped length")
 	}
 	return nil
@@ -36,25 +37,70 @@ func (p *ppmStream) skipByte() error {
 //   - 'G': GIF file (global colormap is extracted)
 //   - 'P': PPM file (unique pixels are collected)
 func ReadColorMap(r io.Reader) (*Colormap, error) {
+	return ReadColorMapWithLimit(r, 0)
+}
+
+// ReadColorMapWithLimit is ReadColorMap with an optional input byte ceiling
+// (0 means no additional byte limit beyond format safety caps).
+func ReadColorMapWithLimit(r io.Reader, maxBytes int64) (*Colormap, error) {
 	if r == nil {
 		return nil, fmt.Errorf("reading color map: nil reader")
 	}
-	br := bufio.NewReader(r)
+	var src io.Reader = r
+	var lr *limitMapReader
+	if maxBytes > 0 {
+		lr = &limitMapReader{r: r, limit: maxBytes}
+		src = lr
+	}
+	br := bufio.NewReader(src)
 
 	// Peek at the first byte to determine format
 	firstByte, err := br.ReadByte()
 	if err != nil {
+		if lr != nil && lr.exceeded {
+			return nil, fmt.Errorf("color map exceeds memory limit %d bytes", maxBytes)
+		}
 		return nil, fmt.Errorf("reading color map: %w", err)
 	}
 
+	var cm *Colormap
 	switch firstByte {
 	case 'G':
-		return readGIFColormap(br)
+		cm, err = readGIFColormap(br)
 	case 'P':
-		return readPPMColormap(br)
+		cm, err = readPPMColormap(br)
 	default:
 		return nil, fmt.Errorf("unrecognized color map file format (expected GIF or PPM)")
 	}
+	if err != nil && lr != nil && lr.exceeded {
+		return nil, fmt.Errorf("color map exceeds memory limit %d bytes", maxBytes)
+	}
+	return cm, err
+}
+
+type limitMapReader struct {
+	r        io.Reader
+	limit    int64
+	read     int64
+	exceeded bool
+}
+
+func (l *limitMapReader) Read(p []byte) (int, error) {
+	if l.read >= l.limit {
+		var probe [1]byte
+		n, err := l.r.Read(probe[:])
+		if n > 0 {
+			l.exceeded = true
+			return 0, fmt.Errorf("color map exceeds memory limit %d bytes", l.limit)
+		}
+		return 0, err
+	}
+	if int64(len(p)) > l.limit-l.read {
+		p = p[:l.limit-l.read]
+	}
+	n, err := l.r.Read(p)
+	l.read += int64(n)
+	return n, err
 }
 
 // readGIFColormap extracts the global colormap from a GIF file.
@@ -113,7 +159,7 @@ func readPPMColormap(br *bufio.Reader) (*Colormap, error) {
 		return nil, fmt.Errorf("unsupported PPM format P%c", fmtChar)
 	}
 
-	ps := &ppmStream{br: br}
+	ps := &ppmStream{br: br, skipLimit: maxPPMHeaderSkipped}
 	w, err := ps.readPBMInteger()
 	if err != nil {
 		return nil, err
@@ -147,6 +193,10 @@ func readPPMColormap(br *bufio.Reader) (*Colormap, error) {
 		if err := ps.skipPBMWhitespaceAndComments(); err != nil {
 			return nil, err
 		}
+		// Reset skipped counter for pixel body and allow proportional separator
+		// bytes (up to 4 MiB + 4 bytes/sample) so valid >1.33M-pixel P3 maps succeed.
+		ps.skipped = 0
+		ps.skipLimit = maxPPMHeaderSkipped + totalPixels*12
 		for i := 0; i < totalPixels; i++ {
 			r, err := ps.readPBMInteger()
 			if err != nil || r < 0 || r > 255 {

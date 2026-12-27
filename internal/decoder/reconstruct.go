@@ -55,6 +55,11 @@ func (dec *Decoder) renderCoefficientComponent(comp Component, coefficients Coef
 			}
 		}
 		for blockX := 0; blockX < coefficients.WidthInBlocks; blockX++ {
+			if blockX&63 == 63 {
+				if err := dec.checkContext(); err != nil {
+					return err
+				}
+			}
 			blockIndex := blockY*coefficients.WidthInBlocks + blockX
 			if blockIndex >= len(coefficients.Blocks) {
 				break

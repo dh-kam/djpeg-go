@@ -15,6 +15,10 @@ func (dec *Decoder) ReadRawData() ([]RawComponent, error) {
 	if dec.p.State() != parserStateRawOK {
 		return nil, errBadState
 	}
+	info := dec.p.FrameInfo()
+	if info.OutputScanline >= info.OutputHeight {
+		return nil, nil
+	}
 	if !dec.allDecoded {
 		for dec.currentIMCURow < dec.totalIMCURows {
 			if err := dec.decodeIMCURow(); err != nil {
@@ -23,13 +27,19 @@ func (dec *Decoder) ReadRawData() ([]RawComponent, error) {
 			dec.currentIMCURow++
 		}
 		dec.allDecoded = true
+		dec.mcu = nil
+		dec.releaseScanData()
 	}
 
-	info := dec.p.FrameInfo()
-	out, err := dec.rawComponentsForIMCURows(0, info.TotalIMCURows)
+	if dec.rawRowReserved > 0 {
+		dec.mem.release(dec.rawRowReserved)
+		dec.rawRowReserved = 0
+	}
+	out, reserved, err := dec.rawComponentsForIMCURows(0, info.TotalIMCURows)
 	if err != nil {
 		return nil, err
 	}
+	dec.rawRowReserved = reserved
 	dec.p.SetOutputScanline(info.OutputHeight)
 	return out, nil
 }
@@ -45,11 +55,11 @@ func (dec *Decoder) ReadRawDataRows(maxLines int) ([]RawComponent, int, error) {
 		return nil, 0, errBadState
 	}
 	linesPerIMCU := dec.RawDataLinesPerIMCURow()
-	if maxLines < linesPerIMCU {
+	if linesPerIMCU <= 0 || maxLines < linesPerIMCU {
 		return nil, 0, errors.New("jpeg: raw data buffer too small")
 	}
 	info := dec.p.FrameInfo()
-	if info.OutputScanline >= info.OutputHeight || dec.currentIMCURow >= dec.totalIMCURows {
+	if info.OutputScanline >= info.OutputHeight {
 		return nil, 0, nil
 	}
 
@@ -63,32 +73,48 @@ func (dec *Decoder) ReadRawDataRows(maxLines int) ([]RawComponent, int, error) {
 		}
 	}
 
-	iMCURow := dec.currentIMCURow / scanRowsPerIMCU
-	for step := 0; step < scanRowsPerIMCU && dec.currentIMCURow < dec.totalIMCURows; step++ {
-		if !dec.allDecoded {
+	iMCURow := info.OutputScanline / linesPerIMCU
+	targetScanRow := (iMCURow + 1) * scanRowsPerIMCU
+	if targetScanRow > dec.totalIMCURows {
+		targetScanRow = dec.totalIMCURows
+	}
+	if !dec.allDecoded {
+		for dec.currentIMCURow < targetScanRow {
 			if err := dec.decodeIMCURow(); err != nil {
 				return nil, 0, err
 			}
+			dec.currentIMCURow++
 		}
-		dec.currentIMCURow++
-	}
-	if dec.currentIMCURow >= dec.totalIMCURows {
-		dec.allDecoded = true
+		if dec.currentIMCURow >= dec.totalIMCURows {
+			dec.allDecoded = true
+			dec.mcu = nil
+			dec.releaseScanData()
+		}
 	}
 
-	out, err := dec.rawComponentsForIMCURows(iMCURow, iMCURow+1)
+	// Release previous transient row output charge before reserving the next row.
+	if dec.rawRowReserved > 0 {
+		dec.mem.release(dec.rawRowReserved)
+		dec.rawRowReserved = 0
+	}
+	out, reserved, err := dec.rawComponentsForIMCURows(iMCURow, iMCURow+1)
 	if err != nil {
 		return nil, 0, err
 	}
+	dec.rawRowReserved = reserved
 	dec.p.AdvanceOutputScanline(linesPerIMCU)
 	return out, linesPerIMCU, nil
 }
 
-func (dec *Decoder) rawComponentsForIMCURows(startIMCURow, endIMCURow int) ([]RawComponent, error) {
+func (dec *Decoder) rawComponentsForIMCURows(startIMCURow, endIMCURow int) ([]RawComponent, int64, error) {
 	components := dec.Components()
 	out := make([]RawComponent, 0, len(components))
 	var reserved int64
 	for i, comp := range components {
+		if err := dec.checkContext(); err != nil {
+			dec.mem.release(reserved)
+			return nil, 0, err
+		}
 		if i >= len(dec.componentBuf) {
 			continue
 		}
@@ -124,15 +150,21 @@ func (dec *Decoder) rawComponentsForIMCURows(startIMCURow, endIMCURow int) ([]Ra
 		pixLen, err := checkedBufferLen(height, stride)
 		if err != nil {
 			dec.mem.release(reserved)
-			return nil, err
+			return nil, 0, err
 		}
 		if err := dec.reserveMemory(int64(pixLen), fmt.Sprintf("raw component %d output", i)); err != nil {
 			dec.mem.release(reserved)
-			return nil, err
+			return nil, 0, err
 		}
 		reserved += int64(pixLen)
 		pix := make([]byte, pixLen)
 		for y := 0; y < height; y++ {
+			if y&15 == 15 {
+				if err := dec.checkContext(); err != nil {
+					dec.mem.release(reserved)
+					return nil, 0, err
+				}
+			}
 			copy(pix[y*stride:(y+1)*stride], rows[rowStart+y])
 		}
 		width := comp.DownsampledWidth
@@ -147,5 +179,5 @@ func (dec *Decoder) rawComponentsForIMCURows(startIMCURow, endIMCURow int) ([]Ra
 			Pix:       pix,
 		})
 	}
-	return out, nil
+	return out, reserved, nil
 }

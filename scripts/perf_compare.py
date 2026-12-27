@@ -46,11 +46,16 @@ def run_batch(
     images: list[Path],
     root: Path,
     env: dict[str, str] | None,
+    use_end_of_flags: bool = False,
 ) -> float:
     start = time.perf_counter()
+    sep = ["--"] if use_end_of_flags else []
     for image in images:
+        rel = str(image.relative_to(root))
+        if not rel.startswith(("/", "./")):
+            rel = f"./{rel}"
         subprocess.run(
-            [str(tool), *args, str(image.relative_to(root))],
+            [str(tool), *args, *sep, rel],
             cwd=root,
             env=env,
             stdout=subprocess.DEVNULL,
@@ -71,7 +76,7 @@ def summarize(times: list[float]) -> dict[str, float]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--go-djpeg", default="/tmp/djpeg_go_perf", help="path to built Go djpeg")
+    parser.add_argument("--go-djpeg", required=True, help="path to built Go djpeg")
     parser.add_argument("--images", default="tests/testdata/random100/*.jpg", help="glob relative to repo root")
     parser.add_argument("--mode", choices=("default", "nosmooth", "both"), default="both")
     parser.add_argument("--warmup", type=int, default=1)
@@ -107,13 +112,13 @@ def main() -> int:
         mode = MODES[mode_name]
         for _ in range(args.warmup):
             run_batch(c_tool, mode["c_args"], images, root, c_env)
-            run_batch(go_tool, mode["go_args"], images, root, None)
+            run_batch(go_tool, mode["go_args"], images, root, None, use_end_of_flags=True)
 
         c_times = []
         go_times = []
         for _ in range(args.repeat):
             c_times.append(run_batch(c_tool, mode["c_args"], images, root, c_env))
-            go_times.append(run_batch(go_tool, mode["go_args"], images, root, None))
+            go_times.append(run_batch(go_tool, mode["go_args"], images, root, None, use_end_of_flags=True))
 
         c_summary = summarize(c_times)
         go_summary = summarize(go_times)

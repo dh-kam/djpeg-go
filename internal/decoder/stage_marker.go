@@ -376,15 +376,18 @@ func (m *markerParser) SetMarkerProcessor(markerCode int, processor func(SavedMa
 		return errors.New("jpeg: nil marker processor")
 	}
 	m.d.SetMarkerDataProcessor(markerCode, func(code int, originalLength uint, data []byte) error {
-		payload := make([]byte, len(data))
-		copy(payload, data)
+		// processMarkerData already allocates a fresh slice per marker payload.
 		return processor(SavedMarker{
 			Code:           code,
 			OriginalLength: originalLength,
-			Data:           payload,
+			Data:           data,
 		})
 	})
 	return nil
+}
+
+func (m *markerParser) SavedBytes() int64 {
+	return m.d.SavedBytes()
 }
 
 func (m *markerParser) SavedMarkers() []SavedMarker {

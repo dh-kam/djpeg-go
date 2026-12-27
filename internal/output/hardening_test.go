@@ -350,6 +350,72 @@ func TestHardeningAtomicStartGIFClampRLEAndColormapIOError(t *testing.T) {
 	if _, err := ReadColorMap(r); err == nil {
 		t.Fatal("expected error when non-EOF I/O error interrupts P3 integer")
 	}
+
+	// [L3] PPM and Targa reject extra scanlines; Targa clamps colormapped RGB indices;
+	// BMP clamps huge uint64 density; RLE rejects >4 colormap channels; ReadColorMapWithLimit enforces byte cap.
+	var ppmBuf bytes.Buffer
+	pw, _ := NewWriter(FormatPPM)
+	if err := pw.Start(&ppmBuf, &ImageInfo{Width: 1, Height: 1, NumComponents: 1, ColorSpace: ColorSpaceGrayscale}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.WriteScanline([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pw.WriteScanline([]byte{2}); err == nil {
+		t.Fatal("PPM accepted extra scanline past Height")
+	}
+
+	var tgaBuf bytes.Buffer
+	tw, _ := NewWriter(FormatTarga)
+	tgaCM := &Colormap{Maps: [][]uint8{{10, 20}, {30, 40}, {50, 60}}, NumColors: 2}
+	if err := tw.Start(&tgaBuf, &ImageInfo{Width: 2, Height: 1, NumComponents: 3, ColorSpace: ColorSpaceRGB, QuantizeColors: true, Colormap: tgaCM}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.WriteScanline([]byte{0, 250}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.WriteScanline([]byte{0, 0}); err == nil {
+		t.Fatal("Targa accepted extra scanline past Height")
+	}
+	// Last 2 bytes of tgaBuf are pixel indices; 250 must be clamped to 1 (NumColors-1).
+	tgaBytes := tgaBuf.Bytes()
+	if got := tgaBytes[len(tgaBytes)-1]; got != 1 {
+		t.Fatalf("Targa RGB colormap index = %d, want clamped 1", got)
+	}
+
+	var bmpBuf bytes.Buffer
+	bw, _ := NewWriter(FormatBMP)
+	if err := bw.Start(&bmpBuf, &ImageInfo{Width: 1, Height: 1, NumComponents: 1, ColorSpace: ColorSpaceGrayscale, DensityUnit: 1, XDensity: math.MaxInt, YDensity: math.MaxInt}); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.WriteScanline([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if got := binary.LittleEndian.Uint32(bmpBuf.Bytes()[38:42]); got != math.MaxUint32 {
+		t.Fatalf("BMP huge XDensity wrapped to %d, want MaxUint32", got)
+	}
+
+	rwBad, _ := NewWriter(FormatRLE)
+	badMaps := make([][]uint8, 10)
+	for i := range badMaps {
+		badMaps[i] = []uint8{0}
+	}
+	if err := rwBad.Start(&bytes.Buffer{}, &ImageInfo{Width: 1, Height: 1, NumComponents: 1, ColorSpace: ColorSpaceGrayscale, QuantizeColors: true, Colormap: &Colormap{Maps: badMaps, NumColors: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rwBad.WriteScanline([]byte{0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rwBad.Finish(); err == nil {
+		t.Fatal("RLE accepted colormap with 10 channels")
+	}
+
+	if _, err := ReadColorMapWithLimit(strings.NewReader("P6\n10 10\n255\n"+strings.Repeat("\x00", 300)), 64); err == nil {
+		t.Fatal("ReadColorMapWithLimit should reject map exceeding byte cap")
+	}
 }
 
 type errReader struct{ err error }

@@ -310,4 +310,26 @@ func TestHardeningRenderNilTablesShortBuffersAndNegativeCoordsNoPanic(t *testing
 			t.Fatalf("dst[%d] = %d, want 0 (stale scratch leaked)", idx, v)
 		}
 	}
+
+	// 4. ScratchBytes accounts for fancy vScratch on RGB->Gray and subsampled Y->Gray.
+	rdRGBGray := New(Config{
+		JPEGColorSpace: domain.CSRGB, OutColorSpace: domain.CSGrayScale,
+		NumComponents: 3, OutputComponents: 1, OutputWidth: 100,
+		FancyUpsampling: true, DisableChromaIDCTScaling: true,
+		MaxHSampFactor: 2, MaxVSampFactor: 2, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8,
+		CompInfo: []Component{{2, 2, 8, 8, 100, 100}, {1, 1, 8, 8, 50, 50}, {1, 1, 8, 8, 50, 50}},
+	}, nil)
+	if got, want := rdRGBGray.ScratchBytes(), int64(3*100+102)*8; got != want {
+		t.Fatalf("RGB->Gray fancy ScratchBytes = %d, want %d", got, want)
+	}
+	rdSubYGray := New(Config{
+		JPEGColorSpace: domain.CSYCbCr, OutColorSpace: domain.CSGrayScale,
+		NumComponents: 3, OutputComponents: 1, OutputWidth: 100,
+		FancyUpsampling: true, DisableChromaIDCTScaling: true,
+		MaxHSampFactor: 2, MaxVSampFactor: 2, MinDCTHScaledSize: 8, MinDCTVScaledSize: 8,
+		CompInfo: []Component{{1, 1, 8, 8, 50, 50}, {2, 2, 8, 8, 100, 100}, {2, 2, 8, 8, 100, 100}},
+	}, nil)
+	if got, want := rdSubYGray.ScratchBytes(), int64(100+102)*8; got != want {
+		t.Fatalf("subsampled Y->Gray fancy ScratchBytes = %d, want %d", got, want)
+	}
 }

@@ -7,14 +7,16 @@ import (
 
 // ppmWriter writes PPM (color, P6) or PGM (grayscale, P5) binary format.
 type ppmWriter struct {
-	w    io.Writer
-	info *ImageInfo
+	w      io.Writer
+	info   *ImageInfo
+	rowIdx int
 }
 
 // Start writes the PPM/PGM header.
 func (p *ppmWriter) Start(w io.Writer, info *ImageInfo) error {
 	p.w = nil
 	p.info = nil
+	p.rowIdx = 0
 	if err := validateWriterStart(w, info, "ppm"); err != nil {
 		return err
 	}
@@ -59,6 +61,9 @@ func (p *ppmWriter) WriteScanline(line []byte) error {
 	if p.info == nil {
 		return fmt.Errorf("ppm: writer not started")
 	}
+	if p.rowIdx >= p.info.Height {
+		return fmt.Errorf("ppm: too many scanlines")
+	}
 	need, err := expectedInputRowBytes(p.info)
 	if err != nil {
 		return fmt.Errorf("ppm: %w", err)
@@ -79,6 +84,7 @@ func (p *ppmWriter) WriteScanline(line []byte) error {
 	if _, err := p.w.Write(out); err != nil {
 		return fmt.Errorf("ppm: writing scanline: %w", err)
 	}
+	p.rowIdx++
 	return nil
 }
 

@@ -81,10 +81,15 @@ func (b *bmpWriter) Start(w io.Writer, info *ImageInfo) error {
 		return fmt.Errorf("bmp: image %dx%d exceeds 32-bit BMP size limit", info.Width, info.Height)
 	}
 	rowWidth := int(paddedRow)
-
+	if int64(info.Height) > maxInt/paddedRow {
+		return fmt.Errorf("bmp: image %dx%d exceeds memory buffer limit", info.Width, info.Height)
+	}
+	// Allocate one flat pixel buffer sliced into row views to avoid per-row
+	// heap allocation overhead on narrow tall images.
+	flat := make([]byte, info.Height*rowWidth) // zeroed => padding bytes are 0
 	rows := make([][]byte, info.Height)
 	for i := range rows {
-		rows[i] = make([]byte, rowWidth) // zeroed => padding bytes are 0
+		rows[i] = flat[i*rowWidth : (i+1)*rowWidth]
 	}
 	b.w = w
 	b.info = info
@@ -221,32 +226,46 @@ func (b *bmpWriter) writeWindowsInfoHeader(bitsPerPixel, cmapEntries int) error 
 	// biSizeImage = 0 (correct for uncompressed)
 	switch b.info.DensityUnit {
 	case 1: // dots/inch -> dots/meter (matching libjpeg wrbmp.c)
+		const maxInchDensity = (math.MaxUint64 - 127) / 10000
 		if b.info.XDensity > 0 {
-			xppm := (uint64(b.info.XDensity)*10000 + 127) / 254
-			if xppm > math.MaxUint32 {
-				xppm = math.MaxUint32
+			var xppm uint64 = math.MaxUint32
+			if uint64(b.info.XDensity) <= maxInchDensity {
+				xppm = (uint64(b.info.XDensity)*10000 + 127) / 254
+				if xppm > math.MaxUint32 {
+					xppm = math.MaxUint32
+				}
 			}
 			binary.LittleEndian.PutUint32(infoHeader[24:28], uint32(xppm))
 		}
 		if b.info.YDensity > 0 {
-			yppm := (uint64(b.info.YDensity)*10000 + 127) / 254
-			if yppm > math.MaxUint32 {
-				yppm = math.MaxUint32
+			var yppm uint64 = math.MaxUint32
+			if uint64(b.info.YDensity) <= maxInchDensity {
+				yppm = (uint64(b.info.YDensity)*10000 + 127) / 254
+				if yppm > math.MaxUint32 {
+					yppm = math.MaxUint32
+				}
 			}
 			binary.LittleEndian.PutUint32(infoHeader[28:32], uint32(yppm))
 		}
 	case 2: // dots/cm -> dots/meter
+		const maxCmDensity = math.MaxUint64 / 100
 		if b.info.XDensity > 0 {
-			xppm := uint64(b.info.XDensity) * 100
-			if xppm > math.MaxUint32 {
-				xppm = math.MaxUint32
+			var xppm uint64 = math.MaxUint32
+			if uint64(b.info.XDensity) <= maxCmDensity {
+				xppm = uint64(b.info.XDensity) * 100
+				if xppm > math.MaxUint32 {
+					xppm = math.MaxUint32
+				}
 			}
 			binary.LittleEndian.PutUint32(infoHeader[24:28], uint32(xppm))
 		}
 		if b.info.YDensity > 0 {
-			yppm := uint64(b.info.YDensity) * 100
-			if yppm > math.MaxUint32 {
-				yppm = math.MaxUint32
+			var yppm uint64 = math.MaxUint32
+			if uint64(b.info.YDensity) <= maxCmDensity {
+				yppm = uint64(b.info.YDensity) * 100
+				if yppm > math.MaxUint32 {
+					yppm = math.MaxUint32
+				}
 			}
 			binary.LittleEndian.PutUint32(infoHeader[28:32], uint32(yppm))
 		}

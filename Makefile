@@ -13,9 +13,16 @@ COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 VERSION_PKG ?= github.com/dh-kam/djpeg-go/internal/djpegcli
 
-LD_VERSION_FLAGS := -X 'github.com/dh-kam/djpeg-go.version=$(VERSION)' -X '$(VERSION_PKG).Version=$(VERSION)' -X '$(VERSION_PKG).Commit=$(COMMIT)' -X '$(VERSION_PKG).Date=$(DATE)' -X '$(VERSION_PKG).UpstreamVersion=$(UPSTREAM_VERSION)'
-GO_DEBUG_FLAGS ?= -trimpath -gcflags="all=-N -l" -ldflags="$(LD_VERSION_FLAGS)"
-GO_RELEASE_FLAGS ?= -trimpath -ldflags="-s -w $(LD_VERSION_FLAGS)"
+sq = '$(subst ','\'',$(1))'
+dq := "
+
+ifneq ($(findstring $(dq),$(VERSION)$(COMMIT)$(DATE)$(UPSTREAM_VERSION)$(VERSION_PKG)),)
+$(error ldflags metadata variables must not contain double quotes)
+endif
+
+LD_VERSION_FLAGS := -X "github.com/dh-kam/djpeg-go.version=$(VERSION)" -X "$(VERSION_PKG).Version=$(VERSION)" -X "$(VERSION_PKG).Commit=$(COMMIT)" -X "$(VERSION_PKG).Date=$(DATE)" -X "$(VERSION_PKG).UpstreamVersion=$(UPSTREAM_VERSION)"
+GO_DEBUG_FLAGS ?= -trimpath -gcflags='all=-N -l' -ldflags=$(call sq,$(LD_VERSION_FLAGS))
+GO_RELEASE_FLAGS ?= -trimpath -ldflags=$(call sq,-s -w $(LD_VERSION_FLAGS))
 
 HOST_OS ?= $(shell $(GO) env GOOS)
 HOST_ARCH ?= $(shell $(GO) env GOARCH)
@@ -27,11 +34,11 @@ artifact = $(OUTPUT_DIR)/$(APP_NAME)-$(1)-$(2)-$(3)$(if $(filter windows,$(1)),.
 
 define build_target
 $(call artifact,$(1),$(2),$(3)): $(GO_FILES) | $(OUTPUT_DIR)
-	@mkdir -p $(OUTPUT_DIR)
-	GOOS=$(1) GOARCH=$(2) CGO_ENABLED=$(if $(filter release,$(3)),0,1) \
+	@mkdir -p -- $(call sq,$(OUTPUT_DIR))
+	GOOS=$(call sq,$(1)) GOARCH=$(call sq,$(2)) CGO_ENABLED=$(if $(filter release,$(3)),0,1) \
 	$(GO) build \
 	$(if $(filter release,$(3)),$(GO_RELEASE_FLAGS),$(GO_DEBUG_FLAGS)) \
-	-o $$@ $(GO_PKG)
+	-o $(call sq,$(call artifact,$(1),$(2),$(3))) $(call sq,$(GO_PKG))
 endef
 
 define token1
@@ -86,7 +93,7 @@ all: $(FULL_TARGETS)
 build: $(LOCAL_TARGET)
 
 clean:
-	@rm -rf $(OUTPUT_DIR)
+	@rm -rf -- $(call sq,$(OUTPUT_DIR))
 
 test:
 	$(GO) test ./... -count=1
@@ -95,7 +102,7 @@ vet:
 	$(GO) vet ./...
 
 bump-up:
-	@scripts/bump-up.sh --semver "$(SEMVER)" --upstream-version "$(UPSTREAM_VERSION)"
+	@scripts/bump-up.sh --semver $(call sq,$(SEMVER)) --upstream-version $(call sq,$(UPSTREAM_VERSION))
 
 $(OS_LIST):
 	@$(MAKE) $(call all_for_os,$(@F))
@@ -119,21 +126,21 @@ $(FULL_SELECTOR_TARGETS):
 	@$(MAKE) $(call artifact,$(call token1,$(@F)),$(call token2,$(@F)),$(call token3,$(@F)))
 
 $(OUTPUT_DIR):
-	@mkdir -p $@
+	@mkdir -p -- $(call sq,$@)
 
 $(foreach os,$(OS_LIST),$(foreach arch,$(ARCH_LIST),$(foreach var,$(BUILD_VARIANTS),$(eval $(call build_target,$(os),$(arch),$(var))))))
 
 help:
-	@echo "make build: build $(APP_NAME) for the host platform"
-	@echo "make test: run go tests"
-	@echo "make vet: run go vet"
-	@echo "make all: build all OS/arch/variant targets"
-	@echo "make release VERSION=<tag>: build all release targets"
-	@echo "make bump-up SEMVER=X.Y.Z UPSTREAM_VERSION=9f: print next release tag"
-	@echo "make clean: remove $(OUTPUT_DIR)"
-	@echo "make <os>|<arch>|<variant>|<os>-<arch>|<os>-<variant>|<arch>-<variant>|<os>-<arch>-<variant>"
+	@printf 'make build: build %s for the host platform\n' $(call sq,$(APP_NAME))
+	@printf '%s\n' 'make test: run go tests'
+	@printf '%s\n' 'make vet: run go vet'
+	@printf '%s\n' 'make all: build all OS/arch/variant targets'
+	@printf '%s\n' 'make release VERSION=<tag>: build all release targets'
+	@printf '%s\n' 'make bump-up SEMVER=X.Y.Z UPSTREAM_VERSION=9f: print next release tag'
+	@printf 'make clean: remove %s\n' $(call sq,$(OUTPUT_DIR))
+	@printf '%s\n' 'make <os>|<arch>|<variant>|<os>-<arch>|<os>-<variant>|<arch>-<variant>|<os>-<arch>-<variant>'
 
 %:
-	@echo "Unknown target '$@'"
-	@echo "Run 'make help' for valid patterns"
+	@printf "Unknown target '%s'\n" $(call sq,$@)
+	@printf '%s\n' "Run 'make help' for valid patterns"
 	@exit 1

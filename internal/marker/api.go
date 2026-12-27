@@ -169,6 +169,9 @@ func (d *Decompressor) StartDecompress() error {
 			for {
 				retcode, err := d.inputCtl.ConsumeInput(d)
 				if err != nil {
+					if !errors.Is(err, ErrSuspension) {
+						d.Reset()
+					}
 					return err
 				}
 				if retcode == JPEGSuspended {
@@ -288,6 +291,24 @@ func (d *Decompressor) HasMultipleScans() bool {
 	return d.inputCtl.HasMultipleScans
 }
 
+// SavedBytes returns the retained marker bytes currently held in MarkerList
+// (plus any in-progress saved marker). Transient marker-processor callback
+// payloads are capped against MaxMarkerBytes separately and not included here.
+func (d *Decompressor) SavedBytes() int64 {
+	if d == nil {
+		return 0
+	}
+	return d.savedBytes
+}
+
+// ContextErr reports the cancellation error of the configured context, if any.
+func (d *Decompressor) ContextErr() error {
+	if d == nil {
+		return nil
+	}
+	return d.checkContext()
+}
+
 // Reset resets the decompressor to initial state for reuse.
 // Ported from jcomapi.c jpeg_abort().
 func (d *Decompressor) Reset() {
@@ -301,6 +322,24 @@ func (d *Decompressor) Reset() {
 	} else if d.marker != nil {
 		resetMarkerReader(d)
 	}
+	d.ImageWidth = 0
+	d.ImageHeight = 0
+	d.DataPrecision = 0
+	d.ProgressiveMode = false
+	d.IsBaselineFlag = false
+	d.ArithCodeFlag = false
+	d.BlockSize = 0
+	d.NaturalOrder = nil
+	d.LimSe = 0
+	d.Ss = 0
+	d.Se = 0
+	d.Ah = 0
+	d.Al = 0
+	d.MaxHSampFactor = 0
+	d.MaxVSampFactor = 0
+	d.MinDCTHScaledSize = 0
+	d.MinDCTVScaledSize = 0
+	d.TotalIMCURows = 0
 	d.CompInfo = nil
 	d.NumComponents = 0
 	d.CompsInScan = 0
@@ -309,10 +348,24 @@ func (d *Decompressor) Reset() {
 	d.markerTail = nil
 	d.savedMarkers = 0
 	d.savedBytes = 0
+	d.processedBytes = 0
 	d.CoefBits = nil
 	d.SampleRangeLimit = nil
+	d.MCUsPerRow = 0
+	d.MCURowsInScan = 0
+	d.BlocksInMCU = 0
+	d.MCUMembership = [domain.MaxBlocksInMCU]int{}
+	// OutputScanline is intentionally preserved across Reset() to match
+	// libjpeg jpeg_finish_decompress() semantics (cleared on next output pass).
 	d.OutputWidth = 0
 	d.OutputHeight = 0
+	d.OutColorComponents = 0
+	d.OutputComponents = 0
+	d.RecOutbufHeight = 0
+	d.InputScanNumber = 0
+	d.InputIMCURow = 0
+	d.OutputScanNumber = 0
+	d.OutputIMCURow = 0
 	d.UnreadMarker = 0
 	d.master = nil
 	d.GlobalState = DStateStart

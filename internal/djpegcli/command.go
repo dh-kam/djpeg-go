@@ -3,11 +3,15 @@ package djpegcli
 
 import (
 	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/pprof"
 	"strconv"
 	"strings"
@@ -98,6 +102,8 @@ func (f *formatFlagValue) Type() string { return "bool" }
 // error), the temp file is removed and any pre-existing OutFile stays intact.
 type lazyOutFile struct {
 	path         string
+	inputFile    *os.File
+	mapFile      string
 	file         *os.File
 	tmpPath      string
 	existingPerm os.FileMode
@@ -113,22 +119,74 @@ func (l *lazyOutFile) Write(p []byte) (int, error) {
 	return l.file.Write(p)
 }
 
-func (l *lazyOutFile) open() error {
-	if st, err := os.Stat(l.path); err == nil {
-		if !st.Mode().IsRegular() {
-			// Special file such as /dev/null, FIFO, or character device: open directly.
-			f, err := os.OpenFile(l.path, os.O_WRONLY, 0)
-			if err != nil {
-				return fmt.Errorf("can't open %s: %w", l.path, err)
-			}
-			l.file = f
-			return nil
+// createTempFile creates a unique temporary file in dir with the given mode.
+// For brand-new outputs perm is 0666 so the kernel applies the process umask
+// atomically; when replacing an existing file perm is 0600 so private files
+// are never staged world-readable before Commit applies f.Chmod.
+func createTempFile(dir string, perm os.FileMode) (*os.File, error) {
+	var rnd [8]byte
+	for attempt := 0; attempt < 64; attempt++ {
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return nil, err
 		}
-		l.existingPerm = st.Mode().Perm()
-		l.hasExisting = true
+		name := filepath.Join(dir, ".djpeg-tmp-"+hex.EncodeToString(rnd[:]))
+		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("could not allocate temporary file in %s", dir)
+}
+
+func (l *lazyOutFile) openSpecialDirect() error {
+	f, err := os.OpenFile(l.path, os.O_WRONLY, 0)
+	if err != nil {
+		return fmt.Errorf("can't open %s: %w", l.path, err)
+	}
+	fst, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return fmt.Errorf("can't stat %s: %w", l.path, err)
+	}
+	if fst.Mode().IsRegular() {
+		_ = f.Close()
+		return fmt.Errorf("%w: output path %s changed to a regular file during open", djpeg.ErrInvalidOption, l.path)
+	}
+	if l.inputFile != nil {
+		if inInfo, err := l.inputFile.Stat(); err == nil && os.SameFile(inInfo, fst) {
+			_ = f.Close()
+			return fmt.Errorf("%w: output file %s matches input file", djpeg.ErrInvalidOption, l.path)
+		}
+	}
+	l.file = f
+	return nil
+}
+
+func (l *lazyOutFile) open() error {
+	if lstat, err := os.Lstat(l.path); err == nil {
+		if lstat.Mode()&os.ModeSymlink != 0 {
+			// Follow symlink only for special devices like /dev/null; for regular
+			// targets or broken links, stage a fresh file without copying target mode.
+			if st, serr := os.Stat(l.path); serr == nil && !st.Mode().IsRegular() {
+				return l.openSpecialDirect()
+			}
+		} else if !lstat.Mode().IsRegular() {
+			// Special file such as /dev/null, FIFO, or character device: open directly.
+			return l.openSpecialDirect()
+		} else {
+			l.existingPerm = lstat.Mode().Perm()
+			l.hasExisting = true
+		}
 	}
 	dir := filepath.Dir(l.path)
-	tmp, err := os.CreateTemp(dir, ".djpeg-tmp-*")
+	initialPerm := os.FileMode(0o666)
+	if l.hasExisting {
+		initialPerm = 0o600
+	}
+	tmp, err := createTempFile(dir, initialPerm)
 	if err != nil {
 		return fmt.Errorf("can't open %s: %w", l.path, err)
 	}
@@ -143,6 +201,14 @@ func (l *lazyOutFile) Commit() error {
 	}
 	f := l.file
 	l.file = nil
+	if l.tmpPath != "" && l.hasExisting {
+		if err := f.Chmod(l.existingPerm); err != nil {
+			_ = f.Close()
+			_ = os.Remove(l.tmpPath)
+			l.tmpPath = ""
+			return err
+		}
+	}
 	if err := f.Close(); err != nil {
 		if l.tmpPath != "" {
 			_ = os.Remove(l.tmpPath)
@@ -153,11 +219,15 @@ func (l *lazyOutFile) Commit() error {
 	if l.tmpPath != "" {
 		tmp := l.tmpPath
 		l.tmpPath = ""
-		perm := os.FileMode(0o644)
-		if l.hasExisting {
-			perm = l.existingPerm
+		// Re-check against input/map files right before rename to close TOCTOU windows.
+		if fileMatchesPath(l.inputFile, l.path) {
+			_ = os.Remove(tmp)
+			return fmt.Errorf("%w: output file %s matches input file", djpeg.ErrInvalidOption, l.path)
 		}
-		_ = os.Chmod(tmp, perm)
+		if l.mapFile != "" && sameTargetPath(l.mapFile, l.path) {
+			_ = os.Remove(tmp)
+			return fmt.Errorf("%w: output file %s must not be the same as map file %s", djpeg.ErrInvalidOption, l.path, l.mapFile)
+		}
 		if err := os.Rename(tmp, l.path); err != nil {
 			_ = os.Remove(tmp)
 			return err
@@ -177,6 +247,34 @@ func (l *lazyOutFile) Abort() {
 	}
 }
 
+// canonicalPathForCompare resolves symlinks up to the deepest existing
+// ancestor so two non-existent paths through symlinked directories compare equal.
+func canonicalPathForCompare(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved
+		}
+	}
+}
+
 func sameTargetPath(a, b string) bool {
 	if a == "" || b == "" {
 		return false
@@ -186,12 +284,11 @@ func sameTargetPath(a, b string) bool {
 			return os.SameFile(aInfo, bInfo)
 		}
 	}
-	absA, errA := filepath.Abs(a)
-	absB, errB := filepath.Abs(b)
-	if errA == nil && errB == nil && absA == absB {
-		return true
+	ca, cb := canonicalPathForCompare(a), canonicalPathForCompare(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
 	}
-	return filepath.Clean(a) == filepath.Clean(b)
+	return ca == cb
 }
 
 func fileMatchesPath(f *os.File, target string) bool {
@@ -278,7 +375,7 @@ func NewRootCommand() *cobra.Command {
 				}
 			}
 
-			// Refuse to overwrite the input file (including redirected stdin) in place.
+			// Refuse to overwrite the input file (including redirected stdin) or --map file in place.
 			if fileMatchesPath(statFile, opts.OutFile) {
 				inName := opts.InputFile
 				if inName == "" {
@@ -286,12 +383,18 @@ func NewRootCommand() *cobra.Command {
 				}
 				return fmt.Errorf("%w: output file %s must not be the same as input file %s", djpeg.ErrInvalidOption, opts.OutFile, inName)
 			}
+			if opts.MapFile != "" && sameTargetPath(opts.MapFile, opts.OutFile) {
+				return fmt.Errorf("%w: output file %s must not be the same as map file %s", djpeg.ErrInvalidOption, opts.OutFile, opts.MapFile)
+			}
 			if opts.CPUProfile != "" {
 				if fileMatchesPath(statFile, opts.CPUProfile) {
 					return fmt.Errorf("%w: cpuprofile %s must not be the same as input file", djpeg.ErrInvalidOption, opts.CPUProfile)
 				}
 				if sameTargetPath(opts.OutFile, opts.CPUProfile) {
 					return fmt.Errorf("%w: cpuprofile %s must not be the same as output file %s", djpeg.ErrInvalidOption, opts.CPUProfile, opts.OutFile)
+				}
+				if opts.MapFile != "" && sameTargetPath(opts.MapFile, opts.CPUProfile) {
+					return fmt.Errorf("%w: cpuprofile %s must not be the same as map file %s", djpeg.ErrInvalidOption, opts.CPUProfile, opts.MapFile)
 				}
 			}
 
@@ -306,7 +409,11 @@ func NewRootCommand() *cobra.Command {
 			var outWriter io.Writer
 			var lazyOut *lazyOutFile
 			if opts.OutFile != "" {
-				lazyOut = &lazyOutFile{path: opts.OutFile}
+				lazyOut = &lazyOutFile{
+					path:      opts.OutFile,
+					inputFile: statFile,
+					mapFile:   opts.MapFile,
+				}
 				outWriter = lazyOut
 			} else {
 				outWriter = cmd.OutOrStdout()
@@ -383,9 +490,9 @@ func startCPUProfile(path string) (func(), error) {
 	if path == "" {
 		return func() {}, nil
 	}
-	f, err := os.Create(path)
+	f, err := openCPUProfileFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("creating CPU profile %s: %w", path, err)
+		return nil, err
 	}
 	if err := pprof.StartCPUProfile(f); err != nil {
 		_ = f.Close()
@@ -423,8 +530,11 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 			return fmt.Errorf("can't open color map file %s: %w", opts.MapFile, err)
 		}
 		defer f.Close()
-		colormap, err = output.ReadColorMap(f)
+		colormap, err = output.ReadColorMapWithLimit(f, maxMemBytes)
 		if err != nil {
+			if maxMemBytes > 0 && strings.Contains(err.Error(), "memory limit") {
+				return fmt.Errorf("%w: %v", djpeg.ErrMemoryLimit, err)
+			}
 			return fmt.Errorf("reading color map: %w", err)
 		}
 	}
@@ -437,6 +547,7 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 
 	// Create decoder and read the JPEG header
 	dec := djpeg.NewDecoder(input, decodeOptions...)
+	defer dec.Abort()
 
 	header, err := dec.ReadHeader()
 	if err != nil {
@@ -520,16 +631,18 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 	if err := checkFormatDimensions(format, outputWidth, outputHeight); err != nil {
 		return err
 	}
-	if int64(outputWidth) > math.MaxInt64/int64(outputComponents) {
+	maxInt := int64(int(^uint(0) >> 1))
+	if int64(outputWidth) > maxInt/int64(outputComponents) {
 		return fmt.Errorf("%w: output row stride overflow", djpeg.ErrMemoryLimit)
 	}
 	rowStride := outputWidth * outputComponents
 
 	if info.QuantizeColors {
 		if maxMemBytes > 0 {
+			liveDec := dec.MemoryUsed()
 			est, ok := estimateQuantizedCLIMemory(outputWidth, outputHeight, outputComponents, format, quantizeOptions)
-			if !ok || est > maxMemBytes {
-				return fmt.Errorf("%w: quantized output needs ~%d bytes, limit is %d", djpeg.ErrMemoryLimit, est, maxMemBytes)
+			if !ok || liveDec > maxMemBytes || est > maxMemBytes-liveDec {
+				return fmt.Errorf("%w: quantized output needs ~%d bytes (decoder live %d), limit is %d", djpeg.ErrMemoryLimit, est, liveDec, maxMemBytes)
 			}
 		}
 		rows, err := readDecodedRows(dec, outputHeight, rowStride)
@@ -561,11 +674,13 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 		return nil
 	}
 
-	// For buffered output writers (BMP, OS/2, GIF, RLE), enforce maxmemory before allocating full frame.
+	// For buffered output writers (BMP, OS/2, GIF, RLE), enforce maxmemory including
+	// live decoder buffers before allocating the full output frame.
 	if maxMemBytes > 0 && formatBuffersFullFrame(format) {
+		liveDec := dec.MemoryUsed()
 		est, ok := estimateBufferedWriterMemory(outputWidth, outputHeight, colorSpace, format, false)
-		if !ok || est > maxMemBytes {
-			return fmt.Errorf("%w: %s output buffer needs ~%d bytes, limit is %d", djpeg.ErrMemoryLimit, format, est, maxMemBytes)
+		if !ok || liveDec > maxMemBytes || est > maxMemBytes-liveDec {
+			return fmt.Errorf("%w: %s output buffer needs ~%d bytes (decoder live %d), limit is %d", djpeg.ErrMemoryLimit, format, est, liveDec, maxMemBytes)
 		}
 	}
 
@@ -577,6 +692,7 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 	// Read and write scanlines
 	scanline := make([]byte, rowStride)
 	scanlineRows := [][]byte{scanline}
+	rowsWritten := 0
 	for y := 0; y < outputHeight; y++ {
 		n, err := dec.ReadScanlines(scanlineRows)
 		if err != nil {
@@ -588,6 +704,10 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 		if err := w.WriteScanline(scanline); err != nil {
 			return fmt.Errorf("writing scanline %d: %w", y, err)
 		}
+		rowsWritten++
+	}
+	if rowsWritten != outputHeight {
+		return fmt.Errorf("%w: decoded %d scanlines, want %d", djpeg.ErrInvalidJPEG, rowsWritten, outputHeight)
 	}
 
 	// Finish
@@ -680,6 +800,9 @@ func estimateQuantizedCLIMemory(width, height, components int, format output.For
 	if dither == output.DitherDefault {
 		dither = output.DitherFS
 	}
+	if ch == 3 && dither == output.DitherOrdered && (qopts.Colormap != nil || !qopts.OnePass) {
+		dither = output.DitherFS
+	}
 	if dither == output.DitherFS {
 		if w64+2 > math.MaxInt64/(ch*16) {
 			return 0, false
@@ -687,11 +810,28 @@ func estimateQuantizedCLIMemory(width, height, components int, format output.For
 		extra += 2 * (w64 + 2) * ch * 8
 	}
 	if qopts.Colormap == nil && !qopts.OnePass && ch >= 3 {
-		pixels := w64 * h64
-		if w64 > math.MaxInt64/h64 || pixels > 32768 {
-			pixels = 32768
+		// 5-6-5 histogram uses up to 65,536 bins (~128 B/bin across map + *rgbBin + points).
+		bins := w64 * h64
+		if w64 > math.MaxInt64/h64 || bins > 65536 {
+			bins = 65536
 		}
-		extra += pixels * 64
+		histBytes := bins * 128
+		if histBytes > math.MaxInt64-extra {
+			return 0, false
+		}
+		extra += histBytes
+	}
+	if dither == output.DitherNone && ch == 3 {
+		// quantizeNearest allocates a map[uint32]byte cache up to 65,536 entries.
+		entries := w64 * h64
+		if w64 > math.MaxInt64/h64 || entries > 65536 {
+			entries = 65536
+		}
+		cacheBytes := entries * 48
+		if cacheBytes > math.MaxInt64-extra {
+			return 0, false
+		}
+		extra += cacheBytes
 	}
 	phase1 := rowsBytes + indexBytes
 	if extra > math.MaxInt64-phase1 {

@@ -115,6 +115,61 @@ func (rd *Renderer) RowWindow(planes [][][]byte, planeHeights []int, rowGroup in
 	rd.convert(rd, outputRow)
 }
 
+// ScratchBytes returns the upper bound on heap bytes the renderer may lazily
+// allocate for intermediate []int row scratch buffers.
+func (rd *Renderer) ScratchBytes() int64 {
+	if rd == nil || rd.cfg.OutputWidth <= 0 {
+		return 0
+	}
+	w := int64(rd.cfg.OutputWidth)
+	// Use 64-bit int width (8 bytes) for deterministic, conservative accounting
+	// across architectures (matching decoder's 24-byte slice-header accounting).
+	const intBytes = 8
+	cfg := &rd.cfg
+	rgbPassthrough := (cfg.JPEGColorSpace == domain.CSRGB && cfg.OutColorSpace == domain.CSRGB ||
+		cfg.JPEGColorSpace == domain.CSBGRGB && cfg.OutColorSpace == domain.CSBGRGB) && cfg.NumComponents >= 3
+	yccPassthrough := (cfg.JPEGColorSpace == domain.CSYCbCr && cfg.OutColorSpace == domain.CSYCbCr ||
+		cfg.JPEGColorSpace == domain.CSBGYCC && cfg.OutColorSpace == domain.CSBGYCC) && cfg.NumComponents >= 3
+
+	var ints int64
+	switch {
+	case cfg.NumComponents == 4:
+		ints = 4 * w
+		if cfg.FancyUpsampling {
+			ints += w + 2
+		}
+	case cfg.OutputComponents == 1 && (cfg.JPEGColorSpace == domain.CSRGB || cfg.JPEGColorSpace == domain.CSBGRGB) && cfg.NumComponents >= 3:
+		ints = 3 * w
+		if cfg.FancyUpsampling {
+			ints += w + 2
+		}
+	case cfg.OutputComponents == 1:
+		if !comp0FullScale(cfg) {
+			ints = w
+			if cfg.FancyUpsampling {
+				ints += w + 2
+			}
+		}
+	case rgbPassthrough || yccPassthrough:
+		ints = 3 * w
+		if cfg.FancyUpsampling {
+			ints += w + 2
+		}
+	case cfg.NumComponents == 1 && cfg.OutputComponents == 3:
+		ints = 0
+	case cfg.NumComponents >= 3 && yccSymmetricFastPath(cfg):
+		if cfg.FancyUpsampling && fancyChroma(cfg) != fancyNone {
+			ints = 2 * (w + 2)
+		}
+	case cfg.NumComponents >= 3:
+		ints = 3 * w
+		if cfg.FancyUpsampling {
+			ints += w + 2
+		}
+	}
+	return ints * intBytes
+}
+
 func (rd *Renderer) hasYCCTables() bool {
 	return rd.tables != nil &&
 		len(rd.tables.CrR) >= 256 && len(rd.tables.CbB) >= 256 &&

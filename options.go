@@ -804,9 +804,13 @@ func (m BlockSmoothingMode) value() (enabled bool, explicit bool, err error) {
 }
 
 func (o Options) effectiveChromaIDCTScaling() (bool, error) {
+	compatScaling, err := o.Compatibility.chromaIDCTScaling()
+	if err != nil {
+		return false, err
+	}
 	switch o.ChromaIDCTScaling {
 	case ChromaIDCTScalingDefault:
-		return o.Compatibility.chromaIDCTScaling()
+		return compatScaling, nil
 	case ChromaIDCTScalingEnabled:
 		return true, nil
 	case ChromaIDCTScalingDisabled:

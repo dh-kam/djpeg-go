@@ -41,8 +41,12 @@ func NewArithDecoder() *ArithDecoder {
 func (d *ArithDecoder) InitPass(progressiveMode bool, compsInScan int,
 	compInfos []ArithComponent, limSe int,
 	Ss, Se, Ah, Al int) {
+	if d == nil {
+		return
+	}
 
 	entropy := &d.State
+	entropy.FixedBin[0] = 113
 
 	// Allocate and initialize statistics areas for each component
 	for ci := 0; ci < compsInScan && ci < len(compInfos) && ci < domain.MaxCompsInScan; ci++ {
@@ -82,13 +86,21 @@ func (d *ArithDecoder) InitPass(progressiveMode bool, compsInScan int,
 // Returns 0 or 1 (binary decision).
 // Ported from arith_decode in jdarith.c.
 func (d *ArithDecoder) arithDecode(st []byte, src func() byte, unreadMarker *byte) int {
-	if len(st) == 0 {
+	if d == nil || len(st) == 0 || src == nil || unreadMarker == nil {
 		return 0
 	}
 	e := &d.State
+	if e.Ct == -1 {
+		return 0
+	}
 
 	// Renormalization & data input per section D.2.6
 	for e.A < 0x8000 {
+		if e.A <= 0 && e.Ct >= 0 {
+			// Invalid uninitialized or corrupted state: prevent infinite renormalization spin.
+			e.Ct = -1
+			return 0
+		}
 		e.Ct--
 		if e.Ct < 0 {
 			// Need to fetch next data byte
@@ -128,6 +140,10 @@ func (d *ArithDecoder) arithDecode(st []byte, src func() byte, unreadMarker *byt
 					// Got 2 initial bytes -> re-init A and exit loop
 					e.A = 0x8000
 				}
+			} else if e.A <= 0 {
+				// Ct stepped from negative non-multiple-of-8 to >= 0 without hitting 0.
+				e.Ct = -1
+				return 0
 			}
 		}
 		e.A <<= 1
@@ -189,6 +205,9 @@ func (d *ArithDecoder) DecodeMCUSequential(
 	src func() byte,
 	unreadMarker *byte,
 ) bool {
+	if d == nil || src == nil || unreadMarker == nil {
+		return false
+	}
 	entropy := &d.State
 
 	if entropy.Ct == -1 {
@@ -211,11 +230,12 @@ func (d *ArithDecoder) DecodeMCUSequential(
 
 		// DC coefficient decoding
 		tbl := compptr.DCTblNo
-		if tbl < 0 || tbl >= domain.NumArithTbls || len(entropy.DCStats[tbl]) < DCStatBins {
+		dcCtx := entropy.DCContext[ci]
+		if tbl < 0 || tbl >= domain.NumArithTbls || len(entropy.DCStats[tbl]) < DCStatBins || dcCtx < 0 || dcCtx > DCStatBins-17 {
 			entropy.Ct = -1
 			return true
 		}
-		st := entropy.DCStats[tbl][entropy.DCContext[ci]:]
+		st := entropy.DCStats[tbl][dcCtx:]
 
 		if d.arithDecode(st, src, unreadMarker) == 0 {
 			entropy.DCContext[ci] = 0
@@ -374,6 +394,9 @@ func (d *ArithDecoder) decodeMCUDCFirst(
 	src func() byte,
 	unreadMarker *byte,
 ) bool {
+	if d == nil || src == nil || unreadMarker == nil {
+		return false
+	}
 	entropy := &d.State
 	if entropy.Ct == -1 {
 		return true
@@ -392,11 +415,12 @@ func (d *ArithDecoder) decodeMCUDCFirst(
 		}
 		compptr := compInfos[ci]
 		tbl := compptr.DCTblNo
-		if tbl < 0 || tbl >= domain.NumArithTbls || len(entropy.DCStats[tbl]) < DCStatBins {
+		dcCtx := entropy.DCContext[ci]
+		if tbl < 0 || tbl >= domain.NumArithTbls || len(entropy.DCStats[tbl]) < DCStatBins || dcCtx < 0 || dcCtx > DCStatBins-17 {
 			entropy.Ct = -1
 			return true
 		}
-		st := entropy.DCStats[tbl][entropy.DCContext[ci]:]
+		st := entropy.DCStats[tbl][dcCtx:]
 
 		if d.arithDecode(st, src, unreadMarker) == 0 {
 			entropy.DCContext[ci] = 0
@@ -458,6 +482,9 @@ func (d *ArithDecoder) decodeMCUACFirst(
 	src func() byte,
 	unreadMarker *byte,
 ) bool {
+	if d == nil || src == nil || unreadMarker == nil {
+		return false
+	}
 	entropy := &d.State
 	if entropy.Ct == -1 {
 		return true
@@ -544,6 +571,12 @@ func (d *ArithDecoder) decodeMCUDCRefine(
 	src func() byte,
 	unreadMarker *byte,
 ) bool {
+	if d == nil || src == nil || unreadMarker == nil {
+		return false
+	}
+	if d.State.Ct == -1 {
+		return true
+	}
 	if Al < 0 || Al > 13 || blocksInMCU < 0 || blocksInMCU > len(blocks) {
 		d.State.Ct = -1
 		return true
@@ -565,6 +598,9 @@ func (d *ArithDecoder) decodeMCUACRefine(
 	src func() byte,
 	unreadMarker *byte,
 ) bool {
+	if d == nil || src == nil || unreadMarker == nil {
+		return false
+	}
 	entropy := &d.State
 	if entropy.Ct == -1 {
 		return true
@@ -640,6 +676,9 @@ func (d *ArithDecoder) decodeMCUACRefine(
 // ResetStats resets all statistics areas after a restart marker.
 func (d *ArithDecoder) ResetStats(compsInScan int, compInfos []ArithComponent,
 	progressiveMode bool, Ss, Ah, limSe int) {
+	if d == nil {
+		return
+	}
 	entropy := &d.State
 	for ci := 0; ci < compsInScan && ci < len(compInfos) && ci < domain.MaxCompsInScan; ci++ {
 		compptr := compInfos[ci]

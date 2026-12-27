@@ -217,10 +217,11 @@ type Decompressor struct {
 	MarkerList *SavedMarker
 	markerTail *SavedMarker
 
-	// Optional memory cap for saved markers (0 uses MaxSavedMarkerBytes).
+	// Optional memory cap for saved markers (0 uses MaxSavedMarkerBytes; <0 denies all).
 	MaxMarkerBytes int64
 	savedMarkers   int
 	savedBytes     int64
+	processedBytes int64
 
 	// Computed during startup
 	MaxHSampFactor    int

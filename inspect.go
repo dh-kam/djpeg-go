@@ -10,15 +10,14 @@ func (d *Decoder) Markers() []Marker {
 	if d == nil || d.dec == nil {
 		return nil
 	}
+	// SavedMarkers already returns fresh defensive copies of each marker slice.
 	internal := d.dec.SavedMarkers()
 	out := make([]Marker, len(internal))
 	for i, m := range internal {
-		data := make([]byte, len(m.Data))
-		copy(data, m.Data)
 		out[i] = Marker{
 			Code:           m.Code,
 			OriginalLength: m.OriginalLength,
-			Data:           data,
+			Data:           m.Data,
 		}
 	}
 	return out

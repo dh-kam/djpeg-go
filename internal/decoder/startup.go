@@ -75,7 +75,9 @@ func (dec *Decoder) StartDecompress() error {
 	if info.Progressive || info.HasMultipleScans {
 		return dec.startMultiScanDecompress()
 	}
-	dec.mem.reset()
+	if err := dec.resetBudgetForDecode(); err != nil {
+		return err
+	}
 	dec.applyInputColorSpaceOverride()
 	dec.applyOutputColorSpaceOverride()
 	dec.applyColorTransformOverride()
@@ -97,17 +99,16 @@ func (dec *Decoder) StartDecompress() error {
 	dec.blocks = make([]domain.Block, dec.scan.BlocksInMCU)
 
 	if err := dec.readScanData(); err != nil {
-		dec.releaseDecodeBuffers()
+		dec.failDecompress()
 		return err
 	}
 	dec.mcu.Start(dec.scanData)
 	if err := dec.p.StartDecompress(); err != nil {
-		dec.releaseDecodeBuffers()
+		dec.failDecompress()
 		return err
 	}
 	if err := dec.setupColorPipeline(); err != nil {
-		dec.p.SetState(parserStateStart)
-		dec.releaseDecodeBuffers()
+		dec.failDecompress()
 		return err
 	}
 	dec.scan = dec.p.ScanLayout()
@@ -117,7 +118,9 @@ func (dec *Decoder) StartDecompress() error {
 }
 
 func (dec *Decoder) startMultiScanDecompress() error {
-	dec.mem.reset()
+	if err := dec.resetBudgetForDecode(); err != nil {
+		return err
+	}
 	dec.applyInputColorSpaceOverride()
 	dec.applyOutputColorSpaceOverride()
 	dec.applyColorTransformOverride()
@@ -130,40 +133,39 @@ func (dec *Decoder) startMultiScanDecompress() error {
 		return fmt.Errorf("%w: multi-scan output with %d components", ErrUnsupportedJPEG, dec.p.FrameInfo().NumComponents)
 	}
 
-	coefficients, err := dec.readMultiScanCoefficients()
+	coefficients, coeffBytes, err := dec.readMultiScanCoefficients()
 	if err != nil {
-		dec.releaseDecodeBuffers()
+		dec.failDecompress()
 		return err
 	}
 	dec.p.CalcOutputDimensions()
 	if err := dec.p.PrepareFullImageScanGeometry(); err != nil {
-		dec.p.SetState(parserStateStart)
-		dec.releaseDecodeBuffers()
+		dec.failDecompress()
 		return err
 	}
 	dec.scan = dec.p.ScanLayout()
 	if err := dec.buildQuantTables(); err != nil {
-		dec.p.SetState(parserStateStart)
-		dec.releaseDecodeBuffers()
+		dec.failDecompress()
 		return err
 	}
 	dec.buildIDCTTables()
 
 	if err := dec.p.StartDecompress(); err != nil {
-		dec.releaseDecodeBuffers()
+		dec.failDecompress()
 		return err
 	}
 	if err := dec.setupColorPipeline(); err != nil {
-		dec.p.SetState(parserStateStart)
-		dec.releaseDecodeBuffers()
+		dec.failDecompress()
 		return err
 	}
 	dec.scan = dec.p.ScanLayout()
 	if err := dec.renderCoefficientComponents(coefficients); err != nil {
-		dec.p.SetState(parserStateStart)
-		dec.releaseDecodeBuffers()
+		dec.failDecompress()
 		return err
 	}
+	// Release transient coefficient arrays now that component planes are populated.
+	coefficients = nil
+	dec.mem.release(coeffBytes)
 	info := dec.p.FrameInfo()
 	dec.totalIMCURows = info.TotalIMCURows
 	dec.currentIMCURow = 0
@@ -225,6 +227,13 @@ func (dec *Decoder) setupColorPipeline() error {
 		disableChromaIDCTScaling: dec.DisableChromaIDCTScaling,
 	})
 	dec.windowRenderer, _ = dec.renderer.(windowedRowRenderer)
+	if se, ok := dec.renderer.(scratchEstimator); ok {
+		if scratchBytes := se.ScratchBytes(); scratchBytes > 0 {
+			if err := dec.reserveMemory(scratchBytes, "renderer scratch"); err != nil {
+				return err
+			}
+		}
+	}
 
 	scan := dec.p.ScanLayout()
 	comps := dec.p.Components()

@@ -17,15 +17,18 @@ period="$(date -u +%Y%m)"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --semver)
-      semver="${2:-}"
+      [ "$#" -ge 2 ] || { echo "--semver requires a value" >&2; usage; exit 2; }
+      semver="$2"
       shift 2
       ;;
     --upstream-version)
-      upstream_version="${2:-}"
+      [ "$#" -ge 2 ] || { echo "--upstream-version requires a value" >&2; usage; exit 2; }
+      upstream_version="$2"
       shift 2
       ;;
     --period)
-      period="${2:-}"
+      [ "$#" -ge 2 ] || { echo "--period requires a value" >&2; usage; exit 2; }
+      period="$2"
       shift 2
       ;;
     -h|--help)
@@ -48,8 +51,8 @@ if ! [[ "$period" =~ ^[0-9]{6}$ ]]; then
   echo "--period must be YYYYMM, got: $period" >&2
   exit 2
 fi
-if ! [[ "$upstream_version" =~ ^[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$ ]]; then
-  echo "--upstream-version must be valid SemVer prerelease identifiers ([0-9A-Za-z-] separated by single dots)" >&2
+if ! [[ "$upstream_version" =~ ^[0-9A-Za-z][0-9A-Za-z-]*(\.[0-9A-Za-z][0-9A-Za-z-]*)*$ ]]; then
+  echo "--upstream-version must start with [0-9A-Za-z] and contain only valid SemVer prerelease identifiers" >&2
   exit 2
 fi
 

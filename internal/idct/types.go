@@ -59,9 +59,9 @@ func init() {
 	globalRangeLimitTable = &t
 }
 
-// NewRangeLimitTable creates and initializes the range-limit table.
-// This matches IJG's IDCT_range_limit pointer layout exactly.
-// Returns a pointer to a shared singleton; do not modify the returned table.
+// NewRangeLimitTable creates and initializes an isolated copy of the
+// range-limit table matching IJG's IDCT_range_limit pointer layout.
 func NewRangeLimitTable() *RangeLimitTable {
-	return globalRangeLimitTable
+	t := *globalRangeLimitTable
+	return &t
 }

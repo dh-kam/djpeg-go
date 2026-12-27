@@ -102,10 +102,16 @@ func (g *gifWriter) Start(w io.Writer, info *ImageInfo) error {
 		}
 	}
 
-	// Allocate row buffer
+	// Allocate one flat pixel buffer sliced into row views to avoid per-row
+	// heap overhead and guard against 32-bit int overflow on large frames.
+	maxInt := int64(int(^uint(0) >> 1))
+	if int64(info.Width) > maxInt || int64(info.Height) > maxInt/int64(info.Width) {
+		return fmt.Errorf("gif: image %dx%d exceeds memory buffer limit", info.Width, info.Height)
+	}
+	flat := make([]byte, info.Height*info.Width)
 	rows := make([][]byte, info.Height)
 	for i := range rows {
-		rows[i] = make([]byte, info.Width)
+		rows[i] = flat[i*info.Width : (i+1)*info.Width]
 	}
 	if !g.uncompressed {
 		g.hashCode = make([]codeInt, hashSize)

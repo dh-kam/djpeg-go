@@ -154,6 +154,7 @@ type frameParser interface {
 	SaveMarkers(markerCode int, lengthLimit uint) error
 	SetMarkerProcessor(markerCode int, processor func(SavedMarker) error) error
 	SavedMarkers() []SavedMarker
+	SavedBytes() int64
 
 	JFIFInfo() (saw bool, major, minor, densityUnit uint8, xDensity, yDensity uint16)
 	AdobeInfo() (saw bool, transform uint8)
@@ -190,6 +191,13 @@ type rowRenderer interface {
 // support circular ring-buffered planes for iMCU-row streaming.
 type windowedRowRenderer interface {
 	RowWindow(planes [][][]byte, planeHeights []int, rowGroup int, out []byte)
+}
+
+// scratchEstimator is optionally implemented by rowRenderer adapters that
+// allocate internal row scratch buffers so setupColorPipeline can charge them
+// against the memory budget up front.
+type scratchEstimator interface {
+	ScratchBytes() int64
 }
 
 // rendererOptions are the session parameters the renderer depends on.

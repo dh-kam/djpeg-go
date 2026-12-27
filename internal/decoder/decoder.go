@@ -26,7 +26,11 @@ import (
 	"github.com/dh-kam/djpeg-go/internal/domain"
 )
 
-// Decoder holds all state for JPEG decoding.
+// Decoder holds all state for a single JPEG decompression session.
+//
+// A Decoder instance is owned by a single goroutine and is not safe for
+// concurrent use (including asynchronous Abort or SetContext calls while
+// another goroutine is decoding).
 type Decoder struct {
 	p   frameParser
 	ctx context.Context
@@ -35,6 +39,8 @@ type Decoder struct {
 	scanData         []byte
 	scanDataPoolPtr  *[]byte
 	scanDataReserved int64
+	rawRowReserved   int64
+	memSavedCharged  int64
 
 	mcu    mcuDecoder // entropy decoder of the current scan
 	stages stageFactory
@@ -131,6 +137,61 @@ func checkedBufferLen(rows, rowWidth int) (int, error) {
 
 func (dec *Decoder) reserveMemory(bytes int64, purpose string) error {
 	return dec.mem.reserve(bytes, purpose)
+}
+
+func (dec *Decoder) resetBudgetForDecode() error {
+	dec.mem.reset()
+	dec.memSavedCharged = 0
+	return dec.syncSavedMarkerBudget()
+}
+
+func (dec *Decoder) syncSavedMarkerBudget() error {
+	saved := dec.p.SavedBytes()
+	if delta := saved - dec.memSavedCharged; delta > 0 {
+		if err := dec.mem.reserve(delta, "saved markers"); err != nil {
+			return err
+		}
+		dec.memSavedCharged = saved
+	} else if delta < 0 {
+		dec.mem.release(-delta)
+		dec.memSavedCharged = saved
+	}
+	return nil
+}
+
+func (dec *Decoder) tightenMarkerBudget() {
+	if dec.mem.limit <= 0 {
+		return
+	}
+	avail := dec.mem.limit - dec.mem.used
+	if avail < 0 {
+		avail = 0
+	}
+	capBytes := dec.p.SavedBytes() + avail
+	if capBytes <= 0 {
+		dec.p.SetMaxMarkerBytes(-1)
+	} else {
+		dec.p.SetMaxMarkerBytes(capBytes)
+	}
+}
+
+func (dec *Decoder) restoreMarkerBudget() {
+	dec.p.SetMaxMarkerBytes(dec.mem.limit)
+}
+
+func (dec *Decoder) failDecompress() {
+	dec.p.Reset()
+	dec.releaseDecodeBuffers()
+	dec.clearHeaderDefaults()
+}
+
+func (dec *Decoder) isActiveOutput() bool {
+	switch dec.p.State() {
+	case parserStatePreScan, parserStateScanning, parserStateRawOK, parserStateStopping:
+		return true
+	default:
+		return false
+	}
 }
 
 func (dec *Decoder) checkContext() error {

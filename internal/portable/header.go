@@ -4,6 +4,8 @@
 package portable
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -40,6 +42,14 @@ type Info struct {
 	maxH, maxV       int
 	haveFrameHeader  bool
 	frameMarkerValue byte
+
+	// Go stdlib image/jpeg tracking (includes short JFIF, non-JFIF APP0 reset,
+	// and post-SOS APP0/APP14 markers that image/jpeg parses before evaluating
+	// isRGB/applyBlack).
+	stdlibSawJFIF        bool
+	stdlibSawAdobe       bool
+	stdlibAdobeTransform uint8
+	hasDuplicateCompID   bool
 }
 
 type jpegComponent struct {
@@ -47,8 +57,31 @@ type jpegComponent struct {
 	h, v int
 }
 
+// ComponentSampling returns the horizontal and vertical sampling factors for
+// component idx, or (1, 1) if out of range.
+func (i *Info) ComponentSampling(idx int) (h, v int) {
+	if i == nil || idx < 0 || idx >= len(i.Components) {
+		return 1, 1
+	}
+	return i.Components[idx].h, i.Components[idx].v
+}
+
+// HasDuplicateComponentID reports whether SOF contained repeated component IDs.
+func (i *Info) HasDuplicateComponentID() bool {
+	return i != nil && i.hasDuplicateCompID
+}
+
+// InputColorSpace returns the libjpeg-inferred input color space.
+func (i *Info) InputColorSpace() djpeg.ColorSpace {
+	if i == nil {
+		return djpeg.ColorSpaceUnknown
+	}
+	return i.inputColorSpace()
+}
+
 // Scan walks the marker segments up to the first SOS (or EOI) and
-// extracts frame, JFIF and Adobe information.
+// extracts frame, JFIF and Adobe information, then scans any post-SOS markers
+// before EOI to detect markers that Go's image/jpeg would interpret differently.
 func Scan(data []byte) (*Info, error) {
 	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
 		return nil, fmt.Errorf("%w: missing SOI marker", djpeg.ErrInvalidJPEG)
@@ -79,23 +112,23 @@ func Scan(data []byte) (*Info, error) {
 				return nil, fmt.Errorf("%w: EOI before frame header", djpeg.ErrInvalidJPEG)
 			}
 			return nil, fmt.Errorf("%w: SOF without SOS before EOI", djpeg.ErrInvalidJPEG)
+		case m == 0xC8 || m == 0xDE || m == 0xDF:
+			// JPG, DHP, EXP are unsupported markers (reject before length parsing, matching marker).
+			return nil, fmt.Errorf("%w: unsupported marker 0xFF%02X", djpeg.ErrUnsupported, m)
 		case m < 0xC0:
 			return nil, fmt.Errorf("%w: reserved marker 0xFF%02X", djpeg.ErrInvalidJPEG, m)
 		}
-		if pos+2 > len(data) {
+		if len(data)-pos < 2 {
 			return nil, fmt.Errorf("%w: truncated marker 0xFF%02X", djpeg.ErrInvalidJPEG, m)
 		}
 		length := int(data[pos])<<8 | int(data[pos+1])
-		if length < 2 || pos+length > len(data) {
+		if length < 2 || length > len(data)-pos {
 			return nil, fmt.Errorf("%w: invalid length %d for marker 0xFF%02X", djpeg.ErrInvalidJPEG, length, m)
 		}
 		payload := data[pos+2 : pos+length]
 		pos += length
 
 		switch {
-		case m == 0xC8 || m == 0xDE || m == 0xDF:
-			// JPG, DHP, EXP are unsupported markers.
-			return nil, fmt.Errorf("%w: unsupported marker 0xFF%02X", djpeg.ErrUnsupported, m)
 		case isSOF(m):
 			if info.haveFrameHeader {
 				return nil, fmt.Errorf("%w: duplicate SOF marker", djpeg.ErrInvalidJPEG)
@@ -108,6 +141,9 @@ func Scan(data []byte) (*Info, error) {
 		case m == 0xEE:
 			info.parseAdobe(payload)
 		case m == 0xF8: // LSE / JPG8
+			if !info.haveFrameHeader {
+				return nil, fmt.Errorf("%w: LSE before frame header", djpeg.ErrInvalidJPEG)
+			}
 			if len(payload) >= 1 && payload[0] == 0x0D {
 				info.hasColorXform = true
 			}
@@ -123,8 +159,212 @@ func Scan(data []byte) (*Info, error) {
 				return nil, fmt.Errorf("%w: bad SOS length %d for %d components", djpeg.ErrInvalidJPEG, len(payload), ns)
 			}
 			if ns == 0 {
-				if info.baseline {
-					return nil, fmt.Errorf("%w: pseudo-SOS in baseline JPEG", djpeg.ErrInvalidJPEG)
+				if !info.progressive {
+					return nil, fmt.Errorf("%w: pseudo-SOS in non-progressive JPEG", djpeg.ErrInvalidJPEG)
+				}
+				info.hasPseudoSOS = true
+				continue
+			}
+			if ns > domain.MaxCompsInScan || ns > len(info.Components) {
+				return nil, fmt.Errorf("%w: bad SOS component count %d", djpeg.ErrInvalidJPEG, ns)
+			}
+			if ns < len(info.Components) {
+				info.hasMultipleScans = true
+			}
+			if err := info.scanPostSOS(data[pos:]); err != nil {
+				return nil, err
+			}
+			return info, nil
+		}
+	}
+}
+
+// scanPostSOS inspects inter-scan and post-scan markers up to EOI without
+// allocating, so stdlibSawJFIF / stdlibSawAdobe / hasColorXform / duplicate SOF
+// reflect what Go's image/jpeg will observe during full decoding.
+func (i *Info) scanPostSOS(rem []byte) error {
+	pos := 0
+	for pos < len(rem) {
+		idx := bytes.IndexByte(rem[pos:], 0xFF)
+		if idx < 0 {
+			return nil
+		}
+		pos += idx
+		for pos < len(rem) && rem[pos] == 0xFF {
+			pos++
+		}
+		if pos >= len(rem) {
+			return nil
+		}
+		m := rem[pos]
+		pos++
+		switch {
+		case m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD7):
+			continue
+		case m == 0xD9: // EOI
+			return nil
+		case m == 0xD8: // Duplicate SOI
+			return fmt.Errorf("%w: unexpected duplicate SOI marker", djpeg.ErrInvalidJPEG)
+		case m == 0xC8 || m == 0xDE || m == 0xDF:
+			return fmt.Errorf("%w: unsupported marker 0xFF%02X", djpeg.ErrUnsupported, m)
+		case m < 0xC0:
+			continue
+		}
+		if len(rem)-pos < 2 {
+			return nil
+		}
+		length := int(rem[pos])<<8 | int(rem[pos+1])
+		if length < 2 || length > len(rem)-pos {
+			return nil
+		}
+		payload := rem[pos+2 : pos+length]
+		pos += length
+		switch {
+		case isSOF(m):
+			return fmt.Errorf("%w: duplicate SOF marker after SOS", djpeg.ErrInvalidJPEG)
+		case m == 0xE0:
+			if len(payload) >= 5 {
+				i.stdlibSawJFIF = string(payload[:5]) == "JFIF\x00"
+			}
+		case m == 0xEE:
+			if len(payload) >= 12 && string(payload[:5]) == "Adobe" {
+				i.stdlibSawAdobe = true
+				i.stdlibAdobeTransform = payload[11]
+			}
+		case m == 0xF8:
+			if len(payload) >= 1 && payload[0] == 0x0D {
+				i.hasColorXform = true
+			}
+		}
+	}
+	return nil
+}
+
+// ScanReader streams marker segments from r up to the first non-pseudo SOS (or
+// EOI) without buffering the entropy-coded image body, capping total bytes read
+// to limit (when limit > 0) and checking ctx cooperatively.
+func ScanReader(ctx context.Context, r io.Reader, limit int64) (*Info, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if r == nil {
+		return nil, fmt.Errorf("%w: nil reader", djpeg.ErrInvalidJPEG)
+	}
+	var src io.Reader = r
+	if ctx != nil && ctx.Done() != nil {
+		src = ctxReader{ctx: ctx, r: r}
+	}
+	cr := &countingReader{r: src, limit: limit}
+	br := bufio.NewReaderSize(cr, 4096)
+
+	var hdr [2]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil {
+		return nil, mapScanReadErr(ctx, err, cr)
+	}
+	if hdr[0] != 0xFF || hdr[1] != 0xD8 {
+		return nil, fmt.Errorf("%w: missing SOI marker", djpeg.ErrInvalidJPEG)
+	}
+
+	info := &Info{}
+	var lenBuf [2]byte
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		var b byte
+		for {
+			var err error
+			b, err = br.ReadByte()
+			if err != nil {
+				return nil, mapScanReadErr(ctx, err, cr)
+			}
+			if b == 0xFF {
+				break
+			}
+		}
+		for b == 0xFF {
+			var err error
+			b, err = br.ReadByte()
+			if err != nil {
+				return nil, mapScanReadErr(ctx, err, cr)
+			}
+		}
+		m := b
+		switch {
+		case m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD7):
+			continue
+		case m == 0xD8:
+			return nil, fmt.Errorf("%w: unexpected duplicate SOI marker", djpeg.ErrInvalidJPEG)
+		case m == 0xD9:
+			if !info.haveFrameHeader {
+				return nil, fmt.Errorf("%w: EOI before frame header", djpeg.ErrInvalidJPEG)
+			}
+			return nil, fmt.Errorf("%w: SOF without SOS before EOI", djpeg.ErrInvalidJPEG)
+		case m == 0xC8 || m == 0xDE || m == 0xDF:
+			return nil, fmt.Errorf("%w: unsupported marker 0xFF%02X", djpeg.ErrUnsupported, m)
+		case m < 0xC0:
+			return nil, fmt.Errorf("%w: reserved marker 0xFF%02X", djpeg.ErrInvalidJPEG, m)
+		}
+		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
+			return nil, mapScanReadErr(ctx, err, cr)
+		}
+		length := int(lenBuf[0])<<8 | int(lenBuf[1])
+		if length < 2 {
+			return nil, fmt.Errorf("%w: invalid length %d for marker 0xFF%02X", djpeg.ErrInvalidJPEG, length, m)
+		}
+		payloadLen := length - 2
+		needPayload := isSOF(m) || m == 0xE0 || m == 0xEE || m == 0xF8 || m == 0xDA
+		if !needPayload {
+			if _, err := io.CopyN(io.Discard, br, int64(payloadLen)); err != nil {
+				return nil, mapScanReadErr(ctx, err, cr)
+			}
+			continue
+		}
+		if limit > 0 && int64(payloadLen) > limit {
+			return nil, fmt.Errorf("%w: header marker payload (%d bytes) exceeds memory limit %d",
+				djpeg.ErrMemoryLimit, payloadLen, limit)
+		}
+		payload := make([]byte, payloadLen)
+		if _, err := io.ReadFull(br, payload); err != nil {
+			return nil, mapScanReadErr(ctx, err, cr)
+		}
+		switch {
+		case isSOF(m):
+			if info.haveFrameHeader {
+				return nil, fmt.Errorf("%w: duplicate SOF marker", djpeg.ErrInvalidJPEG)
+			}
+			if err := info.parseSOF(m, payload); err != nil {
+				return nil, err
+			}
+		case m == 0xE0:
+			info.parseJFIF(payload)
+		case m == 0xEE:
+			info.parseAdobe(payload)
+		case m == 0xF8:
+			if !info.haveFrameHeader {
+				return nil, fmt.Errorf("%w: LSE before frame header", djpeg.ErrInvalidJPEG)
+			}
+			if len(payload) >= 1 && payload[0] == 0x0D {
+				info.hasColorXform = true
+			}
+		case m == 0xDA:
+			if !info.haveFrameHeader {
+				return nil, fmt.Errorf("%w: SOS before frame header", djpeg.ErrInvalidJPEG)
+			}
+			if len(payload) < 4 {
+				return nil, fmt.Errorf("%w: truncated SOS segment", djpeg.ErrInvalidJPEG)
+			}
+			ns := int(payload[0])
+			if len(payload) != 1+2*ns+3 {
+				return nil, fmt.Errorf("%w: bad SOS length %d for %d components", djpeg.ErrInvalidJPEG, len(payload), ns)
+			}
+			if ns == 0 {
+				if !info.progressive {
+					return nil, fmt.Errorf("%w: pseudo-SOS in non-progressive JPEG", djpeg.ErrInvalidJPEG)
 				}
 				info.hasPseudoSOS = true
 				continue
@@ -138,6 +378,46 @@ func Scan(data []byte) (*Info, error) {
 			return info, nil
 		}
 	}
+}
+
+type countingReader struct {
+	r        io.Reader
+	limit    int64
+	read     int64
+	exceeded bool
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	if c.limit > 0 && c.read >= c.limit {
+		var probe [1]byte
+		n, err := c.r.Read(probe[:])
+		if n > 0 {
+			c.exceeded = true
+			return 0, fmt.Errorf("%w: input exceeds memory limit %d bytes", djpeg.ErrMemoryLimit, c.limit)
+		}
+		return 0, err
+	}
+	if c.limit > 0 && int64(len(p)) > c.limit-c.read {
+		p = p[:c.limit-c.read]
+	}
+	n, err := c.r.Read(p)
+	c.read += int64(n)
+	return n, err
+}
+
+func mapScanReadErr(ctx context.Context, err error, cr *countingReader) error {
+	if cr != nil && cr.exceeded {
+		return fmt.Errorf("%w: input exceeds memory limit %d bytes", djpeg.ErrMemoryLimit, cr.limit)
+	}
+	if ctx != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+	}
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return fmt.Errorf("%w: unexpected end of data before SOS", djpeg.ErrInvalidJPEG)
+	}
+	return fmt.Errorf("%w: read JPEG header: %w", djpeg.ErrInvalidJPEG, err)
 }
 
 func isSOF(m byte) bool {
@@ -173,6 +453,12 @@ func (i *Info) parseSOF(m byte, p []byte) error {
 		if qt >= domain.NumQuantTbls {
 			return fmt.Errorf("%w: invalid quantization table selector %d for component %d", djpeg.ErrInvalidJPEG, qt, c)
 		}
+		for prev := 0; prev < len(comps); prev++ {
+			if comps[prev].id == comp.id {
+				i.hasDuplicateCompID = true
+				break
+			}
+		}
 		if comp.h > maxH {
 			maxH = comp.h
 		}
@@ -199,6 +485,10 @@ func (i *Info) parseSOF(m byte, p []byte) error {
 }
 
 func (i *Info) parseJFIF(p []byte) {
+	// Go's image/jpeg accepts len >= 5 and overwrites d.jfif on every APP0 >= 5.
+	if len(p) >= 5 {
+		i.stdlibSawJFIF = string(p[:5]) == "JFIF\x00"
+	}
 	// "JFIF\0" + major, minor, unit, xdens(2), ydens(2)
 	// Keep the last valid JFIF APP0 marker to match libjpeg's marker reader.
 	if len(p) < 14 || string(p[:5]) != "JFIF\x00" {
@@ -219,16 +509,31 @@ func (i *Info) parseAdobe(p []byte) {
 	}
 	i.SawAdobe = true
 	i.adobeTransform = p[11]
+	i.stdlibSawAdobe = true
+	i.stdlibAdobeTransform = p[11]
 }
 
 // inputColorSpace mirrors libjpeg's default_decompress_parms() inference via
-// the shared domain heuristic.
+// the shared domain heuristic, including libjpeg's duplicate-ID rewriting.
 func (i *Info) inputColorSpace() djpeg.ColorSpace {
 	var idsBuf [4]int
 	var ids []int
 	if len(i.Components) <= len(idsBuf) {
 		for idx, c := range i.Components {
-			idsBuf[idx] = int(c.id)
+			id := int(c.id)
+			for prev := 0; prev < idx; prev++ {
+				if id == idsBuf[prev] {
+					maxID := idsBuf[0]
+					for j := 1; j < idx; j++ {
+						if idsBuf[j] > maxID {
+							maxID = idsBuf[j]
+						}
+					}
+					id = maxID + 1
+					break
+				}
+			}
+			idsBuf[idx] = id
 		}
 		ids = idsBuf[:len(i.Components)]
 	}
@@ -255,6 +560,9 @@ func (i *Info) inputColorSpace() djpeg.ColorSpace {
 // NativeFormat returns the raster format a decode with default options would
 // produce for this image (Gray8, RGB24 or CMYK32).
 func (i *Info) NativeFormat() (djpeg.PixelFormat, error) {
+	if i == nil {
+		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: nil header info", djpeg.ErrInvalidOption)
+	}
 	switch len(i.Components) {
 	case 1:
 		return djpeg.PixelFormatGray8, nil
@@ -295,14 +603,17 @@ func (i *Info) Progressive() bool {
 }
 
 func (i *Info) stdlibColorSpace() djpeg.ColorSpace {
+	if i == nil || i.hasDuplicateCompID {
+		return djpeg.ColorSpaceUnknown
+	}
 	switch len(i.Components) {
 	case 1:
 		return djpeg.ColorSpaceGray
 	case 3:
-		if i.sawJFIF {
+		if i.stdlibSawJFIF {
 			return djpeg.ColorSpaceYCbCr
 		}
-		if i.SawAdobe && i.adobeTransform == 0 {
+		if i.stdlibSawAdobe && i.stdlibAdobeTransform == 0 {
 			return djpeg.ColorSpaceRGB
 		}
 		if i.Components[0].id == 'R' && i.Components[1].id == 'G' && i.Components[2].id == 'B' {
@@ -310,10 +621,10 @@ func (i *Info) stdlibColorSpace() djpeg.ColorSpace {
 		}
 		return djpeg.ColorSpaceYCbCr
 	case 4:
-		if !i.SawAdobe {
+		if !i.stdlibSawAdobe {
 			return djpeg.ColorSpaceUnknown
 		}
-		if i.adobeTransform != 0 {
+		if i.stdlibAdobeTransform != 0 {
 			return djpeg.ColorSpaceYCCK
 		}
 		return djpeg.ColorSpaceCMYK
@@ -332,6 +643,13 @@ func (i *Info) PlanFormat(o *djpeg.Options) (djpeg.PixelFormat, error) {
 	if err := checkPortableOptions(o); err != nil {
 		return djpeg.PixelFormatUnknown, err
 	}
+	// Check frame marker type before DCT precision bounds so valid 2..7-bit or
+	// 13..16-bit lossless JPEGs (SOF3/7/11/15) report ErrUnsupported, matching marker.
+	switch i.frameMarkerValue {
+	case 0xC0, 0xC1, 0xC2, 0xC9, 0xCA:
+	default:
+		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: SOF marker 0x%02X", djpeg.ErrUnsupported, i.frameMarkerValue)
+	}
 	if i.Precision < 8 || i.Precision > 12 {
 		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: invalid %d-bit sample precision", djpeg.ErrInvalidJPEG, i.Precision)
 	}
@@ -347,11 +665,6 @@ func (i *Info) PlanFormat(o *djpeg.Options) (djpeg.PixelFormat, error) {
 	native, err := i.NativeFormat()
 	if err != nil {
 		return djpeg.PixelFormatUnknown, err
-	}
-	switch i.frameMarkerValue {
-	case 0xC0, 0xC1, 0xC2, 0xC9, 0xCA:
-	default:
-		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: SOF marker 0x%02X", djpeg.ErrUnsupported, i.frameMarkerValue)
 	}
 	if inCS := i.inputColorSpace(); inCS == djpeg.ColorSpaceBigGamutYCbCr || inCS == djpeg.ColorSpaceBigGamutRGB {
 		return djpeg.PixelFormatUnknown, fmt.Errorf("%w: input color space %s", djpeg.ErrUnsupported, inCS)
@@ -422,8 +735,17 @@ func ValidateOptions(o *djpeg.Options) error {
 	if o.BlockSmoothing < djpeg.BlockSmoothingDefault || o.BlockSmoothing > djpeg.BlockSmoothingDisabled {
 		return fmt.Errorf("%w: unknown block smoothing mode %d", djpeg.ErrInvalidOption, o.BlockSmoothing)
 	}
-	if o.QuantizeColors {
-		if len(o.Colormap) > 0 {
+	if o.RawDataOut && (o.QuantizeColors || o.Colormap != nil) {
+		return fmt.Errorf("%w: raw data output cannot be combined with color quantization", djpeg.ErrInvalidOption)
+	}
+	if o.QuantizeColors || o.Colormap != nil {
+		if o.DesiredNumColors < 0 || o.DesiredNumColors == 1 || o.DesiredNumColors > 256 {
+			return fmt.Errorf("%w: desired colors must be 0 or 2..256, got %d", djpeg.ErrInvalidOption, o.DesiredNumColors)
+		}
+		if o.Colormap != nil {
+			if len(o.Colormap) == 0 {
+				return fmt.Errorf("%w: colormap must not be empty", djpeg.ErrInvalidOption)
+			}
 			if len(o.Colormap) > 256 {
 				return fmt.Errorf("%w: colormap has %d entries (max 256)", djpeg.ErrInvalidOption, len(o.Colormap))
 			}
@@ -432,8 +754,6 @@ func ValidateOptions(o *djpeg.Options) error {
 					return fmt.Errorf("%w: colormap entry %d is nil", djpeg.ErrInvalidOption, idx)
 				}
 			}
-		} else if o.DesiredNumColors < 0 || o.DesiredNumColors == 1 || o.DesiredNumColors > 256 {
-			return fmt.Errorf("%w: desired colors must be 0 or 2..256, got %d", djpeg.ErrInvalidOption, o.DesiredNumColors)
 		}
 	}
 	for _, sm := range o.SavedMarkers {
@@ -499,6 +819,9 @@ func checkPortableOptions(o *djpeg.Options) error {
 
 // Config builds the djpeg.Config for a decode that produces format f.
 func (i *Info) Config(f djpeg.PixelFormat) djpeg.Config {
+	if i == nil {
+		return djpeg.Config{}
+	}
 	ch := f.Channels()
 	jfifMajor, jfifMinor := i.jfifMajor, i.jfifMinor
 	xDensity, yDensity := i.xDensity, i.yDensity

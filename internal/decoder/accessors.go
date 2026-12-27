@@ -79,6 +79,9 @@ func (dec *Decoder) RawDataLinesPerIMCURow() int {
 }
 
 func (dec *Decoder) CalcOutputDimensions() {
+	if dec.isActiveOutput() {
+		return
+	}
 	dec.applyInputColorSpaceOverride()
 	dec.applyOutputColorSpaceOverride()
 	dec.applyColorTransformOverride()
@@ -139,7 +142,11 @@ func (dec *Decoder) HuffmanTable(index int, dc bool) (bits [17]uint8, values [25
 }
 
 // MemoryUsed reports the bytes currently reserved by the decoder's internal
-// memory budget (scan buffers, component planes, coefficient arrays).
+// memory budget (saved markers, scan buffers, component planes, coefficient arrays).
 func (dec *Decoder) MemoryUsed() int64 {
-	return dec.mem.used
+	used := dec.mem.used
+	if extra := dec.p.SavedBytes() - dec.memSavedCharged; extra > 0 {
+		used += extra
+	}
+	return used
 }

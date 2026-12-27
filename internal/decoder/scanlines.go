@@ -68,6 +68,14 @@ func (dec *Decoder) readScanlines(scanlines [][]uint8) (int, error) {
 		dec.rowGroupsAvail = outputHeight
 	}
 	for rowsRead < maxLines && scanline < outputHeight {
+		if rowsRead&15 == 15 {
+			if err := dec.checkContext(); err != nil {
+				if rowsRead > 0 {
+					dec.p.AdvanceOutputScanline(rowsRead)
+				}
+				return rowsRead, err
+			}
+		}
 		dec.renderer.Row(dec.componentBuf, dec.rowGroupCtr, scanlines[rowsRead])
 		rowsRead++
 		scanline++
@@ -143,17 +151,36 @@ func (dec *Decoder) SkipScanlines(numLines int) (int, error) {
 	return skipped, nil
 }
 
+func (dec *Decoder) clearHeaderDefaults() {
+	dec.headerParsed = false
+	dec.defaultJPEGColorSpace = domain.CSUnknown
+	dec.defaultOutColorSpace = domain.CSUnknown
+	dec.defaultColorTransform = domain.CTNone
+}
+
 func (dec *Decoder) FinishDecompress() error {
+	st := dec.p.State()
+	if st == parserStateBufImage ||
+		((st == parserStateScanning || st == parserStateRawOK) && dec.p.OutputScanline() >= dec.p.FrameInfo().OutputHeight) {
+		// Release decode scratch buffers before scanning trailing markers to EOI
+		// so trailing markers cannot coexist with large pixel planes in memory.
+		dec.releaseDecodeBuffers()
+		_ = dec.syncSavedMarkerBudget()
+	}
+	dec.tightenMarkerBudget()
 	err := dec.p.FinishDecompress()
 	if err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, errSuspension) {
-			dec.p.Reset()
-			dec.releaseDecodeBuffers()
+			dec.failDecompress()
 			return nil
+		}
+		if dec.p.State() == parserStateStopping || dec.p.State() == parserStateStart {
+			dec.failDecompress()
 		}
 		return err
 	}
 	dec.releaseDecodeBuffers()
+	dec.clearHeaderDefaults()
 	return nil
 }
 
@@ -186,5 +213,8 @@ func (dec *Decoder) releaseDecodeBuffers() {
 	dec.currentIMCURow = 0
 	dec.totalIMCURows = 0
 	dec.allDecoded = false
+	dec.rawRowReserved = 0
+	dec.memSavedCharged = 0
 	dec.mem.reset()
+	dec.restoreMarkerBudget()
 }

@@ -2,6 +2,7 @@ package djpeg
 
 import (
 	"fmt"
+	"math"
 )
 
 // ReadScanlines reads decoded scanlines into caller-provided row buffers.
@@ -35,6 +36,11 @@ func (d *Decoder) ReadScanlines(rows [][]byte) (int, error) {
 	if d.scaled != nil {
 		rowsRead := 0
 		for rowsRead < len(rows) && d.scaledNextRow < d.scaled.Rect.Dy() {
+			if rowsRead&15 == 15 && d.opts.Context != nil {
+				if err := d.opts.Context.Err(); err != nil {
+					return rowsRead, wrapDecodeError("read scanlines", err)
+				}
+			}
 			src := d.scaled.Pix[d.scaledNextRow*d.scaled.Stride : d.scaledNextRow*d.scaled.Stride+d.scaled.Stride]
 			if d.cropActive {
 				offset := d.cropX * cfg.Components
@@ -350,7 +356,12 @@ func (d *Decoder) readAndScaleStartedDecoder(base Config, width, height int) (*R
 		if d.opts.MaxMemoryBytes > 0 {
 			ch := int64(base.PixelFormat.Channels())
 			if width > 0 && height > 0 && ch > 0 {
-				if err := d.checkAdditionalMemory(extra+int64(width)*int64(height)*ch, "scaled raster"); err != nil {
+				rowBytes := int64(width) * ch
+				if int64(height) > (math.MaxInt64-extra)/rowBytes {
+					return nil, fmt.Errorf("%w: scaled raster dimensions %dx%d overflow memory limit %d",
+						ErrMemoryLimit, width, height, d.opts.MaxMemoryBytes)
+				}
+				if err := d.checkAdditionalMemory(extra+int64(height)*rowBytes, "scaled raster"); err != nil {
 					return nil, err
 				}
 			}

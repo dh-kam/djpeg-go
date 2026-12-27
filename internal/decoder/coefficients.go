@@ -18,15 +18,18 @@ func (dec *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
 	}
 	info := dec.p.FrameInfo()
 	if info.Progressive || info.HasMultipleScans {
-		out, err := dec.readMultiScanCoefficients()
+		out, _, err := dec.readMultiScanCoefficients()
 		if err != nil {
+			dec.failDecompress()
 			return nil, err
 		}
 		dec.p.SetState(parserStateStopping)
 		return out, nil
 	}
 
-	dec.mem.reset()
+	if err := dec.resetBudgetForDecode(); err != nil {
+		return nil, err
+	}
 	dec.applyInputColorSpaceOverride()
 	dec.applyOutputColorSpaceOverride()
 	dec.applyColorTransformOverride()
@@ -39,6 +42,7 @@ func (dec *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
 	dec.blocks = make([]domain.Block, dec.scan.BlocksInMCU)
 
 	if err := dec.readScanData(); err != nil {
+		dec.failDecompress()
 		return nil, err
 	}
 	defer func() {
@@ -47,12 +51,14 @@ func (dec *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
 	}()
 	dec.mcu.Start(dec.scanData)
 
-	out, err := dec.allocCoefficientComponents()
+	out, _, err := dec.allocCoefficientComponents()
 	if err != nil {
+		dec.failDecompress()
 		return nil, err
 	}
 	for dec.currentIMCURow = 0; dec.currentIMCURow < dec.scan.MCURowsInScan; dec.currentIMCURow++ {
 		if err := dec.decodeCoefficientMCURow(out); err != nil {
+			dec.failDecompress()
 			return nil, err
 		}
 	}
@@ -62,46 +68,58 @@ func (dec *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
 	return out, nil
 }
 
-func (dec *Decoder) readMultiScanCoefficients() ([]CoefficientComponent, error) {
+func (dec *Decoder) readMultiScanCoefficients() ([]CoefficientComponent, int64, error) {
 	if dec.p.State() != parserStateReady {
-		return nil, errBadState
+		return nil, 0, errBadState
 	}
-	dec.mem.reset()
+	if err := dec.resetBudgetForDecode(); err != nil {
+		return nil, 0, err
+	}
 	dec.applyInputColorSpaceOverride()
 	dec.applyOutputColorSpaceOverride()
 	dec.applyColorTransformOverride()
 	if err := dec.p.StartInputPass(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	dec.p.SetState(parserStatePreload)
 
-	out, err := dec.allocCoefficientComponents()
+	out, coeffBytes, err := dec.allocCoefficientComponents()
 	if err != nil {
 		dec.p.SetState(parserStateReady)
-		return nil, err
+		return nil, 0, err
 	}
 	for {
 		if err := dec.checkContext(); err != nil {
-			return nil, err
+			dec.mem.release(coeffBytes)
+			return nil, 0, err
 		}
 		if err := dec.decodeScanToCoefficients(out); err != nil {
-			return nil, err
+			dec.mem.release(coeffBytes)
+			return nil, 0, err
 		}
+		dec.tightenMarkerBudget()
 		retcode, err := dec.p.ConsumeInput()
 		if err != nil {
-			return nil, err
+			dec.mem.release(coeffBytes)
+			return nil, 0, err
+		}
+		if err := dec.syncSavedMarkerBudget(); err != nil {
+			dec.mem.release(coeffBytes)
+			return nil, 0, err
 		}
 		switch retcode {
 		case parserReachedEOI:
 			dec.allDecoded = true
 			dec.p.SetOutputScanline(dec.p.FrameInfo().OutputHeight)
-			return out, nil
+			return out, coeffBytes, nil
 		case parserReachedSOS:
 			continue
 		case parserSuspended:
-			return nil, errSuspension
+			dec.mem.release(coeffBytes)
+			return nil, 0, errSuspension
 		default:
-			return nil, errors.New("jpeg: unexpected marker state after scan")
+			dec.mem.release(coeffBytes)
+			return nil, 0, errors.New("jpeg: unexpected marker state after scan")
 		}
 	}
 }
@@ -142,7 +160,14 @@ func (dec *Decoder) decodeScanToCoefficients(out []CoefficientComponent) error {
 
 func (dec *Decoder) decodeProgressiveCoefficientMCU(out []CoefficientComponent, mcuCol int) error {
 	blocks := dec.blocks[:dec.scan.BlocksInMCU]
-	dec.loadCoefficientMCUBlocks(out, blocks, mcuCol)
+	if dec.p.FrameInfo().Progressive {
+		dec.loadCoefficientMCUBlocks(out, blocks, mcuCol)
+	} else {
+		// Sequential multi-scan decoders assume pre-zeroed blocks; loading
+		// prior scan coefficients would pollute zero-run / post-EOB slots if a
+		// component appears in multiple sequential scans.
+		clear(blocks)
+	}
 	if err := dec.mcu.DecodeMCU(blocks); err != nil {
 		return err
 	}
@@ -179,21 +204,27 @@ func (dec *Decoder) loadCoefficientMCUBlocks(out []CoefficientComponent, blocks 
 	}
 }
 
-func (dec *Decoder) allocCoefficientComponents() ([]CoefficientComponent, error) {
+func (dec *Decoder) allocCoefficientComponents() ([]CoefficientComponent, int64, error) {
 	components := dec.Components()
 	out := make([]CoefficientComponent, len(components))
+	var reserved int64
 	for i, comp := range components {
 		blockCount, err := checkedBufferLen(comp.HeightInBlocks, comp.WidthInBlocks)
 		if err != nil {
-			return nil, err
+			dec.mem.release(reserved)
+			return nil, 0, err
 		}
 		if blockCount > 0 {
 			if blockCount > int(^uint(0)>>1)/(domain.DCTSize2*2) {
-				return nil, fmt.Errorf("%w: coefficient buffer too large blocks=%d", ErrMemoryLimitExceeded, blockCount)
+				dec.mem.release(reserved)
+				return nil, 0, fmt.Errorf("%w: coefficient buffer too large blocks=%d", ErrMemoryLimitExceeded, blockCount)
 			}
-			if err := dec.reserveMemory(int64(blockCount*domain.DCTSize2*2), fmt.Sprintf("component %d coefficients", i)); err != nil {
-				return nil, err
+			need := int64(blockCount * domain.DCTSize2 * 2)
+			if err := dec.reserveMemory(need, fmt.Sprintf("component %d coefficients", i)); err != nil {
+				dec.mem.release(reserved)
+				return nil, 0, err
 			}
+			reserved += need
 		}
 		out[i] = CoefficientComponent{
 			Component:      comp,
@@ -202,7 +233,7 @@ func (dec *Decoder) allocCoefficientComponents() ([]CoefficientComponent, error)
 			Blocks:         make([]CoefficientBlock, blockCount),
 		}
 	}
-	return out, nil
+	return out, reserved, nil
 }
 
 func (dec *Decoder) decodeCoefficientMCURow(out []CoefficientComponent) error {

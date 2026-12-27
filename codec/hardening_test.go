@@ -11,6 +11,7 @@ import (
 	"time"
 
 	djpeg "github.com/dh-kam/djpeg-go"
+	"github.com/dh-kam/djpeg-go/internal/portable"
 )
 
 func TestFallbackDoesNotBypassMaxMemoryOrInvalidOptions(t *testing.T) {
@@ -104,11 +105,25 @@ func TestStandaloneDjpegStreamsWithCancellableContextNoUnboundedReadAll(t *testi
 		t.Fatal("DecodeConfigContext buffered past JPEG header on standalone BackendDjpeg")
 	}
 
-	// BackendStdlib with WithMaxMemory must cap input reading instead of unbounded io.ReadAll.
+	// BackendStdlib DecodeConfig streams up to SOS without draining trailing data
+	// and enforces WithMaxMemory on header bytes before SOS; DecodeRaster still
+	// caps full input reading.
 	std, _ := NewDecoder(Config{Backends: []Backend{BackendStdlib}})
+	rStd := &failAfterReader{prefix: data, maxPos: len(data) + 128<<10}
+	if cfgRes, err := std.DecodeConfigContext(ctx, rStd); err != nil || cfgRes.Config.Width != 8 {
+		t.Fatalf("stdlib DecodeConfigContext streamed err=%v res=%+v", err, cfgRes)
+	}
+	if rStd.failed {
+		t.Fatal("stdlib DecodeConfigContext buffered past JPEG header")
+	}
+	bigHeader := append([]byte{0xFF, 0xD8, 0xFF, 0xFE, 0x10, 0x02}, make([]byte, 0x1000)...)
+	bigHeader = append(bigHeader, data[2:]...)
+	if _, err := std.DecodeConfig(bytes.NewReader(bigHeader), djpeg.WithMaxMemory(2048)); !errors.Is(err, djpeg.ErrMemoryLimit) {
+		t.Fatalf("stdlib DecodeConfig huge pre-SOS header err = %v, want ErrMemoryLimit", err)
+	}
 	huge := io.MultiReader(bytes.NewReader(data), bytes.NewReader(make([]byte, 64<<10)))
-	if _, err := std.DecodeConfig(huge, djpeg.WithMaxMemory(2048)); !errors.Is(err, djpeg.ErrMemoryLimit) {
-		t.Fatalf("stdlib DecodeConfig over MaxMemory err = %v, want ErrMemoryLimit", err)
+	if _, err := std.DecodeRaster(huge, djpeg.WithMaxMemory(2048)); !errors.Is(err, djpeg.ErrMemoryLimit) {
+		t.Fatalf("stdlib DecodeRaster over MaxMemory err = %v, want ErrMemoryLimit", err)
 	}
 }
 
@@ -202,5 +217,62 @@ func TestStdlibRejectsInvalidOptionsAsErrInvalidOption(t *testing.T) {
 		if _, err := chain.DecodeRaster(bytes.NewReader(data), opt); !errors.Is(err, djpeg.ErrInvalidOption) {
 			t.Errorf("%s: err = %v, want ErrInvalidOption", name, err)
 		}
+	}
+}
+
+type panicOnReadReader struct{}
+
+func (panicOnReadReader) Read([]byte) (int, error) {
+	panic("reader must not be read when options are invalid")
+}
+
+func TestHardeningAdversarialCodecMemoryAccountingAndStdlibPeak(t *testing.T) {
+	// [H3] Invalid options must fail BEFORE buffering input in codec.run.
+	chain, err := NewDecoder(Config{Backends: []Backend{BackendDjpeg, BackendStdlib}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := chain.DecodeRaster(panicOnReadReader{}, djpeg.WithMaxMemory(-1)); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("negative MaxMemory on chain err = %v, want ErrInvalidOption", err)
+	}
+	if _, err := chain.DecodeConfig(panicOnReadReader{}, djpeg.WithMaxMemory(-1)); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("negative MaxMemory DecodeConfig on chain err = %v, want ErrInvalidOption", err)
+	}
+
+	// [H3] estimateStdlibPeakBytes must account for MCU padding and [64]int32 progCoeffs
+	// on thin/tall progressive JPEGs (1x65500 h=4,v=2 -> ~30 MiB actual, NOT 768 KiB).
+	thinProg := []byte{
+		0xFF, 0xD8,
+		0xFF, 0xC2, 0x00, 17, 8, 0xFF, 0xDC, 0x00, 0x01, 3,
+		1, 0x42, 0, 2, 0x42, 0, 3, 0x42, 0,
+		0xFF, 0xDA, 0x00, 8, 1, 1, 0, 0, 0, 0,
+		0xFF, 0xD9,
+	}
+	info, err := portable.Scan(thinProg)
+	if err != nil {
+		t.Fatalf("Scan thinProg: %v", err)
+	}
+	est, ok := estimateStdlibPeakBytes(info, djpeg.PixelFormatRGB24, int64(len(thinProg)))
+	if !ok || est < 25<<20 {
+		t.Fatalf("thin 1x65500 progressive estimate = %d (ok=%v), want >= 25 MiB", est, ok)
+	}
+
+	// [H3] Fallback chain deducts buffered input bytes from BackendDjpeg's MaxMemoryBytes.
+	data := readTestFile(t, "random100/img_001.jpg")
+	// Limit equal to len(data) leaves 0 bytes for BackendDjpeg after buffering input.
+	if _, err := chain.DecodeRaster(bytes.NewReader(data), djpeg.WithMaxMemory(int64(len(data)))); !errors.Is(err, djpeg.ErrMemoryLimit) {
+		t.Fatalf("chain with MaxMemory == len(data) err = %v, want ErrMemoryLimit", err)
+	}
+	// Round-2: DecodeConfigContext also deducts buffered input bytes for BackendDjpeg.
+	if _, err := chain.DecodeConfig(bytes.NewReader(data), djpeg.WithMaxMemory(int64(len(data)))); !errors.Is(err, djpeg.ErrMemoryLimit) {
+		t.Fatalf("chain DecodeConfig with MaxMemory == len(data) err = %v, want ErrMemoryLimit", err)
+	}
+	// Round-2: RawDataOut is rejected before reading/buffering input.
+	if _, err := chain.DecodeRaster(panicOnReadReader{}, djpeg.WithRawDataOutput()); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("chain DecodeRaster with RawDataOut err = %v, want ErrInvalidOption", err)
+	}
+	stdOnly, _ := NewDecoder(Config{Backends: []Backend{BackendStdlib}})
+	if _, err := stdOnly.DecodeRaster(panicOnReadReader{}, djpeg.WithRawDataOutput()); !errors.Is(err, djpeg.ErrUnsupported) {
+		t.Fatalf("stdlib DecodeRaster with RawDataOut err = %v, want ErrUnsupported", err)
 	}
 }

@@ -1,6 +1,10 @@
 package idct
 
-import "github.com/dh-kam/djpeg-go/internal/domain"
+import (
+	"math"
+
+	"github.com/dh-kam/djpeg-go/internal/domain"
+)
 
 // IDCT manager ported from jddctmgr.c.
 //
@@ -49,7 +53,13 @@ func BuildIFastMultTable(quantVals [domain.DCTSize2]int32) *IFASTMultTable {
 	for i := 0; i < domain.DCTSize2; i++ {
 		// DESCALE(MULTIPLY16V16(q, aanscales[i]), CONST_BITS-IFAST_SCALE_BITS)
 		product := int64(quantVals[i]) * int64(aanscales[i])
-		tbl[i] = int32((product + int64(round)) >> shift)
+		scaled := (product + int64(round)) >> shift
+		if scaled > math.MaxInt32 {
+			scaled = math.MaxInt32
+		} else if scaled < math.MinInt32 {
+			scaled = math.MinInt32
+		}
+		tbl[i] = int32(scaled)
 	}
 	return &tbl
 }

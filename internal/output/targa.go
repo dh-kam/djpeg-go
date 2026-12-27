@@ -14,7 +14,8 @@ type targaWriter struct {
 	w           io.Writer
 	info        *ImageInfo
 	useColormap bool
-	buf         []byte // reusable row buffer for BGR or grayscale demap
+	buf         []byte // reusable row buffer for BGR, grayscale demap, or clamped indices
+	rowIdx      int
 }
 
 // Start writes the TGA file header.
@@ -23,6 +24,7 @@ func (t *targaWriter) Start(w io.Writer, info *ImageInfo) error {
 	t.info = nil
 	t.useColormap = false
 	t.buf = nil
+	t.rowIdx = 0
 	if err := validateWriterStart(w, info, "targa"); err != nil {
 		return err
 	}
@@ -58,6 +60,7 @@ func (t *targaWriter) Start(w io.Writer, info *ImageInfo) error {
 			imageType = 1 // colormapped
 			bitsPerPixel = 8
 			useColormap = true
+			buf = make([]byte, info.Width)
 		} else {
 			imageType = 2 // uncompressed true-color
 			bitsPerPixel = 24
@@ -121,6 +124,9 @@ func (t *targaWriter) WriteScanline(line []byte) error {
 	if t.info == nil {
 		return fmt.Errorf("targa: writer not started")
 	}
+	if t.rowIdx >= t.info.Height {
+		return fmt.Errorf("targa: too many scanlines")
+	}
 	need, err := expectedInputRowBytes(t.info)
 	if err != nil {
 		return fmt.Errorf("targa: %w", err)
@@ -149,7 +155,15 @@ func (t *targaWriter) WriteScanline(line []byte) error {
 
 	case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr, ColorSpaceCMYK, ColorSpaceYCCK:
 		if t.useColormap {
-			out = line[:t.info.Width]
+			maxIdx := byte(t.info.Colormap.NumColors - 1)
+			for i := 0; i < t.info.Width; i++ {
+				idx := line[i]
+				if idx > maxIdx {
+					idx = maxIdx
+				}
+				t.buf[i] = idx
+			}
+			out = t.buf
 		} else {
 			rgb := rgbScanline(line, t.info.Width, t.info.ColorSpace, t.info.InvertedCMYK)
 			for i := 0; i < t.info.Width; i++ {
@@ -164,6 +178,7 @@ func (t *targaWriter) WriteScanline(line []byte) error {
 	if _, err := t.w.Write(out); err != nil {
 		return fmt.Errorf("targa: writing scanline: %w", err)
 	}
+	t.rowIdx++
 	return nil
 }
 

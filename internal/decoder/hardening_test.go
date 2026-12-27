@@ -2,6 +2,7 @@ package decoder
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"testing"
@@ -388,5 +389,240 @@ func TestFinishDecompressEOFResetsState(t *testing.T) {
 	}
 	if dec.p.State() != parserStateStart {
 		t.Fatalf("State = %d, want parserStateStart (%d)", dec.p.State(), parserStateStart)
+	}
+}
+
+type infiniteFFReader struct{}
+
+func (infiniteFFReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 0xFF
+	}
+	return len(p), nil
+}
+
+func TestHardeningAdversarialScanFillBudgetMultiScanAndState(t *testing.T) {
+	// [H1] Infinite 0xFF stream must stop on context cancellation and on MaxMemoryBytes.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	decCtx := New(infiniteFFReader{})
+	decCtx.SetContext(ctx)
+	if err := decCtx.readScanData(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("infinite 0xFF with cancelled ctx err = %v, want context.Canceled", err)
+	}
+	decMem := New(infiniteFFReader{})
+	if err := decMem.SetMaxMemory(1024); err != nil {
+		t.Fatal(err)
+	}
+	if err := decMem.readScanData(); !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("infinite 0xFF with MaxMemory=1024 err = %v, want ErrMemoryLimitExceeded", err)
+	}
+
+	// [H4]/[M1] Saved markers count against the unified decode memory budget.
+	base := loadTestJPEG("gray_8x8.jpg")
+	if base != nil {
+		var withCOM bytes.Buffer
+		withCOM.Write([]byte{0xFF, 0xD8, 0xFF, 0xFE, 0x02, 0x02}) // 512B COM
+		withCOM.Write(bytes.Repeat([]byte{'M'}, 512))
+		withCOM.Write(base[2:])
+		decSaved := New(bytes.NewReader(withCOM.Bytes()))
+		if err := decSaved.SaveMarkers(marker.M_COM, 1024); err != nil {
+			t.Fatal(err)
+		}
+		if err := decSaved.SetMaxMemory(700); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, _, err := decSaved.ReadHeader(); err != nil {
+			t.Fatalf("ReadHeader with 512B COM: %v", err)
+		}
+		if decSaved.MemoryUsed() < 512 {
+			t.Fatalf("MemoryUsed = %d, want >= 512 for saved marker", decSaved.MemoryUsed())
+		}
+		// Remaining budget (<188B) is insufficient for scanData + componentBuf.
+		if err := decSaved.StartDecompress(); !errors.Is(err, ErrMemoryLimitExceeded) {
+			t.Fatalf("StartDecompress ignoring saved marker bytes: err = %v, want ErrMemoryLimitExceeded", err)
+		}
+	}
+
+	// [M4] Repeated non-progressive scan for the same component must not leak
+	// nonzero AC coefficients from the earlier scan into the later scan.
+	var dcLens [16]byte
+	dcLens[0] = 1 // 0 -> sym 0
+	var acLens [16]byte
+	acLens[0] = 1 // 0 -> sym 0x00 (EOB)
+	acLens[1] = 1 // 10 -> sym 0x01 (run=0, size=1)
+	var repBuf bytes.Buffer
+	repBuf.Write([]byte{0xFF, 0xD8})
+	repBuf.Write(buildMinimalDQT(0, 1))
+	// 8x8 2-component non-progressive SOF0 so HasMultipleScans is true.
+	repBuf.Write([]byte{0xFF, 0xC0, 0x00, 14, 8, 0, 8, 0, 8, 2, 1, 0x11, 0, 2, 0x11, 0})
+	repBuf.Write(buildMinimalDHT(0x00, dcLens, []byte{0}))
+	repBuf.Write(buildMinimalDHT(0x10, acLens, []byte{0x00, 0x01}))
+	// Scan 1: comp 1 -> DC=0 (0), AC1=sym 0x01 (10) + bit 1 (+1), EOB (0) => bits 0 10 1 0 000 = 0x50
+	repBuf.Write([]byte{0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 63, 0, 0x50})
+	// Scan 2: comp 1 again -> DC=0 (0), EOB (0) => 0x00 (all AC must now be 0!)
+	repBuf.Write([]byte{0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 63, 0, 0x00})
+	// Scan 3: comp 2 -> 0x00
+	repBuf.Write([]byte{0xFF, 0xDA, 0x00, 8, 1, 2, 0x00, 0, 63, 0, 0x00})
+	repBuf.Write([]byte{0xFF, 0xD9})
+
+	decRep := New(bytes.NewReader(repBuf.Bytes()))
+	if _, _, _, _, err := decRep.ReadHeader(); err != nil {
+		t.Fatalf("ReadHeader rep: %v", err)
+	}
+	coeffs, err := decRep.ReadCoefficients()
+	if err != nil {
+		t.Fatalf("ReadCoefficients rep: %v", err)
+	}
+	for k := 1; k < domain.DCTSize2; k++ {
+		if coeffs[0].Blocks[0][k] != 0 {
+			t.Fatalf("stale AC coef[%d] = %d leaked from earlier non-progressive scan", k, coeffs[0].Blocks[0][k])
+		}
+	}
+
+	// [M5] Mid-decode SetScale / CalcOutputDimensions must not mutate live dimensions.
+	if base != nil {
+		decLive := New(bytes.NewReader(base))
+		if _, _, _, _, err := decLive.ReadHeader(); err != nil {
+			t.Fatal(err)
+		}
+		if err := decLive.StartDecompress(); err != nil {
+			t.Fatal(err)
+		}
+		origW, origH := decLive.OutputWidth(), decLive.OutputHeight()
+		decLive.SetScale(1, 2)
+		decLive.CalcOutputDimensions()
+		if decLive.OutputWidth() != origW || decLive.OutputHeight() != origH {
+			t.Fatalf("mid-decode SetScale/CalcOutputDimensions mutated dims to %dx%d", decLive.OutputWidth(), decLive.OutputHeight())
+		}
+		if err := decLive.SetOutputColorSpace(domain.CSRGB); err == nil {
+			t.Fatal("expected error from mid-decode SetOutputColorSpace")
+		}
+	}
+
+	// [M1] StartDecompress on progressive image releases transient coefficient memory after render.
+	prog := loadTestJPEG("test_progressive.jpg")
+	if prog != nil {
+		decProg := New(bytes.NewReader(prog))
+		if _, _, _, _, err := decProg.ReadHeader(); err != nil {
+			t.Fatal(err)
+		}
+		if err := decProg.StartDecompress(); err != nil {
+			t.Fatal(err)
+		}
+		var planeBytes int64
+		for _, rows := range decProg.componentBuf {
+			if len(rows) > 0 {
+				planeBytes += int64(len(rows)*len(rows[0]) + len(rows)*24)
+			}
+		}
+		var scratchBytes int64
+		if se, ok := decProg.renderer.(scratchEstimator); ok {
+			scratchBytes = se.ScratchBytes()
+		}
+		if decProg.MemoryUsed() != planeBytes+scratchBytes {
+			t.Fatalf("progressive MemoryUsed = %d, want %d (plane %d + scratch %d, coefficients released)",
+				decProg.MemoryUsed(), planeBytes+scratchBytes, planeBytes, scratchBytes)
+		}
+	}
+}
+
+func TestHardeningRound2ScanCapPostSOSMarkersAndTransientCallbacks(t *testing.T) {
+	base := loadTestJPEG("gray_8x8.jpg")
+	if base == nil {
+		t.Skip("gray_8x8.jpg missing")
+	}
+
+	// 1. Padded large reader with SetMaxMemory must not eagerly allocate full SourceLenHint
+	//    or keep oversized scanData capacity pinned.
+	padded := append(append([]byte(nil), base...), make([]byte, 512<<10)...)
+	decPad := New(bytes.NewReader(padded))
+	if err := decPad.SetMaxMemory(1 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := decPad.ReadHeader(); err != nil {
+		t.Fatalf("ReadHeader padded: %v", err)
+	}
+	if err := decPad.StartDecompress(); err != nil {
+		t.Fatalf("StartDecompress padded: %v", err)
+	}
+	if cap(decPad.scanData) > maxInitScanHint {
+		t.Fatalf("cap(scanData) = %d, want <= %d", cap(decPad.scanData), maxInitScanHint)
+	}
+
+	// 2. Transient SetMarkerProcessor payloads must NOT permanently deduct from live MemoryUsed
+	//    or decode MaxMemoryBytes, while still enforcing ErrMarkerLimit on oversized callbacks.
+	var withApp1 bytes.Buffer
+	withApp1.Write(base[:2])
+	appPayload := bytes.Repeat([]byte{'X'}, 2000)
+	segLen := len(appPayload) + 2
+	withApp1.Write([]byte{0xFF, 0xE1, byte(segLen >> 8), byte(segLen)})
+	withApp1.Write(appPayload)
+	withApp1.Write(base[2:])
+
+	decCB := New(bytes.NewReader(withApp1.Bytes()))
+	// Tight budget big enough for the 8x8 decode + 2000B callback separately, NOT both combined.
+	if err := decCB.SetMaxMemory(3000); err != nil {
+		t.Fatal(err)
+	}
+	seenCB := false
+	if err := decCB.SetMarkerProcessor(marker.M_APP1, func(m SavedMarker) error {
+		seenCB = len(m.Data) == len(appPayload)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := decCB.ReadHeader(); err != nil {
+		t.Fatalf("ReadHeader callback: %v", err)
+	}
+	if !seenCB {
+		t.Fatal("marker processor was not called")
+	}
+	if got := decCB.MemoryUsed(); got != 0 {
+		t.Fatalf("MemoryUsed after transient callback = %d, want 0", got)
+	}
+	if err := decCB.StartDecompress(); err != nil {
+		t.Fatalf("StartDecompress after transient callback failed: %v", err)
+	}
+
+	// 3. Post-SOS1 saved markers in multi-scan progressive JPEG must respect remaining MaxMemoryBytes.
+	var dcLens [16]byte
+	dcLens[0] = 1
+	var progCOM bytes.Buffer
+	progCOM.Write([]byte{0xFF, 0xD8})
+	progCOM.Write(buildMinimalDQT(0, 1))
+	// 128x128 progressive grayscale: 16x16 = 256 blocks * 128B = 32,768B coefficients.
+	progCOM.Write([]byte{0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x80, 0x00, 0x80, 0x01, 0x01, 0x11, 0x00})
+	progCOM.Write(buildMinimalDHT(0x00, dcLens, []byte{0}))
+	// Scan 1: DC first
+	progCOM.Write([]byte{0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x01})
+	progCOM.Write(make([]byte, 32))
+	// Large COM marker between Scan 1 and Scan 2 (~20 KiB)
+	bigCOM := bytes.Repeat([]byte{'C'}, 20000)
+	cLen := len(bigCOM) + 2
+	progCOM.Write([]byte{0xFF, 0xFE, byte(cLen >> 8), byte(cLen)})
+	progCOM.Write(bigCOM)
+	// Scan 2: DC refine
+	progCOM.Write([]byte{0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x10})
+	progCOM.Write(make([]byte, 32))
+	progCOM.Write([]byte{0xFF, 0xD9})
+
+	decProgCOM := New(bytes.NewReader(progCOM.Bytes()))
+	if err := decProgCOM.SaveMarkers(marker.M_COM, 65535); err != nil {
+		t.Fatal(err)
+	}
+	// Limit 40,000B fits coefficients (~32.8 KiB) OR COM (20 KiB), NOT both simultaneously.
+	if err := decProgCOM.SetMaxMemory(40000); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := decProgCOM.ReadHeader(); err != nil {
+		t.Fatalf("ReadHeader progCOM: %v", err)
+	}
+	if err := decProgCOM.StartDecompress(); !errors.Is(err, marker.ErrMarkerLimit) && !errors.Is(err, ErrMemoryLimitExceeded) {
+		t.Fatalf("StartDecompress progCOM err = %v, want ErrMarkerLimit or ErrMemoryLimitExceeded", err)
+	}
+	// Failed StartDecompress must reset parser and release any retained markers.
+	if len(decProgCOM.SavedMarkers()) != 0 || decProgCOM.MemoryUsed() != 0 {
+		t.Fatalf("failed StartDecompress leaked markers=%d mem=%d", len(decProgCOM.SavedMarkers()), decProgCOM.MemoryUsed())
 	}
 }

@@ -266,12 +266,30 @@ func TestHardeningRangeLimitFloatNaNAndGuardDefenses(t *testing.T) {
 	disp.Block(5, coef[:], out8, 0, 8, 8)
 	disp.Block(0, coef[:], out8, 0, 0, 8)
 
-	// Out-of-16-bit int32 quant value in BuildIFastMultTable must not overflow int32 product.
+	// Out-of-16-bit int32 quant value in BuildIFastMultTable must not overflow int32 product
+	// and extreme int32 quant values must clamp cleanly without sign inversion.
 	var bigQ [domain.DCTSize2]int32
-	bigQ[9] = 70000 // 70000 * 31521 = 2,206,470,000 > math.MaxInt32
+	bigQ[9] = 70000 // 70000 * 31521 = 2,206,470,000 > math.MaxInt32 (before shift)
+	bigQ[10] = 400_000_000
+	bigQ[11] = -400_000_000
 	bigFast := BuildIFastMultTable(bigQ)
 	want := int32((int64(70000)*int64(aanscales[9]) + 2048) >> 12)
 	if bigFast[9] != want {
 		t.Fatalf("BuildIFastMultTable overflow: got %d, want %d", bigFast[9], want)
+	}
+	if bigFast[10] != math.MaxInt32 {
+		t.Fatalf("BuildIFastMultTable +400000000 = %d, want MaxInt32", bigFast[10])
+	}
+	if bigFast[11] != math.MinInt32 {
+		t.Fatalf("BuildIFastMultTable -400000000 = %d, want MinInt32", bigFast[11])
+	}
+
+	// [M7] NewRangeLimitTable must return an isolated copy so mutating it
+	// cannot corrupt another table or NewDispatcher.
+	rl1 := NewRangeLimitTable()
+	rl2 := NewRangeLimitTable()
+	rl1[domain.RangeCenter] = 0
+	if rl2[domain.RangeCenter] != domain.CenterJSample {
+		t.Fatalf("NewRangeLimitTable shared mutable singleton: rl2[RangeCenter]=%d", rl2[domain.RangeCenter])
 	}
 }

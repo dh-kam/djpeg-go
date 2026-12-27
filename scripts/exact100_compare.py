@@ -312,13 +312,16 @@ def run_mode(
 
     for index, image in enumerate(images, start=1):
         rel = image.relative_to(root)
+        rel_arg = str(rel)
+        if not rel_arg.startswith(("/", "./")):
+            rel_arg = f"./{rel_arg}"
         record: dict[str, object] = {
             "index": index,
             "image": str(rel),
         }
         try:
-            c_out = run_tool(c_tool, [*mode["c_args"], str(rel)], root)
-            go_out = run_tool(go_tool, [*mode["go_args"], str(rel)], root)
+            c_out = run_tool(c_tool, [*mode["c_args"], rel_arg], root)
+            go_out = run_tool(go_tool, [*mode["go_args"], "--", rel_arg], root)
             c_pnm = parse_pnm(c_out)
             go_pnm = parse_pnm(go_out)
             exact, detail, stats = compare_pixels(c_pnm, go_pnm)

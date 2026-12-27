@@ -108,9 +108,14 @@ func (r *rleWriter) Start(w io.Writer, info *ImageInfo) error {
 	if indexed {
 		rowBytes = info.Width
 	}
+	maxInt := int64(int(^uint(0) >> 1))
+	if rowBytes <= 0 || int64(info.Height) > maxInt/int64(rowBytes) {
+		return fmt.Errorf("rle: image %dx%d exceeds memory buffer limit", info.Width, info.Height)
+	}
+	flat := make([]byte, info.Height*rowBytes)
 	rows := make([][]byte, info.Height)
 	for i := range rows {
-		rows[i] = make([]byte, rowBytes)
+		rows[i] = flat[i*rowBytes : (i+1)*rowBytes]
 	}
 	r.w = w
 	r.info = info
@@ -162,6 +167,9 @@ func (r *rleWriter) Finish() error {
 			cm = rgbColormap(cm, r.info.ColorSpace, r.info.InvertedCMYK)
 		}
 		ncmap = len(cm.Maps)
+		if ncmap <= 0 || ncmap > 4 {
+			return fmt.Errorf("rle: invalid colormap channel count %d", ncmap)
+		}
 		cmapLen := 256
 		cmapData = make([]uint16, ncmap*cmapLen)
 		for ci := 0; ci < ncmap; ci++ {

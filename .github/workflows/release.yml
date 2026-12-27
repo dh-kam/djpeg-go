@@ -18,18 +18,49 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  verify:
+    name: Vet, test, and race check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: make vet
+
+      - name: Test
+        run: make test
+
+      - name: Race detector
+        run: go test -race -count=1 ./...
+
   release:
     name: Bump tag and publish binaries
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 30
     if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
     steps:
       - name: Check out
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -59,15 +90,6 @@ jobs:
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           echo "Next tag: ${tag}"
 
-      - name: Vet
-        run: make vet
-
-      - name: Test
-        run: make test
-
-      - name: Race detector
-        run: go test -race -count=1 ./...
-
       - name: Build release binaries
         env:
           RELEASE_TAG: ${{ steps.bump.outputs.tag }}
@@ -85,7 +107,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum * > SHA256SUMS
+          sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create tag and publish GitHub release
@@ -100,7 +122,7 @@ jobs:
           if [ "${INPUT_PRERELEASE}" = "true" ]; then
             args+=(--prerelease)
           fi
-          gh release create "${RELEASE_TAG}" dist/* \
+          gh release create "${RELEASE_TAG}" ./dist/* \
             --target "${GITHUB_SHA}" \
             --title "${RELEASE_TAG}" \
             --generate-notes \

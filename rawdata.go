@@ -2,6 +2,7 @@ package djpeg
 
 import (
 	"fmt"
+	"math"
 
 	internaldecoder "github.com/dh-kam/djpeg-go/internal/decoder"
 )
@@ -122,6 +123,7 @@ func (d *Decoder) bufferRawDataOutput() error {
 	if linesPerIMCU <= 0 {
 		return fmt.Errorf("%w: invalid raw data iMCU row height %d", ErrInvalidOption, linesPerIMCU)
 	}
+	var offsets []int
 	for d.dec.OutputScanline() < d.dec.OutputHeight() {
 		if d.opts.Context != nil {
 			if err := d.opts.Context.Err(); err != nil {
@@ -135,17 +137,102 @@ func (d *Decoder) bufferRawDataOutput() error {
 		if rows == 0 {
 			break
 		}
-		var rowBytes int64
-		for _, comp := range internal {
-			rowBytes += int64(len(comp.Pix))
+		if d.rawBufferedAll == nil {
+			maxInt := int64(int(^uint(0) >> 1))
+			var totalBytes int64
+			planned := make([]int, len(internal))
+			for i, comp := range internal {
+				totalH := comp.Component.DownsampledHeight
+				if totalH <= 0 {
+					totalH = comp.Component.HeightInBlocks * comp.Component.DCTVScaledSize
+				}
+				if totalH < comp.Height {
+					totalH = comp.Height
+				}
+				if comp.Stride < 0 || totalH < 0 || (comp.Stride > 0 && int64(totalH) > maxInt/int64(comp.Stride)) {
+					return fmt.Errorf("%w: buffered raw component %d plane overflows", ErrMemoryLimit, i)
+				}
+				sz := int64(totalH) * int64(comp.Stride)
+				if sz < int64(len(comp.Pix)) {
+					sz = int64(len(comp.Pix))
+				}
+				if sz > math.MaxInt64-totalBytes {
+					return fmt.Errorf("%w: buffered raw planes overflow", ErrMemoryLimit)
+				}
+				planned[i] = int(sz)
+				totalBytes += sz
+			}
+			if err := d.checkAdditionalMemory(totalBytes, "buffered raw data"); err != nil {
+				return err
+			}
+			d.rawBufferedAll = make([]RawComponent, len(internal))
+			offsets = make([]int, len(internal))
+			for i, comp := range internal {
+				d.rawBufferedAll[i] = RawComponent{
+					Component: convertComponent(comp.Component),
+					Width:     comp.Width,
+					Height:    0,
+					Stride:    comp.Stride,
+					Pix:       make([]byte, planned[i]),
+				}
+			}
 		}
-		// Both rawBufferedRows and rawBufferedAll retain a copy of each row.
-		if err := d.checkAdditionalMemory(rowBytes*2, "buffered raw data"); err != nil {
-			return err
+
+		rowComps := make([]RawComponent, len(internal))
+		for i, comp := range internal {
+			n := len(comp.Pix)
+			if i >= len(d.rawBufferedAll) {
+				if err := d.checkAdditionalMemory(int64(n), "buffered raw data"); err != nil {
+					return err
+				}
+				pix := append([]byte(nil), comp.Pix...)
+				rc := RawComponent{
+					Component: convertComponent(comp.Component),
+					Width:     comp.Width,
+					Height:    comp.Height,
+					Stride:    comp.Stride,
+					Pix:       pix,
+				}
+				d.rawBufferedAll = append(d.rawBufferedAll, rc)
+				offsets = append(offsets, n)
+				rowComps[i] = rc
+				continue
+			}
+			off := offsets[i]
+			if off+n > len(d.rawBufferedAll[i].Pix) {
+				extra := int64(off + n - len(d.rawBufferedAll[i].Pix))
+				if err := d.checkAdditionalMemory(extra, "buffered raw data"); err != nil {
+					return err
+				}
+				grown := make([]byte, off+n)
+				copy(grown, d.rawBufferedAll[i].Pix[:off])
+				d.rawBufferedAll[i].Pix = grown
+				cur := 0
+				for rIdx := range d.rawBufferedRows {
+					if i < len(d.rawBufferedRows[rIdx]) {
+						rLen := len(d.rawBufferedRows[rIdx][i].Pix)
+						d.rawBufferedRows[rIdx][i].Pix = grown[cur : cur+rLen : cur+rLen]
+						cur += rLen
+					}
+				}
+			}
+			copy(d.rawBufferedAll[i].Pix[off:off+n], comp.Pix)
+			offsets[i] = off + n
+			d.rawBufferedAll[i].Height += comp.Height
+			rowComps[i] = RawComponent{
+				Component: d.rawBufferedAll[i].Component,
+				Width:     comp.Width,
+				Height:    comp.Height,
+				Stride:    comp.Stride,
+				Pix:       d.rawBufferedAll[i].Pix[off : off+n : off+n],
+			}
 		}
-		components := convertRawComponents(internal)
-		d.rawBufferedRows = append(d.rawBufferedRows, components)
-		d.rawBufferedAll = appendRawComponents(d.rawBufferedAll, components)
+		d.rawBufferedRows = append(d.rawBufferedRows, rowComps)
+	}
+	for i := range d.rawBufferedAll {
+		if i < len(offsets) && offsets[i] < len(d.rawBufferedAll[i].Pix) {
+			d.rawBufferedAll[i].Pix = d.rawBufferedAll[i].Pix[:offsets[i]]
+		}
 	}
 	if (d.dec.IsProgressive() || d.dec.HasMultipleScans()) && d.dec.InputComplete() {
 		d.dec.ReleaseDecodeBuffers()
@@ -189,31 +276,6 @@ func cloneRawComponents(components []RawComponent) []RawComponent {
 		out[i].Pix = append([]byte(nil), comp.Pix...)
 	}
 	return out
-}
-
-func appendRawComponents(dst, rows []RawComponent) []RawComponent {
-	if len(rows) == 0 {
-		return dst
-	}
-	if len(dst) == 0 {
-		dst = make([]RawComponent, len(rows))
-		for i, row := range rows {
-			dst[i] = row
-			dst[i].Pix = append([]byte(nil), row.Pix...)
-		}
-		return dst
-	}
-	for i, row := range rows {
-		if i >= len(dst) {
-			next := row
-			next.Pix = append([]byte(nil), row.Pix...)
-			dst = append(dst, next)
-			continue
-		}
-		dst[i].Pix = append(dst[i].Pix, row.Pix...)
-		dst[i].Height += row.Height
-	}
-	return dst
 }
 
 // ReadCoefficients returns quantized DCT coefficient blocks for each component.

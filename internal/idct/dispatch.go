@@ -19,7 +19,7 @@ type Dispatcher struct {
 // NewDispatcher builds the multiplier tables for the quantization tables of
 // the components in decode order.
 func NewDispatcher(method domain.IDCTMethod, quant [][domain.DCTSize2]int32) *Dispatcher {
-	d := &Dispatcher{method: method, limit: NewRangeLimitTable()}
+	d := &Dispatcher{method: method, limit: globalRangeLimitTable}
 	// ISLOW tables are needed for scaled blocks under every method.
 	d.islow = make([]*ISlowMultTable, len(quant))
 	for i := range quant {

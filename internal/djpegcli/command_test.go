@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -306,5 +307,63 @@ func TestCLIFlagEdgeCasesAndMaxMemoryAccounting(t *testing.T) {
 	qest, ok := estimateQuantizedCLIMemory(65500, 1, 3, output.FormatPPM, output.QuantizeOptions{Dither: output.DitherFS})
 	if !ok || qest < 3_000_000 {
 		t.Fatalf("65500x1 FS quantized memory estimate = %d (ok=%v), want >= 3_000_000", qest, ok)
+	}
+}
+
+func TestHardeningAdversarialCLIUmaskMapConflictAndSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	data := loadCLIFixture(t, "gray_8x8.jpg")
+	inPath := filepath.Join(dir, "in.jpg")
+	if err := os.WriteFile(inPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mapPath := filepath.Join(dir, "palette.ppm")
+	mapData := []byte("P6\n2 1\n255\n\x00\x00\x00\xff\xff\xff")
+	if err := os.WriteFile(mapPath, mapData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// [H7] --cpuprofile or --outfile pointing to --map must fail WITHOUT clobbering --map.
+	cmd := NewRootCommand()
+	cmd.SetArgs([]string{"--map", mapPath, "--cpuprofile", mapPath, inPath})
+	if err := cmd.Execute(); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("--map == --cpuprofile err = %v, want ErrInvalidOption", err)
+	}
+	after, _ := os.ReadFile(mapPath)
+	if !bytes.Equal(after, mapData) {
+		t.Fatal("map file was truncated/modified when --cpuprofile conflicted with --map")
+	}
+
+	cmd = NewRootCommand()
+	cmd.SetArgs([]string{"--map", mapPath, "--outfile", mapPath, inPath})
+	if err := cmd.Execute(); !errors.Is(err, djpeg.ErrInvalidOption) {
+		t.Fatalf("--map == --outfile err = %v, want ErrInvalidOption", err)
+	}
+	after, _ = os.ReadFile(mapPath)
+	if !bytes.Equal(after, mapData) {
+		t.Fatal("map file was modified when --outfile conflicted with --map")
+	}
+
+	// [M6] sameTargetPath detects identical non-existent target via symlinked parent dir,
+	// and --cpuprofile rejects a symlink target.
+	if runtime.GOOS != "windows" {
+		realDir := filepath.Join(dir, "real")
+		if err := os.Mkdir(realDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := filepath.Join(dir, "link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		outViaReal := filepath.Join(realDir, "same.out")
+		profViaLink := filepath.Join(linkDir, "same.out")
+		if !sameTargetPath(outViaReal, profViaLink) {
+			t.Fatal("sameTargetPath failed to detect symlinked parent directory collision")
+		}
+		cmd = NewRootCommand()
+		cmd.SetArgs([]string{"--outfile", outViaReal, "--cpuprofile", profViaLink, inPath})
+		if err := cmd.Execute(); !errors.Is(err, djpeg.ErrInvalidOption) {
+			t.Fatalf("symlinked parent conflict err = %v, want ErrInvalidOption", err)
+		}
 	}
 }
