@@ -3,6 +3,8 @@ package entropy
 import (
 	"encoding/binary"
 	"errors"
+	"sync"
+
 	"github.com/dh-kam/djpeg-go/internal/domain"
 )
 
@@ -13,6 +15,153 @@ var (
 	ErrHuffBadCode  = errors.New("jpeg: bad Huffman code")
 	ErrSuspension   = errors.New("jpeg: data source suspension")
 )
+
+// naturalOrder80 is a compact L1-friendly [80]uint8 mirror of domain.NaturalOrder
+// (64 zigzag positions + 16 guard entries mapping to index 63).
+var naturalOrder80 = [80]uint8{
+	0, 1, 8, 16, 9, 2, 3, 10,
+	17, 24, 32, 25, 18, 11, 4, 5,
+	12, 19, 26, 33, 40, 48, 41, 34,
+	27, 20, 13, 6, 7, 14, 21, 28,
+	35, 42, 49, 56, 57, 50, 43, 36,
+	29, 22, 15, 23, 30, 37, 44, 51,
+	58, 59, 52, 45, 38, 31, 39, 46,
+	53, 60, 61, 54, 47, 55, 62, 63,
+	63, 63, 63, 63, 63, 63, 63, 63,
+	63, 63, 63, 63, 63, 63, 63, 63,
+}
+
+// naturalOrder128 pads naturalOrder80 to 128 bytes so naturalOrder128[k&127]
+// eliminates bounds checks in the hottest AC coefficient write path.
+var naturalOrder128 = [128]uint8{
+	0, 1, 8, 16, 9, 2, 3, 10,
+	17, 24, 32, 25, 18, 11, 4, 5,
+	12, 19, 26, 33, 40, 48, 41, 34,
+	27, 20, 13, 6, 7, 14, 21, 28,
+	35, 42, 49, 56, 57, 50, 43, 36,
+	29, 22, 15, 23, 30, 37, 44, 51,
+	58, 59, 52, 45, 38, 31, 39, 46,
+	53, 60, 61, 54, 47, 55, 62, 63,
+	63, 63, 63, 63, 63, 63, 63, 63,
+	63, 63, 63, 63, 63, 63, 63, 63,
+	63, 63, 63, 63, 63, 63, 63, 63,
+	63, 63, 63, 63, 63, 63, 63, 63,
+	63, 63, 63, 63, 63, 63, 63, 63,
+	63, 63, 63, 63, 63, 63, 63, 63,
+	63, 63, 63, 63, 63, 63, 63, 63,
+	63, 63, 63, 63, 63, 63, 63, 63,
+}
+
+// extendOffset[s] = (-1 << s) + 1 for branchless MSB-aligned sign extension.
+var extendOffset = [16]int{
+	0,
+	(-1 << 1) + 1, (-1 << 2) + 1, (-1 << 3) + 1, (-1 << 4) + 1,
+	(-1 << 5) + 1, (-1 << 6) + 1, (-1 << 7) + 1, (-1 << 8) + 1,
+	(-1 << 9) + 1, (-1 << 10) + 1, (-1 << 11) + 1, (-1 << 12) + 1,
+	(-1 << 13) + 1, (-1 << 14) + 1, (-1 << 15) + 1,
+}
+
+// Prebuilt immutable ITU-T T.81 Annex K standard derived tables (read-only).
+var (
+	stdDerivedLumaDC   *DerivedHuffTable
+	stdDerivedChromaDC *DerivedHuffTable
+	stdDerivedLumaAC   *DerivedHuffTable
+	stdDerivedChromaAC *DerivedHuffTable
+)
+
+func init() {
+	makeStd := func(bits [17]uint8, vals []uint8, isDC bool) *DerivedHuffTable {
+		var h domain.HuffTable
+		h.Bits = bits
+		copy(h.HuffVal[:], vals)
+		d, err := buildDerivedHuffTable(&h, isDC)
+		if err != nil {
+			panic(err)
+		}
+		return d
+	}
+
+	stdDerivedLumaDC = makeStd(
+		[17]uint8{0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0},
+		[]uint8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+		true,
+	)
+	stdDerivedChromaDC = makeStd(
+		[17]uint8{0, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0},
+		[]uint8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+		true,
+	)
+	stdDerivedLumaAC = makeStd(
+		[17]uint8{0, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d},
+		[]uint8{
+			0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12,
+			0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+			0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08,
+			0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
+			0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16,
+			0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+			0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+			0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+			0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59,
+			0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+			0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79,
+			0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+			0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98,
+			0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+			0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6,
+			0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+			0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4,
+			0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+			0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+			0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+			0xf9, 0xfa,
+		},
+		false,
+	)
+	stdDerivedChromaAC = makeStd(
+		[17]uint8{0, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77},
+		[]uint8{
+			0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21,
+			0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+			0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91,
+			0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
+			0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34,
+			0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+			0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38,
+			0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+			0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+			0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+			0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+			0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+			0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96,
+			0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
+			0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4,
+			0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
+			0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2,
+			0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
+			0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9,
+			0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+			0xf9, 0xfa,
+		},
+		false,
+	)
+}
+
+func matchesStdHuff(htbl *domain.HuffTable, std *DerivedHuffTable) bool {
+	if htbl.Bits != std.pubStorage.Bits {
+		return false
+	}
+	n := 0
+	for l := 1; l <= 16; l++ {
+		n += int(htbl.Bits[l])
+	}
+	for i := 0; i < n; i++ {
+		if htbl.HuffVal[i] != std.pubStorage.HuffVal[i] {
+			return false
+		}
+	}
+	return true
+}
 
 // MakeDerivedHuffTable computes the derived values for a Huffman table.
 // This routine also performs some validation checks on the table.
@@ -27,11 +176,48 @@ func MakeDerivedHuffTableForClass(htbl *domain.HuffTable, isDC bool) (*DerivedHu
 	if htbl == nil {
 		return nil, ErrBadHuffTable
 	}
-	dtbl := new(DerivedHuffTable)
-	dtbl.Pub = htbl
+	if isDC {
+		if matchesStdHuff(htbl, stdDerivedLumaDC) {
+			return stdDerivedLumaDC, nil
+		}
+		if matchesStdHuff(htbl, stdDerivedChromaDC) {
+			return stdDerivedChromaDC, nil
+		}
+	} else {
+		if matchesStdHuff(htbl, stdDerivedLumaAC) {
+			return stdDerivedLumaAC, nil
+		}
+		if matchesStdHuff(htbl, stdDerivedChromaAC) {
+			return stdDerivedChromaAC, nil
+		}
+	}
+	return buildDerivedHuffTable(htbl, isDC)
+}
 
+var derivedHuffPool = sync.Pool{
+	New: func() any {
+		return new(DerivedHuffTable)
+	},
+}
+
+// ReleaseDerivedHuffTable returns a custom derived Huffman table allocated by
+// MakeDerivedHuffTableForClass to the internal pool. Prebuilt standard Annex K
+// singletons are ignored safely.
+func ReleaseDerivedHuffTable(dtbl *DerivedHuffTable) {
+	if dtbl == nil ||
+		dtbl == stdDerivedLumaDC ||
+		dtbl == stdDerivedChromaDC ||
+		dtbl == stdDerivedLumaAC ||
+		dtbl == stdDerivedChromaAC {
+		return
+	}
+	dtbl.Pub = nil
+	derivedHuffPool.Put(dtbl)
+}
+
+func buildDerivedHuffTable(htbl *domain.HuffTable, isDC bool) (*DerivedHuffTable, error) {
 	// Figure C.1: make table of Huffman code length for each symbol.
-	huffSize := make([]int, 0, 257)
+	var huffSize [257]uint8
 	p := 0
 	for l := 1; l <= 16; l++ {
 		i := int(htbl.Bits[l])
@@ -39,35 +225,33 @@ func MakeDerivedHuffTableForClass(htbl *domain.HuffTable, isDC bool) (*DerivedHu
 			return nil, ErrBadHuffTable
 		}
 		for j := 0; j < i; j++ {
-			huffSize = append(huffSize, l)
+			huffSize[p] = uint8(l)
+			p++
 		}
-		p += i
 	}
+	numSymbols := p
 	if isDC {
-		for i := 0; i < p; i++ {
+		for i := 0; i < numSymbols; i++ {
 			if htbl.HuffVal[i] > 15 {
 				return nil, ErrBadHuffTable
 			}
 		}
 	}
 
-	// Figure C.2: generate the codes themselves.
-	// We also validate that the counts represent a legal Huffman code tree.
-	huffCode := make([]uint, 257)
+	// Figure C.2: generate the codes themselves and validate the code tree.
+	var huffCode [257]uint16
 	code := uint(0)
 	si := 0
-	if len(huffSize) > 0 {
-		si = huffSize[0]
+	if numSymbols > 0 {
+		si = int(huffSize[0])
 	}
 	p = 0
-	for p < len(huffSize) {
-		for p < len(huffSize) && huffSize[p] == si {
-			huffCode[p] = code
+	for p < numSymbols {
+		for p < numSymbols && int(huffSize[p]) == si {
+			huffCode[p] = uint16(code)
 			code++
 			p++
 		}
-		// code is now 1 more than the last code used for codelength si;
-		// but it must still fit in si bits.
 		if int64(code) >= (int64(1) << uint(si)) {
 			return nil, ErrBadHuffTable
 		}
@@ -75,42 +259,80 @@ func MakeDerivedHuffTableForClass(htbl *domain.HuffTable, isDC bool) (*DerivedHu
 		si++
 	}
 
-	// Figure F.15: generate decoding tables for bit-sequential decoding.
+	dtbl := derivedHuffPool.Get().(*DerivedHuffTable)
+	dtbl.lookFast = [1 << HuffLookahead]uint16{}
+	if !isDC {
+		dtbl.acFast = [1 << HuffLookahead]int32{}
+	}
+	dtbl.pubStorage = *htbl
+	dtbl.Pub = &dtbl.pubStorage
+
+	// Figure F.15: generate decoding tables for bit-sequential decoding and
+	// 16-bit left-justified upper bounds for inline slow-path lookup.
 	p = 0
 	for l := 1; l <= 16; l++ {
 		if htbl.Bits[l] != 0 {
-			// valoffset[l] = huffval[] index of 1st symbol of code length l,
-			// minus the minimum code of length l
 			dtbl.ValOffset[l] = int32(p) - int32(huffCode[p])
 			p += int(htbl.Bits[l])
-			dtbl.MaxCode[l] = int32(huffCode[p-1])
+			mc := int32(huffCode[p-1])
+			dtbl.MaxCode[l] = mc
+			dtbl.maxCodeLJ[l] = ((mc + 1) << uint(16-l)) - 1
 		} else {
 			dtbl.MaxCode[l] = -1
+			dtbl.maxCodeLJ[l] = -1
 		}
 	}
-	dtbl.MaxCode[17] = 0xFFFFF // sentinel ensures huffDecode terminates
+	dtbl.MaxCode[17] = 0xFFFFF
+	dtbl.maxCodeLJ[17] = 0x7FFFFFFF
 
-	// Compute lookahead tables to speed up decoding.
-	// First set all entries to 0, indicating "too long";
-	// then iterate through short codes and fill in entries.
-	for i := range dtbl.LookNBits {
-		dtbl.LookNBits[i] = 0
-		dtbl.lookFast[i] = 0
-	}
-
+	// Compute symbol-only lookahead table (DC & progressive) and combined
+	// sequential AC+extra-bits lookahead table.
 	p = 0
 	for l := 1; l <= HuffLookahead; l++ {
 		for i := 0; i < int(htbl.Bits[l]); i++ {
-			// l = current code length, p = its index in huffCode & HuffVal.
-			// Generate left-justified code followed by all possible bit sequences.
-			lookBits := int(huffCode[p]) << (HuffLookahead - l)
+			base := int(huffCode[p]) << uint(HuffLookahead-l)
 			sym := htbl.HuffVal[p]
 			packed := uint16(l)<<8 | uint16(sym)
-			for ctr := 1 << (HuffLookahead - l); ctr > 0; ctr-- {
-				dtbl.LookNBits[lookBits] = l
-				dtbl.LookSym[lookBits] = sym
-				dtbl.lookFast[lookBits] = packed
-				lookBits++
+			span := 1 << uint(HuffLookahead-l)
+			for idx := base; idx < base+span; idx++ {
+				dtbl.lookFast[idx] = packed
+			}
+
+			if !isDC {
+				r := int(sym >> 4)
+				s := int(sym & 15)
+				if s != 0 {
+					if l+s <= HuffLookahead {
+						extraSpan := 1 << uint(HuffLookahead-l-s)
+						extraCount := 1 << uint(s)
+						for x := 0; x < extraCount; x++ {
+							val := int16(HuffExtend(x, s))
+							entry := (int32(val) << 16) | (int32(r) << 8) | int32(l+s)
+							start := base + x*extraSpan
+							for idx := start; idx < start+extraSpan; idx++ {
+								dtbl.acFast[idx] = entry
+							}
+						}
+					} else {
+						// Huffman-only hit: low byte 0, bits 15..8 = l, bits 23..16 = sym.
+						entry := (int32(sym) << 16) | (int32(l) << 8)
+						for idx := base; idx < base+span; idx++ {
+							dtbl.acFast[idx] = entry
+						}
+					}
+				} else if r != 15 {
+					// Sequential EOB: top 16 bits == 0, low byte == l.
+					entry := int32(l)
+					for idx := base; idx < base+span; idx++ {
+						dtbl.acFast[idx] = entry
+					}
+				} else {
+					// ZRL (0xF0): Huffman-only hit.
+					entry := (int32(sym) << 16) | (int32(l) << 8)
+					for idx := base; idx < base+span; idx++ {
+						dtbl.acFast[idx] = entry
+					}
+				}
 			}
 			p++
 		}
@@ -132,12 +354,15 @@ func fillBitBufferFlag(state *BitReadWorkingState, nbits int, unreadMarker *byte
 	if state == nil || unreadMarker == nil {
 		return false
 	}
-	const minGetBits = BitBufSize - 7 // 25 for 32-bit buffer
+	const minGetBits = BitBufSize - 7 // 57 for 64-bit buffer
 
 	getBuffer := state.GetBuffer
 	bitsLeft := state.BitsLeft
-	if bitsLeft < 0 {
+	if bitsLeft <= 0 {
 		bitsLeft = 0
+		getBuffer = 0
+	} else if bitsLeft > BitBufSize {
+		bitsLeft = BitBufSize
 	}
 
 	data := state.NextInputByte
@@ -150,48 +375,17 @@ func fillBitBufferFlag(state *BitReadWorkingState, nbits int, unreadMarker *byte
 	}
 
 	if *unreadMarker == 0 {
-		// Fast multi-byte refill when enough bytes remain and none is 0xFF.
-		// Reads the exact same number of bytes (1..4) as the byte loop below so
-		// bit-buffer and stream state stay bit-for-bit identical.
-		if bitsLeft >= 0 && bitsLeft < minGetBits && bytesInBuffer >= 4 && len(data) >= 4 {
-			switch {
-			case bitsLeft == 0:
-				v := binary.BigEndian.Uint32(data)
-				if ((^v - 0x01010101) & v & 0x80808080) == 0 {
-					state.GetBuffer = v
-					state.BitsLeft = 32
-					state.NextInputByte = data[4:]
-					state.BytesInBuffer = bytesInBuffer - 4
-					return true
-				}
-			case bitsLeft <= 8:
-				v3 := binary.BigEndian.Uint32(data) >> 8
-				if ((^v3 - 0x00010101) & v3 & 0x00808080) == 0 {
-					state.GetBuffer = (getBuffer << 24) | v3
-					state.BitsLeft = bitsLeft + 24
-					state.NextInputByte = data[3:]
-					state.BytesInBuffer = bytesInBuffer - 3
-					return true
-				}
-			case bitsLeft <= 16:
-				v2 := uint32(binary.BigEndian.Uint16(data))
-				if ((^v2 - 0x00000101) & v2 & 0x00008080) == 0 {
-					state.GetBuffer = (getBuffer << 16) | v2
-					state.BitsLeft = bitsLeft + 16
-					state.NextInputByte = data[2:]
-					state.BytesInBuffer = bytesInBuffer - 2
-					return true
-				}
-			default: // 17 <= bitsLeft <= 24
-				b0 := data[0]
-				if b0 != 0xFF {
-					state.GetBuffer = (getBuffer << 8) | uint32(b0)
-					state.BitsLeft = bitsLeft + 8
-					state.NextInputByte = data[1:]
-					state.BytesInBuffer = bytesInBuffer - 1
-					return true
-				}
+		// Fast 4-byte SWAR refill: reads the exact same number of bytes as the
+		// byte-by-byte loop below whenever no byte is 0xFF.
+		for bitsLeft <= 32 && bytesInBuffer >= 4 {
+			v := binary.BigEndian.Uint32(data)
+			if ((^v - 0x01010101) & v & 0x80808080) != 0 {
+				break
 			}
+			getBuffer |= uint64(v) << uint(32-bitsLeft)
+			bitsLeft += 32
+			data = data[4:]
+			bytesInBuffer -= 4
 		}
 
 		for bitsLeft < minGetBits {
@@ -242,7 +436,7 @@ func fillBitBufferFlag(state *BitReadWorkingState, nbits int, unreadMarker *byte
 				}
 			}
 
-			getBuffer = (getBuffer << 8) | uint32(c)
+			getBuffer |= uint64(c) << uint(56-bitsLeft)
 			bitsLeft += 8
 		}
 	}
@@ -252,7 +446,7 @@ func fillBitBufferFlag(state *BitReadWorkingState, nbits int, unreadMarker *byte
 			*insufficientData = true
 		}
 		if bitsLeft < minGetBits {
-			getBuffer <<= uint(minGetBits - bitsLeft)
+			// Lower (64 - bitsLeft) bits are already zero in MSB-aligned layout.
 			bitsLeft = minGetBits
 		}
 		if nbits > bitsLeft {
@@ -271,10 +465,8 @@ func fillBitBufferFlag(state *BitReadWorkingState, nbits int, unreadMarker *byte
 	return true
 }
 
-// huffExtendBranchless is HuffExtend without a data-dependent branch; the
-// sign of an AC coefficient is close to random, so the branch mispredicts about
-// half the time. It requires 1 <= s <= 15, which holds for AC symbols (the
-// size nibble), so (1<<s) and the subtraction cannot overflow.
+// huffExtendBranchless is HuffExtend without a data-dependent branch; kept for
+// compatibility with unit tests and progressive paths. Requires 1 <= s <= 15.
 func huffExtendBranchless(x, s int) int {
 	return x + (((x - (1 << uint(s-1))) >> 63) & ((-1 << uint(s)) + 1))
 }
@@ -286,8 +478,9 @@ func huffDecode(state *BitReadWorkingState, htbl *DerivedHuffTable, minBits int,
 	if state == nil || htbl == nil || htbl.Pub == nil || unreadMarker == nil || minBits < 1 || minBits > 16 {
 		return -1, ErrSuspension
 	}
-	if state.BitsLeft < 0 {
+	if state.BitsLeft <= 0 {
 		state.BitsLeft = 0
+		state.GetBuffer = 0
 	}
 	l := minBits
 
@@ -303,19 +496,17 @@ func huffDecode(state *BitReadWorkingState, htbl *DerivedHuffTable, minBits int,
 		}
 	}
 
-	// Fetch minBits bits
+	// Fetch minBits bits from MSB-aligned buffer
 	getBuffer := state.GetBuffer
 	bitsLeft := state.BitsLeft
-	code := int((getBuffer >> uint(bitsLeft-l)) & uint32((1<<uint(l))-1))
+	code := int(getBuffer >> uint(64-l))
+	getBuffer <<= uint(l) & 63
 	bitsLeft -= l
 
 	// Collect the rest of the Huffman code one bit at a time (Figure F.16).
 	for l <= 16 && code > int(htbl.MaxCode[l]) {
 		code <<= 1
 		if bitsLeft < 1 {
-			// Must sync state with our local variables before calling
-			// fillBitBuffer, because fillBitBuffer reads state.GetBuffer
-			// and state.BitsLeft to know what's already buffered.
 			state.GetBuffer = getBuffer
 			state.BitsLeft = bitsLeft
 			if !fillBitBufferFlag(state, 1, unreadMarker, insufficientData) || state.BitsLeft < 1 {
@@ -324,7 +515,8 @@ func huffDecode(state *BitReadWorkingState, htbl *DerivedHuffTable, minBits int,
 			getBuffer = state.GetBuffer
 			bitsLeft = state.BitsLeft
 		}
-		code |= int((getBuffer >> uint(bitsLeft-1)) & 1)
+		code |= int(getBuffer >> 63)
+		getBuffer <<= 1
 		bitsLeft--
 		l++
 	}
@@ -346,10 +538,7 @@ func huffDecode(state *BitReadWorkingState, htbl *DerivedHuffTable, minBits int,
 }
 
 // HuffDecodeFast decodes the next Huffman symbol from the bitstream using
-// the derived table. This is the hot path.
-//
-// Returns (symbol, error). On suspension or marker, returns error.
-// The state is updated in-place.
+// the derived table.
 func HuffDecodeFast(state *BitReadWorkingState, htbl *DerivedHuffTable, unreadMarker *byte) (int, error) {
 	return huffDecodeFast(state, htbl, unreadMarker, nil)
 }
@@ -358,13 +547,13 @@ func huffDecodeFast(state *BitReadWorkingState, htbl *DerivedHuffTable, unreadMa
 	if state == nil || htbl == nil || htbl.Pub == nil || unreadMarker == nil {
 		return -1, ErrSuspension
 	}
-	if state.BitsLeft < 0 {
+	if state.BitsLeft <= 0 {
 		state.BitsLeft = 0
+		state.GetBuffer = 0
 	}
 	getBuffer := state.GetBuffer
 	bitsLeft := state.BitsLeft
 
-	// Try the fast path with lookahead
 	if bitsLeft < HuffLookahead {
 		if !fillBitBufferFlag(state, 0, unreadMarker, insufficientData) {
 			return -1, ErrSuspension
@@ -372,43 +561,25 @@ func huffDecodeFast(state *BitReadWorkingState, htbl *DerivedHuffTable, unreadMa
 		getBuffer = state.GetBuffer
 		bitsLeft = state.BitsLeft
 		if bitsLeft < HuffLookahead {
-			// Slow path
 			return huffDecode(state, htbl, 1, unreadMarker, insufficientData)
 		}
 	}
 
-	// Peek at the next HuffLookahead bits
-	look := int((getBuffer >> uint(bitsLeft-HuffLookahead)) & 0xFF)
-	nb := htbl.LookNBits[look]
-	if nb != 0 {
-		// Fast path: code is nb bits long
+	entry := htbl.lookFast[getBuffer>>(64-HuffLookahead)]
+	if nb := int(entry >> 8); nb != 0 {
+		state.GetBuffer = getBuffer << (uint(nb) & 63)
 		state.BitsLeft = bitsLeft - nb
-		return int(htbl.LookSym[look]), nil
+		return int(entry & 0xFF), nil
 	}
-	// Slow path: code is longer than HuffLookahead
 	state.GetBuffer = getBuffer
 	state.BitsLeft = bitsLeft
 	return huffDecode(state, htbl, HuffLookahead+1, unreadMarker, insufficientData)
 }
 
-// decodeMCUSequential decodes one MCU's worth of Huffman-compressed
+// DecodeMCUSequential decodes one MCU's worth of Huffman-compressed
 // coefficients for sequential (non-progressive) JPEG, full-size blocks.
-// Ported from decode_mcu in jdhuff.c.
-//
-// Parameters:
-//   - state: bit reading state (updated in-place)
-//   - permState: persistent bit state to save/restore
-//   - savedState: savable state (DC values, updated in-place)
-//   - blocks: output blocks (must be pre-zeroed)
-//   - dcTables: DC Huffman tables for each block in MCU
-//   - acTables: AC Huffman tables for each block in MCU
-//   - blocksInMCU: number of blocks in this MCU
-//   - mcuMembership: component index for each block
-//   - restartInterval: restart interval (0 if none)
-//   - restartsToGo: remaining MCUs in restart interval (updated in-place)
-//   - insufficientData: set to true if we hit a marker prematurely
-//   - unreadMarker: nonzero if we hit a marker
-//   - readRestartFn: function to handle restart markers
+// Ported from decode_mcu in jdhuff.c with 64-bit MSB-aligned bit buffer and
+// combined sequential AC+extra-bits lookahead.
 func DecodeMCUSequential(
 	state *BitReadWorkingState,
 	permState *BitReadState,
@@ -423,306 +594,430 @@ func DecodeMCUSequential(
 	insufficientData *bool,
 	unreadMarker *byte,
 ) bool {
-	// Process restart marker if needed
 	if restartInterval != 0 {
 		if restartsToGo == nil || *restartsToGo <= 0 {
-			// Caller must handle restart processing
 			return false
 		}
 	}
-	if state == nil || permState == nil || savedState == nil || insufficientData == nil || unreadMarker == nil {
+	var dirty uint16
+	_, ok := DecodeMCUSequentialFast(
+		state, permState, savedState, blocks,
+		dcTables, acTables, blocksInMCU, mcuMembership,
+		&dirty, insufficientData, unreadMarker,
+	)
+	if !ok {
 		return false
 	}
-	if blocksInMCU < 0 || blocksInMCU > len(blocks) || blocksInMCU > len(dcTables) ||
-		blocksInMCU > len(acTables) || blocksInMCU > len(mcuMembership) {
-		return false
-	}
-
-	// If we've run out of data, leave the MCU set to zeroes
-	if !*insufficientData {
-		// The bit buffer and input cursor live in locals for the whole MCU;
-		// they are written back to state only around slow paths and on exit.
-		getBuffer := permState.GetBuffer
-		bitsLeft := permState.BitsLeft
-		data := state.NextInputByte
-		bytesInBuffer := state.BytesInBuffer
-		if bytesInBuffer < 0 {
-			bytesInBuffer = 0
-		}
-		if bytesInBuffer > len(data) {
-			bytesInBuffer = len(data)
-		}
-		if bitsLeft < 0 {
-			bitsLeft = 0
-		}
-		state.GetBuffer = getBuffer
-		state.BitsLeft = bitsLeft
-		state.BytesInBuffer = bytesInBuffer
-
-		saved := *savedState // copy
-		naturalOrder := domain.NaturalOrder
-		_ = naturalOrder[domain.DCTSize2+15]
-
-		for blkn := 0; blkn < blocksInMCU; blkn++ {
-			block := &blocks[blkn]
-			htbl := dcTables[blkn]
-			if htbl == nil || htbl.Pub == nil {
-				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-				state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
-				return false
-			}
-
-			// Section F.2.2.1: decode the DC coefficient difference
-			if bitsLeft < HuffLookahead && *unreadMarker == 0 && bytesInBuffer >= 4 {
-				if bitsLeft == 0 {
-					v := binary.BigEndian.Uint32(data)
-					if ((^v - 0x01010101) & v & 0x80808080) == 0 {
-						getBuffer = v
-						bitsLeft = 32
-						data = data[4:]
-						bytesInBuffer -= 4
-					}
-				} else {
-					v3 := binary.BigEndian.Uint32(data) >> 8
-					if ((^v3 - 0x00010101) & v3 & 0x00808080) == 0 {
-						getBuffer = (getBuffer << 24) | v3
-						bitsLeft += 24
-						data = data[3:]
-						bytesInBuffer -= 3
-					}
-				}
-			}
-			var s int
-			if bitsLeft >= HuffLookahead {
-				entry := htbl.lookFast[(getBuffer>>uint(bitsLeft-HuffLookahead))&0xFF]
-				if nb := int(entry >> 8); nb != 0 {
-					bitsLeft -= nb
-					s = int(entry & 0xFF)
-				} else {
-					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-					state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
-					sym, err := huffDecode(state, htbl, HuffLookahead+1, unreadMarker, insufficientData)
-					if err != nil {
-						if err != ErrHuffBadCode {
-							return false
-						}
-						sym = 0
-					}
-					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
-					data, bytesInBuffer = state.NextInputByte, state.BytesInBuffer
-					s = sym
-				}
-			} else {
-				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-				state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
-				sym, err := huffDecodeFast(state, htbl, unreadMarker, insufficientData)
-				if err != nil {
-					if err != ErrHuffBadCode {
-						return false
-					}
-					sym = 0
-				}
-				getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
-				data, bytesInBuffer = state.NextInputByte, state.BytesInBuffer
-				s = sym
-			}
-
-			var r int
-			if s > 15 {
-				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-				state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
-				return false
-			}
-			if s != 0 {
-				if bitsLeft < s {
-					if *unreadMarker == 0 && bytesInBuffer >= 4 {
-						switch {
-						case bitsLeft == 0:
-							v := binary.BigEndian.Uint32(data)
-							if ((^v - 0x01010101) & v & 0x80808080) == 0 {
-								getBuffer = v
-								bitsLeft = 32
-								data = data[4:]
-								bytesInBuffer -= 4
-							}
-						case bitsLeft <= 8:
-							v3 := binary.BigEndian.Uint32(data) >> 8
-							if ((^v3 - 0x00010101) & v3 & 0x00808080) == 0 {
-								getBuffer = (getBuffer << 24) | v3
-								bitsLeft += 24
-								data = data[3:]
-								bytesInBuffer -= 3
-							}
-						default: // 9 <= bitsLeft <= 14
-							v2 := uint32(binary.BigEndian.Uint16(data))
-							if ((^v2 - 0x00000101) & v2 & 0x00008080) == 0 {
-								getBuffer = (getBuffer << 16) | v2
-								bitsLeft += 16
-								data = data[2:]
-								bytesInBuffer -= 2
-							}
-						}
-					}
-					if bitsLeft < s {
-						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-						state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
-						if !fillBitBufferFlag(state, s, unreadMarker, insufficientData) || state.BitsLeft < s {
-							return false
-						}
-						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
-						data, bytesInBuffer = state.NextInputByte, state.BytesInBuffer
-					}
-				}
-				r = int((getBuffer >> uint(bitsLeft-s)) & uint32((1<<uint(s))-1))
-				bitsLeft -= s
-				s = huffExtendBranchless(r, s)
-			}
-
-			ci := mcuMembership[blkn]
-			if ci < 0 || ci >= len(saved.LastDCVal) {
-				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-				state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
-				return false
-			}
-			s += saved.LastDCVal[ci]
-			saved.LastDCVal[ci] = s
-			block[0] = domain.JCOEF(s)
-
-			// Section F.2.2.2: decode the AC coefficients
-			htbl = acTables[blkn]
-			if htbl == nil || htbl.Pub == nil {
-				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-				state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
-				return false
-			}
-			acLook := &htbl.lookFast
-			for k := 1; k < domain.DCTSize2; k++ {
-				if bitsLeft < HuffLookahead && *unreadMarker == 0 && bytesInBuffer >= 4 {
-					if bitsLeft == 0 {
-						v := binary.BigEndian.Uint32(data)
-						if ((^v - 0x01010101) & v & 0x80808080) == 0 {
-							getBuffer = v
-							bitsLeft = 32
-							data = data[4:]
-							bytesInBuffer -= 4
-						}
-					} else {
-						v3 := binary.BigEndian.Uint32(data) >> 8
-						if ((^v3 - 0x00010101) & v3 & 0x00808080) == 0 {
-							getBuffer = (getBuffer << 24) | v3
-							bitsLeft += 24
-							data = data[3:]
-							bytesInBuffer -= 3
-						}
-					}
-				}
-				if bitsLeft >= HuffLookahead {
-					entry := acLook[(getBuffer>>uint(bitsLeft-HuffLookahead))&0xFF]
-					if nb := int(entry >> 8); nb != 0 {
-						bitsLeft -= nb
-						s = int(entry & 0xFF)
-					} else {
-						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-						state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
-						sym, err := huffDecode(state, htbl, HuffLookahead+1, unreadMarker, insufficientData)
-						if err != nil {
-							if err != ErrHuffBadCode {
-								return false
-							}
-							sym = 0
-						}
-						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
-						data, bytesInBuffer = state.NextInputByte, state.BytesInBuffer
-						s = sym
-					}
-				} else {
-					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-					state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
-					sym, err := huffDecodeFast(state, htbl, unreadMarker, insufficientData)
-					if err != nil {
-						if err != ErrHuffBadCode {
-							return false
-						}
-						sym = 0
-					}
-					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
-					data, bytesInBuffer = state.NextInputByte, state.BytesInBuffer
-					s = sym
-				}
-
-				r = s >> 4
-				s &= 15
-
-				if s != 0 {
-					k += r
-					if bitsLeft < s {
-						if *unreadMarker == 0 && bytesInBuffer >= 4 {
-							switch {
-							case bitsLeft == 0:
-								v := binary.BigEndian.Uint32(data)
-								if ((^v - 0x01010101) & v & 0x80808080) == 0 {
-									getBuffer = v
-									bitsLeft = 32
-									data = data[4:]
-									bytesInBuffer -= 4
-								}
-							case bitsLeft <= 8:
-								v3 := binary.BigEndian.Uint32(data) >> 8
-								if ((^v3 - 0x00010101) & v3 & 0x00808080) == 0 {
-									getBuffer = (getBuffer << 24) | v3
-									bitsLeft += 24
-									data = data[3:]
-									bytesInBuffer -= 3
-								}
-							default: // 9 <= bitsLeft <= 14
-								v2 := uint32(binary.BigEndian.Uint16(data))
-								if ((^v2 - 0x00000101) & v2 & 0x00008080) == 0 {
-									getBuffer = (getBuffer << 16) | v2
-									bitsLeft += 16
-									data = data[2:]
-									bytesInBuffer -= 2
-								}
-							}
-						}
-						if bitsLeft < s {
-							state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-							state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
-							if !fillBitBufferFlag(state, s, unreadMarker, insufficientData) || state.BitsLeft < s {
-								return false
-							}
-							getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
-							data, bytesInBuffer = state.NextInputByte, state.BytesInBuffer
-						}
-					}
-					r = int((getBuffer >> uint(bitsLeft-s)) & uint32((1<<uint(s))-1))
-					bitsLeft -= s
-					s = huffExtendBranchless(r, s)
-					// Output coefficient in natural order.
-					// Extra entries in domain.NaturalOrder save us if k >= domain.DCTSize2.
-					block[naturalOrder[k]] = domain.JCOEF(s)
-				} else {
-					if r != 15 {
-						break // End of block
-					}
-					k += 15 // ZRL: skip 15 zeroes
-				}
-			}
-		}
-
-		// Completed MCU, update state
-		state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
-		state.NextInputByte, state.BytesInBuffer = data, bytesInBuffer
-		permState.GetBuffer = getBuffer
-		permState.BitsLeft = bitsLeft
-		*savedState = saved
-	}
-
-	// Account for restart interval
 	if restartInterval != 0 {
 		*restartsToGo--
 	}
-
 	return true
+}
+
+// DecodeMCUSequentialFast decodes one sequential MCU into blocks[0:blocksInMCU],
+// performing sparse block clearing driven by *dirtyMask and returning a bitmask
+// of DC-only blocks (bit b == 1 iff block b has all AC coefficients zero).
+//
+// Callers may reuse blocks across MCUs without pre-clearing as long as they
+// preserve *dirtyMask (initialized to 0 when blocks is zeroed). On return,
+// *dirtyMask has bit b set iff block b may contain non-zero AC coefficients.
+func DecodeMCUSequentialFast(
+	state *BitReadWorkingState,
+	permState *BitReadState,
+	savedState *SavableState,
+	blocks []domain.Block,
+	dcTables []*DerivedHuffTable,
+	acTables []*DerivedHuffTable,
+	blocksInMCU int,
+	mcuMembership []int,
+	dirtyMask *uint16,
+	insufficientData *bool,
+	unreadMarker *byte,
+) (dcOnlyMask uint16, ok bool) {
+	if state == nil || permState == nil || savedState == nil ||
+		dirtyMask == nil || insufficientData == nil || unreadMarker == nil {
+		return 0, false
+	}
+	if blocksInMCU < 0 || blocksInMCU > domain.MaxBlocksInMCU ||
+		blocksInMCU > len(blocks) || blocksInMCU > len(dcTables) ||
+		blocksInMCU > len(acTables) || blocksInMCU > len(mcuMembership) {
+		return 0, false
+	}
+	prevDirty := *dirtyMask
+	if *insufficientData {
+		for blkn := 0; blkn < blocksInMCU; blkn++ {
+			if prevDirty&(1<<uint(blkn)) != 0 {
+				blocks[blkn] = domain.Block{}
+			} else {
+				blocks[blkn][0] = 0
+			}
+		}
+		*dirtyMask = 0
+		return uint16((1 << uint(blocksInMCU)) - 1), true
+	}
+
+	getBuffer := permState.GetBuffer
+	bitsLeft := permState.BitsLeft
+	if bitsLeft <= 0 {
+		bitsLeft = 0
+		getBuffer = 0
+	} else if bitsLeft > BitBufSize {
+		bitsLeft = BitBufSize
+	}
+	bytesInBuffer := state.BytesInBuffer
+	if bytesInBuffer < 0 {
+		bytesInBuffer = 0
+	}
+	if bytesInBuffer > len(state.NextInputByte) {
+		bytesInBuffer = len(state.NextInputByte)
+	}
+	data := state.NextInputByte[:bytesInBuffer]
+	state.GetBuffer = getBuffer
+	state.BitsLeft = bitsLeft
+	state.BytesInBuffer = bytesInBuffer
+
+	saved := *savedState
+	var curDCOnly uint16
+	var curDirty uint16
+	var blkn int
+
+	for blkn = 0; blkn < blocksInMCU; blkn++ {
+		block := &blocks[blkn]
+		if prevDirty&(1<<uint(blkn)) != 0 {
+			*block = domain.Block{}
+		} else {
+			block[0] = 0
+		}
+		htbl := dcTables[blkn]
+		if htbl == nil || htbl.Pub == nil {
+			goto failMCU
+		}
+
+		// Ensure at least 32 bits (>= maxHuffLen(16) + maxExtra(15)) in the
+		// 64-bit MSB-aligned bit buffer with a single branchless SWAR refill.
+		if bitsLeft < 32 {
+			if *unreadMarker == 0 && len(data) >= 4 {
+				v := binary.BigEndian.Uint32(data)
+				if ((^v - 0x01010101) & v & 0x80808080) == 0 {
+					getBuffer |= uint64(v) << (uint(32-bitsLeft) & 63)
+					bitsLeft += 32
+					data = data[4:]
+				}
+			}
+			if bitsLeft < 32 && *unreadMarker == 0 && len(data) > 0 {
+				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+				state.NextInputByte, state.BytesInBuffer = data, len(data)
+				_ = fillBitBufferFlag(state, 0, unreadMarker, insufficientData)
+				getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+				data = state.NextInputByte[:state.BytesInBuffer]
+			}
+		}
+
+		// Section F.2.2.1: decode the DC coefficient difference.
+		var s int
+		if bitsLeft >= 32 {
+			entry := htbl.lookFast[getBuffer>>(64-HuffLookahead)]
+			if nb := int(entry >> 8); nb != 0 {
+				getBuffer <<= uint(nb) & 63
+				bitsLeft -= nb
+				s = int(entry & 0xFF)
+			} else {
+				code16 := int32(getBuffer >> 48)
+				l := HuffLookahead + 1
+				for code16 > htbl.maxCodeLJ[l] {
+					l++
+				}
+				if l <= 16 {
+					code := int(getBuffer >> uint(64-l))
+					getBuffer <<= uint(l) & 63
+					bitsLeft -= l
+					idx := code + int(htbl.ValOffset[l])
+					if idx >= 0 && idx < len(htbl.Pub.HuffVal) {
+						s = int(htbl.Pub.HuffVal[idx])
+					}
+				} else {
+					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+					state.NextInputByte, state.BytesInBuffer = data, len(data)
+					sym, err := huffDecode(state, htbl, HuffLookahead+1, unreadMarker, insufficientData)
+					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+					data = state.NextInputByte[:state.BytesInBuffer]
+					if err != nil {
+						if err != ErrHuffBadCode {
+							goto failMCU
+						}
+						sym = 0
+					}
+					s = sym
+				}
+			}
+			if s > 15 {
+				goto failMCU
+			}
+			if s != 0 {
+				if bitsLeft < s {
+					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+					state.NextInputByte, state.BytesInBuffer = data, len(data)
+					okFill := fillBitBufferFlag(state, s, unreadMarker, insufficientData)
+					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+					data = state.NextInputByte[:state.BytesInBuffer]
+					if !okFill || bitsLeft < s {
+						goto failMCU
+					}
+				}
+				neg := int(^int64(getBuffer) >> 63)
+				r := int(getBuffer >> (uint(64-s) & 63))
+				getBuffer <<= uint(s) & 15
+				bitsLeft -= s
+				s = r + (neg & extendOffset[s&15])
+			}
+		} else {
+			state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+			state.NextInputByte, state.BytesInBuffer = data, len(data)
+			sym, err := huffDecodeFast(state, htbl, unreadMarker, insufficientData)
+			getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+			data = state.NextInputByte[:state.BytesInBuffer]
+			if err != nil {
+				if err != ErrHuffBadCode {
+					goto failMCU
+				}
+				sym = 0
+			}
+			s = sym
+			if s > 15 {
+				goto failMCU
+			}
+			if s != 0 {
+				if bitsLeft < s {
+					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+					state.NextInputByte, state.BytesInBuffer = data, len(data)
+					okFill := fillBitBufferFlag(state, s, unreadMarker, insufficientData)
+					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+					data = state.NextInputByte[:state.BytesInBuffer]
+					if !okFill || bitsLeft < s {
+						goto failMCU
+					}
+				}
+				neg := int(^int64(getBuffer) >> 63)
+				r := int(getBuffer >> (uint(64-s) & 63))
+				getBuffer <<= uint(s) & 15
+				bitsLeft -= s
+				s = r + (neg & extendOffset[s&15])
+			}
+		}
+
+		ci := mcuMembership[blkn]
+		if ci < 0 || ci >= len(saved.LastDCVal) {
+			goto failMCU
+		}
+		s += saved.LastDCVal[ci]
+		saved.LastDCVal[ci] = s
+		block[0] = domain.JCOEF(s)
+
+		// Section F.2.2.2: decode the AC coefficients.
+		htbl = acTables[blkn]
+		if htbl == nil || htbl.Pub == nil {
+			goto failMCU
+		}
+		acFast := &htbl.acFast
+		dcOnly := false
+		for k := 1; k < domain.DCTSize2; k++ {
+			if bitsLeft < 32 {
+				if *unreadMarker == 0 && len(data) >= 4 {
+					v := binary.BigEndian.Uint32(data)
+					if ((^v - 0x01010101) & v & 0x80808080) == 0 {
+						getBuffer |= uint64(v) << (uint(32-bitsLeft) & 63)
+						bitsLeft += 32
+						data = data[4:]
+					}
+				}
+				if bitsLeft < 32 && *unreadMarker == 0 && len(data) > 0 {
+					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+					state.NextInputByte, state.BytesInBuffer = data, len(data)
+					_ = fillBitBufferFlag(state, 0, unreadMarker, insufficientData)
+					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+					data = state.NextInputByte[:state.BytesInBuffer]
+				}
+			}
+
+			if bitsLeft >= 32 {
+				e := acFast[getBuffer>>(64-HuffLookahead)]
+				if nb := int(e & 0xFF); nb != 0 {
+					getBuffer <<= uint(nb) & 63
+					bitsLeft -= nb
+					val := domain.JCOEF(e >> 16)
+					if val == 0 {
+						dcOnly = k == 1
+						break
+					}
+					k += int((e >> 8) & 15)
+					block[naturalOrder128[k&127]&63] = val
+					continue
+				}
+				if l := int((e >> 8) & 0xFF); l != 0 {
+					getBuffer <<= uint(l) & 63
+					bitsLeft -= l
+					sym := int((e >> 16) & 0xFF)
+					r := (sym >> 4) & 15
+					s = sym & 15
+					if s != 0 {
+						k += r
+						neg := int(^int64(getBuffer) >> 63)
+						v := int(getBuffer >> (uint(64-s) & 63))
+						getBuffer <<= uint(s) & 15
+						bitsLeft -= s
+						block[naturalOrder128[k&127]&63] = domain.JCOEF(v + (neg & extendOffset[s]))
+						continue
+					}
+					if r != 15 {
+						dcOnly = k == 1
+						break
+					}
+					k += 15
+					continue
+				}
+				// Long Huffman code (> HuffLookahead bits), inline via maxCodeLJ.
+				code16 := int32(getBuffer >> 48)
+				l := HuffLookahead + 1
+				for code16 > htbl.maxCodeLJ[l] {
+					l++
+				}
+				if l <= 16 {
+					code := int(getBuffer >> uint(64-l))
+					getBuffer <<= uint(l) & 63
+					bitsLeft -= l
+					idx := code + int(htbl.ValOffset[l])
+					sym := 0
+					if idx >= 0 && idx < len(htbl.Pub.HuffVal) {
+						sym = int(htbl.Pub.HuffVal[idx])
+					}
+					r := (sym >> 4) & 15
+					s = sym & 15
+					if s != 0 {
+						k += r
+						neg := int(^int64(getBuffer) >> 63)
+						v := int(getBuffer >> (uint(64-s) & 63))
+						getBuffer <<= uint(s) & 15
+						bitsLeft -= s
+						block[naturalOrder128[k&127]&63] = domain.JCOEF(v + (neg & extendOffset[s]))
+						continue
+					}
+					if r != 15 {
+						dcOnly = k == 1
+						break
+					}
+					k += 15
+					continue
+				}
+				// Corrupt code (l == 17): match jdhuff.c bit consumption via huffDecode.
+				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+				state.NextInputByte, state.BytesInBuffer = data, len(data)
+				sym, err := huffDecode(state, htbl, HuffLookahead+1, unreadMarker, insufficientData)
+				getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+				data = state.NextInputByte[:state.BytesInBuffer]
+				if err != nil {
+					if err != ErrHuffBadCode {
+						goto failMCU
+					}
+					sym = 0
+				}
+				r := (sym >> 4) & 15
+				s = sym & 15
+				if s != 0 {
+					k += r
+					if bitsLeft < s {
+						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+						state.NextInputByte, state.BytesInBuffer = data, len(data)
+						okFill := fillBitBufferFlag(state, s, unreadMarker, insufficientData)
+						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+						data = state.NextInputByte[:state.BytesInBuffer]
+						if !okFill || bitsLeft < s {
+							goto failMCU
+						}
+					}
+					neg := int(^int64(getBuffer) >> 63)
+					v := int(getBuffer >> (uint(64-s) & 63))
+					getBuffer <<= uint(s) & 15
+					bitsLeft -= s
+					block[naturalOrder128[k&127]&63] = domain.JCOEF(v + (neg & extendOffset[s]))
+					continue
+				}
+				if r != 15 {
+					dcOnly = k == 1
+					break
+				}
+				k += 15
+				continue
+			}
+
+			// Cold tail path: < 32 bits left at end of scan or right at a marker.
+			state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+			state.NextInputByte, state.BytesInBuffer = data, len(data)
+			sym, err := huffDecodeFast(state, htbl, unreadMarker, insufficientData)
+			getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+			data = state.NextInputByte[:state.BytesInBuffer]
+			if err != nil {
+				if err != ErrHuffBadCode {
+					goto failMCU
+				}
+				sym = 0
+			}
+			r := (sym >> 4) & 15
+			s = sym & 15
+			if s != 0 {
+				k += r
+				if bitsLeft < s {
+					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+					state.NextInputByte, state.BytesInBuffer = data, len(data)
+					okFill := fillBitBufferFlag(state, s, unreadMarker, insufficientData)
+					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+					data = state.NextInputByte[:state.BytesInBuffer]
+					if !okFill || bitsLeft < s {
+						goto failMCU
+					}
+				}
+				neg := int(^int64(getBuffer) >> 63)
+				v := int(getBuffer >> (uint(64-s) & 63))
+				getBuffer <<= uint(s) & 15
+				bitsLeft -= s
+				block[naturalOrder128[k&127]&63] = domain.JCOEF(v + (neg & extendOffset[s]))
+			} else {
+				if r != 15 {
+					dcOnly = k == 1
+					break
+				}
+				k += 15
+			}
+		}
+
+		if dcOnly {
+			curDCOnly |= 1 << uint(blkn)
+		} else {
+			curDirty |= 1 << uint(blkn)
+		}
+	}
+
+	state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+	state.NextInputByte, state.BytesInBuffer = data, len(data)
+	permState.GetBuffer = getBuffer
+	permState.BitsLeft = bitsLeft
+	*savedState = saved
+	*dirtyMask = curDirty
+	return curDCOnly, true
+
+failMCU:
+	curDirty |= 1 << uint(blkn)
+	for b := blkn + 1; b < blocksInMCU; b++ {
+		if prevDirty&(1<<uint(b)) != 0 {
+			blocks[b] = domain.Block{}
+		} else {
+			blocks[b][0] = 0
+		}
+		curDCOnly |= 1 << uint(b)
+	}
+	*dirtyMask = curDirty
+	state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+	state.NextInputByte, state.BytesInBuffer = data, len(data)
+	return curDCOnly, false
 }
 
 // DecodeMCUDCFirst decodes MCU for DC initial scan in progressive mode.
@@ -757,45 +1052,139 @@ func DecodeMCUDCFirst(
 	if !*insufficientData {
 		getBuffer := permState.GetBuffer
 		bitsLeft := permState.BitsLeft
-		if bitsLeft < 0 {
+		if bitsLeft <= 0 {
 			bitsLeft = 0
+			getBuffer = 0
+		} else if bitsLeft > BitBufSize {
+			bitsLeft = BitBufSize
 		}
-		state.GetBuffer = getBuffer
-		state.BitsLeft = bitsLeft
+		bytesInBuffer := state.BytesInBuffer
+		if bytesInBuffer < 0 {
+			bytesInBuffer = 0
+		}
+		if bytesInBuffer > len(state.NextInputByte) {
+			bytesInBuffer = len(state.NextInputByte)
+		}
+		data := state.NextInputByte[:bytesInBuffer]
 		saved := *savedState
 
 		for blkn := 0; blkn < blocksInMCU; blkn++ {
 			block := &blocks[blkn]
 			ci := mcuMembership[blkn]
-			if ci < 0 || ci >= len(saved.LastDCVal) || dcTables[blkn] == nil || dcTables[blkn].Pub == nil {
+			htbl := dcTables[blkn]
+			if ci < 0 || ci >= len(saved.LastDCVal) || htbl == nil || htbl.Pub == nil {
+				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+				state.NextInputByte, state.BytesInBuffer = data, len(data)
 				return false
 			}
 
-			s, err := huffDecodeFast(state, dcTables[blkn], unreadMarker, insufficientData)
-			if err != nil {
-				if err != ErrHuffBadCode {
-					return false
-				}
-				s = 0
-			}
-
-			var r int
-			if s > 15 {
-				return false
-			}
-			if s != 0 {
-				if state.BitsLeft < s {
-					if !fillBitBufferFlag(state, s, unreadMarker, insufficientData) || state.BitsLeft < s {
-						return false
+			if bitsLeft < 32 {
+				if *unreadMarker == 0 && len(data) >= 4 {
+					v := binary.BigEndian.Uint32(data)
+					if ((^v - 0x01010101) & v & 0x80808080) == 0 {
+						getBuffer |= uint64(v) << (uint(32-bitsLeft) & 63)
+						bitsLeft += 32
+						data = data[4:]
 					}
 				}
-				getBuffer = state.GetBuffer
-				bitsLeft = state.BitsLeft
-				r = int((getBuffer >> uint(bitsLeft-s)) & uint32((1<<uint(s))-1))
-				bitsLeft -= s
-				state.GetBuffer = getBuffer
-				state.BitsLeft = bitsLeft
-				s = HuffExtend(r, s)
+				if bitsLeft < 32 && *unreadMarker == 0 && len(data) > 0 {
+					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+					state.NextInputByte, state.BytesInBuffer = data, len(data)
+					_ = fillBitBufferFlag(state, 0, unreadMarker, insufficientData)
+					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+					data = state.NextInputByte[:state.BytesInBuffer]
+				}
+			}
+
+			var s int
+			if bitsLeft >= 32 {
+				entry := htbl.lookFast[getBuffer>>(64-HuffLookahead)]
+				if nb := int(entry >> 8); nb != 0 {
+					getBuffer <<= uint(nb) & 63
+					bitsLeft -= nb
+					s = int(entry & 0xFF)
+				} else {
+					code16 := int32(getBuffer >> 48)
+					l := HuffLookahead + 1
+					for code16 > htbl.maxCodeLJ[l] {
+						l++
+					}
+					if l <= 16 {
+						code := int(getBuffer >> uint(64-l))
+						getBuffer <<= uint(l) & 63
+						bitsLeft -= l
+						idx := code + int(htbl.ValOffset[l])
+						if idx >= 0 && idx < len(htbl.Pub.HuffVal) {
+							s = int(htbl.Pub.HuffVal[idx])
+						}
+					} else {
+						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+						state.NextInputByte, state.BytesInBuffer = data, len(data)
+						sym, err := huffDecode(state, htbl, HuffLookahead+1, unreadMarker, insufficientData)
+						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+						data = state.NextInputByte[:state.BytesInBuffer]
+						if err != nil {
+							if err != ErrHuffBadCode {
+								return false
+							}
+							sym = 0
+						}
+						s = sym
+					}
+				}
+				if s > 15 {
+					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+					state.NextInputByte, state.BytesInBuffer = data, len(data)
+					return false
+				}
+				if s != 0 {
+					if bitsLeft < s {
+						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+						state.NextInputByte, state.BytesInBuffer = data, len(data)
+						if !fillBitBufferFlag(state, s, unreadMarker, insufficientData) || state.BitsLeft < s {
+							return false
+						}
+						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+						data = state.NextInputByte[:state.BytesInBuffer]
+					}
+					neg := int(^int64(getBuffer) >> 63)
+					r := int(getBuffer >> (uint(64-s) & 63))
+					getBuffer <<= uint(s) & 15
+					bitsLeft -= s
+					s = r + (neg & extendOffset[s&15])
+				}
+			} else {
+				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+				state.NextInputByte, state.BytesInBuffer = data, len(data)
+				sym, err := huffDecodeFast(state, htbl, unreadMarker, insufficientData)
+				getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+				data = state.NextInputByte[:state.BytesInBuffer]
+				if err != nil {
+					if err != ErrHuffBadCode {
+						return false
+					}
+					sym = 0
+				}
+				s = sym
+				if s > 15 {
+					return false
+				}
+				if s != 0 {
+					if bitsLeft < s {
+						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+						state.NextInputByte, state.BytesInBuffer = data, len(data)
+						if !fillBitBufferFlag(state, s, unreadMarker, insufficientData) || state.BitsLeft < s {
+							return false
+						}
+						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+						data = state.NextInputByte[:state.BytesInBuffer]
+					}
+					neg := int(^int64(getBuffer) >> 63)
+					r := int(getBuffer >> (uint(64-s) & 63))
+					getBuffer <<= uint(s) & 15
+					bitsLeft -= s
+					s = r + (neg & extendOffset[s&15])
+				}
 			}
 
 			s += saved.LastDCVal[ci]
@@ -803,8 +1192,10 @@ func DecodeMCUDCFirst(
 			block[0] = domain.JCOEF(s << uint(Al))
 		}
 
-		permState.GetBuffer = state.GetBuffer
-		permState.BitsLeft = state.BitsLeft
+		state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+		state.NextInputByte, state.BytesInBuffer = data, len(data)
+		permState.GetBuffer = getBuffer
+		permState.BitsLeft = bitsLeft
 		*savedState = saved
 	}
 
@@ -816,7 +1207,8 @@ func DecodeMCUDCFirst(
 }
 
 // DecodeMCUACFirst decodes MCU for AC initial scan in progressive mode.
-// Ported from decode_mcu_AC_first in jdhuff.c.
+// Ported from decode_mcu_AC_first in jdhuff.c (uses lookFast + maxCodeLJ only;
+// never uses sequential acFast because progressive AC has EOBRUN and Al shift).
 func DecodeMCUACFirst(
 	state *BitReadWorkingState,
 	permState *BitReadState,
@@ -849,59 +1241,134 @@ func DecodeMCUACFirst(
 		} else {
 			getBuffer := permState.GetBuffer
 			bitsLeft := permState.BitsLeft
-			if bitsLeft < 0 {
+			if bitsLeft <= 0 {
 				bitsLeft = 0
+				getBuffer = 0
+			} else if bitsLeft > BitBufSize {
+				bitsLeft = BitBufSize
 			}
-			state.GetBuffer = getBuffer
-			state.BitsLeft = bitsLeft
+			bytesInBuffer := state.BytesInBuffer
+			if bytesInBuffer < 0 {
+				bytesInBuffer = 0
+			}
+			if bytesInBuffer > len(state.NextInputByte) {
+				bytesInBuffer = len(state.NextInputByte)
+			}
+			data := state.NextInputByte[:bytesInBuffer]
+			lookFast := &acTable.lookFast
+			alShift := uint(Al)
 
 			for k := Ss; k <= Se; k++ {
-				s, err := huffDecodeFast(state, acTable, unreadMarker, insufficientData)
-				if err != nil {
-					if err != ErrHuffBadCode {
-						return false
+				if bitsLeft < 32 {
+					if *unreadMarker == 0 && len(data) >= 4 {
+						v := binary.BigEndian.Uint32(data)
+						if ((^v - 0x01010101) & v & 0x80808080) == 0 {
+							getBuffer |= uint64(v) << (uint(32-bitsLeft) & 63)
+							bitsLeft += 32
+							data = data[4:]
+						}
 					}
-					s = 0
+					if bitsLeft < 32 && *unreadMarker == 0 && len(data) > 0 {
+						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+						state.NextInputByte, state.BytesInBuffer = data, len(data)
+						_ = fillBitBufferFlag(state, 0, unreadMarker, insufficientData)
+						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+						data = state.NextInputByte[:state.BytesInBuffer]
+					}
 				}
-				r := s >> 4
-				s &= 15
+
+				var sym int
+				if bitsLeft >= 32 {
+					entry := lookFast[getBuffer>>(64-HuffLookahead)]
+					if nb := int(entry >> 8); nb != 0 {
+						getBuffer <<= uint(nb) & 63
+						bitsLeft -= nb
+						sym = int(entry & 0xFF)
+					} else {
+						code16 := int32(getBuffer >> 48)
+						l := HuffLookahead + 1
+						for code16 > acTable.maxCodeLJ[l] {
+							l++
+						}
+						if l <= 16 {
+							code := int(getBuffer >> uint(64-l))
+							getBuffer <<= uint(l) & 63
+							bitsLeft -= l
+							idx := code + int(acTable.ValOffset[l])
+							if idx >= 0 && idx < len(acTable.Pub.HuffVal) {
+								sym = int(acTable.Pub.HuffVal[idx])
+							}
+						} else {
+							state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+							state.NextInputByte, state.BytesInBuffer = data, len(data)
+							s2, err := huffDecode(state, acTable, HuffLookahead+1, unreadMarker, insufficientData)
+							getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+							data = state.NextInputByte[:state.BytesInBuffer]
+							if err != nil {
+								if err != ErrHuffBadCode {
+									return false
+								}
+								s2 = 0
+							}
+							sym = s2
+						}
+					}
+				} else {
+					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+					state.NextInputByte, state.BytesInBuffer = data, len(data)
+					s2, err := huffDecodeFast(state, acTable, unreadMarker, insufficientData)
+					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+					data = state.NextInputByte[:state.BytesInBuffer]
+					if err != nil {
+						if err != ErrHuffBadCode {
+							return false
+						}
+						s2 = 0
+					}
+					sym = s2
+				}
+
+				r := (sym >> 4) & 15
+				s := sym & 15
 				if s != 0 {
 					k += r
-					if state.BitsLeft < s {
+					if bitsLeft < s {
+						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+						state.NextInputByte, state.BytesInBuffer = data, len(data)
 						if !fillBitBufferFlag(state, s, unreadMarker, insufficientData) || state.BitsLeft < s {
 							return false
 						}
+						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+						data = state.NextInputByte[:state.BytesInBuffer]
 					}
-					getBuffer = state.GetBuffer
-					bitsLeft = state.BitsLeft
-					r = int((getBuffer >> uint(bitsLeft-s)) & uint32((1<<uint(s))-1))
+					neg := int(^int64(getBuffer) >> 63)
+					v := int(getBuffer >> (uint(64-s) & 63))
+					getBuffer <<= uint(s) & 15
 					bitsLeft -= s
-					state.GetBuffer = getBuffer
-					state.BitsLeft = bitsLeft
-					s = huffExtendBranchless(r, s)
+					val := v + (neg & extendOffset[s])
 					if k <= Se {
-						block[domain.NaturalOrder[k]] = domain.JCOEF(s << uint(Al))
+						block[naturalOrder128[k&127]&63] = domain.JCOEF(val << alShift)
 					} else {
 						break
 					}
 				} else {
 					if r != 15 {
-						// EOBr
 						if r != 0 {
 							EOBRUN = 1 << uint(r)
-							if state.BitsLeft < r {
+							if bitsLeft < r {
+								state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+								state.NextInputByte, state.BytesInBuffer = data, len(data)
 								if !fillBitBufferFlag(state, r, unreadMarker, insufficientData) || state.BitsLeft < r {
 									return false
 								}
+								getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+								data = state.NextInputByte[:state.BytesInBuffer]
 							}
-							getBuffer = state.GetBuffer
-							bitsLeft = state.BitsLeft
-							nbits := r // bit count; r is reused for the extracted value
-							r = int((getBuffer >> uint(bitsLeft-nbits)) & uint32((1<<uint(nbits))-1))
+							nbits := r
+							extra := int(getBuffer >> (uint(64-nbits) & 63))
+							getBuffer <<= uint(nbits) & 15
 							bitsLeft -= nbits
-							state.GetBuffer = getBuffer
-							state.BitsLeft = bitsLeft
-							EOBRUN += uint(r)
+							EOBRUN += uint(extra)
 							EOBRUN--
 						}
 						break
@@ -910,8 +1377,10 @@ func DecodeMCUACFirst(
 				}
 			}
 
-			permState.GetBuffer = state.GetBuffer
-			permState.BitsLeft = state.BitsLeft
+			state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+			state.NextInputByte, state.BytesInBuffer = data, len(data)
+			permState.GetBuffer = getBuffer
+			permState.BitsLeft = bitsLeft
 		}
 
 		savedState.EOBRUN = EOBRUN
@@ -950,40 +1419,60 @@ func DecodeMCUDCRefine(
 
 	getBuffer := permState.GetBuffer
 	bitsLeft := permState.BitsLeft
-	if bitsLeft < 0 {
+	if bitsLeft <= 0 {
 		bitsLeft = 0
+		getBuffer = 0
+	} else if bitsLeft > BitBufSize {
+		bitsLeft = BitBufSize
 	}
-	state.GetBuffer = getBuffer
-	state.BitsLeft = bitsLeft
+	bytesInBuffer := state.BytesInBuffer
+	if bytesInBuffer < 0 {
+		bytesInBuffer = 0
+	}
+	if bytesInBuffer > len(state.NextInputByte) {
+		bytesInBuffer = len(state.NextInputByte)
+	}
+	data := state.NextInputByte[:bytesInBuffer]
 
 	p1 := domain.JCOEF(1 << uint(Al))
 	hitMarker := false
 
 	for blkn := 0; blkn < blocksInMCU; blkn++ {
-		if state.BitsLeft < 1 {
-			if !fillBitBufferFlag(state, 1, unreadMarker, &hitMarker) || state.BitsLeft < 1 {
-				return false
+		if bitsLeft < 1 {
+			if *unreadMarker == 0 && len(data) >= 4 {
+				v := binary.BigEndian.Uint32(data)
+				if ((^v - 0x01010101) & v & 0x80808080) == 0 {
+					getBuffer |= uint64(v) << (uint(32-bitsLeft) & 63)
+					bitsLeft += 32
+					data = data[4:]
+				}
 			}
-			if hitMarker {
-				// Zero-stuffed bits leave remaining DC coefficients unchanged;
-				// return false so caller latches insufficient_data.
-				permState.GetBuffer = state.GetBuffer
-				permState.BitsLeft = state.BitsLeft
-				return false
+			if bitsLeft < 1 {
+				state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+				state.NextInputByte, state.BytesInBuffer = data, len(data)
+				if !fillBitBufferFlag(state, 1, unreadMarker, &hitMarker) || state.BitsLeft < 1 {
+					return false
+				}
+				getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+				data = state.NextInputByte[:state.BytesInBuffer]
+				if hitMarker {
+					permState.GetBuffer = getBuffer
+					permState.BitsLeft = bitsLeft
+					return false
+				}
 			}
 		}
-		getBuffer = state.GetBuffer
-		bitsLeft = state.BitsLeft
-		if (getBuffer>>uint(bitsLeft-1))&1 != 0 {
+		if getBuffer>>63 != 0 {
 			blocks[blkn][0] |= p1
 		}
+		getBuffer <<= 1
 		bitsLeft--
-		state.GetBuffer = getBuffer
-		state.BitsLeft = bitsLeft
 	}
 
-	permState.GetBuffer = state.GetBuffer
-	permState.BitsLeft = state.BitsLeft
+	state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+	state.NextInputByte, state.BytesInBuffer = data, len(data)
+	permState.GetBuffer = getBuffer
+	permState.BitsLeft = bitsLeft
 
 	if restartInterval != 0 {
 		*restartsToGo--
@@ -1023,167 +1512,264 @@ func DecodeMCUACRefine(
 		p1 := domain.JCOEF(1 << uint(Al))
 		m1 := domain.JCOEF(-p1)
 
-		state.GetBuffer = permState.GetBuffer
-		bitsLeftInit := permState.BitsLeft
-		if bitsLeftInit < 0 {
-			bitsLeftInit = 0
+		getBuffer := permState.GetBuffer
+		bitsLeft := permState.BitsLeft
+		if bitsLeft <= 0 {
+			bitsLeft = 0
+			getBuffer = 0
+		} else if bitsLeft > BitBufSize {
+			bitsLeft = BitBufSize
 		}
-		state.BitsLeft = bitsLeftInit
+		bytesInBuffer := state.BytesInBuffer
+		if bytesInBuffer < 0 {
+			bytesInBuffer = 0
+		}
+		if bytesInBuffer > len(state.NextInputByte) {
+			bytesInBuffer = len(state.NextInputByte)
+		}
+		data := state.NextInputByte[:bytesInBuffer]
+		lookFast := &acTable.lookFast
 		EOBRUN := savedState.EOBRUN
 
 		var numNewNZ int
-		var newNZPos [domain.DCTSize2]int
+		var newNZPos [domain.DCTSize2]uint8
 
-		// Use a closure to implement the undo-on-failure pattern
-		// (replacing the C goto undoit pattern).
-		ok := func() bool {
-			k := Ss
+		k := Ss
+		if EOBRUN == 0 {
+			for k <= Se {
+				if bitsLeft < 32 {
+					if *unreadMarker == 0 && len(data) >= 4 {
+						v := binary.BigEndian.Uint32(data)
+						if ((^v - 0x01010101) & v & 0x80808080) == 0 {
+							getBuffer |= uint64(v) << (uint(32-bitsLeft) & 63)
+							bitsLeft += 32
+							data = data[4:]
+						}
+					}
+					if bitsLeft < 32 && *unreadMarker == 0 && len(data) > 0 {
+						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+						state.NextInputByte, state.BytesInBuffer = data, len(data)
+						_ = fillBitBufferFlag(state, 0, unreadMarker, insufficientData)
+						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+						data = state.NextInputByte[:state.BytesInBuffer]
+					}
+				}
 
-			if EOBRUN == 0 {
-				for k <= Se {
-					s, err := huffDecodeFast(state, acTable, unreadMarker, insufficientData)
+				var sym int
+				if bitsLeft >= 32 {
+					entry := lookFast[getBuffer>>(64-HuffLookahead)]
+					if nb := int(entry >> 8); nb != 0 {
+						getBuffer <<= uint(nb) & 63
+						bitsLeft -= nb
+						sym = int(entry & 0xFF)
+					} else {
+						code16 := int32(getBuffer >> 48)
+						l := HuffLookahead + 1
+						for code16 > acTable.maxCodeLJ[l] {
+							l++
+						}
+						if l <= 16 {
+							code := int(getBuffer >> uint(64-l))
+							getBuffer <<= uint(l) & 63
+							bitsLeft -= l
+							idx := code + int(acTable.ValOffset[l])
+							if idx >= 0 && idx < len(acTable.Pub.HuffVal) {
+								sym = int(acTable.Pub.HuffVal[idx])
+							}
+						} else {
+							state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+							state.NextInputByte, state.BytesInBuffer = data, len(data)
+							s2, err := huffDecode(state, acTable, HuffLookahead+1, unreadMarker, insufficientData)
+							getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+							data = state.NextInputByte[:state.BytesInBuffer]
+							if err != nil {
+								if err != ErrHuffBadCode {
+									goto undoit
+								}
+								s2 = 0
+							}
+							sym = s2
+						}
+					}
+				} else {
+					state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+					state.NextInputByte, state.BytesInBuffer = data, len(data)
+					s2, err := huffDecodeFast(state, acTable, unreadMarker, insufficientData)
+					getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+					data = state.NextInputByte[:state.BytesInBuffer]
 					if err != nil {
 						if err != ErrHuffBadCode {
-							return false
+							goto undoit
 						}
-						s = 0
+						s2 = 0
 					}
-					r := s >> 4
-					s &= 15
-					if s != 0 {
-						if s != 1 {
-							// size should always be 1 for refinement
-						}
-						if state.BitsLeft < 1 {
-							if !fillBitBufferFlag(state, 1, unreadMarker, insufficientData) || state.BitsLeft < 1 {
-								return false
-							}
-						}
-						getBuffer := state.GetBuffer
-						bitsLeft := state.BitsLeft
-						if (getBuffer>>uint(bitsLeft-1))&1 != 0 {
-							s = int(p1)
-						} else {
-							s = int(m1)
-						}
-						bitsLeft--
-						state.GetBuffer = getBuffer
-						state.BitsLeft = bitsLeft
-					} else {
-						if r != 15 {
-							EOBRUN = 1 << uint(r)
-							if r != 0 {
-								if state.BitsLeft < r {
-									if !fillBitBufferFlag(state, r, unreadMarker, insufficientData) || state.BitsLeft < r {
-										return false
-									}
-								}
-								getBuffer := state.GetBuffer
-								bitsLeft := state.BitsLeft
-								nbits := r // bit count; r is reused for the extracted value
-								r = int((getBuffer >> uint(bitsLeft-nbits)) & uint32((1<<uint(nbits))-1))
-								bitsLeft -= nbits
-								state.GetBuffer = getBuffer
-								state.BitsLeft = bitsLeft
-								EOBRUN += uint(r)
-							}
-							break
-						}
-					}
+					sym = s2
+				}
 
-					// Advance over already-nonzero coefs and r still-zero coefs
-					for {
-						thiscoef := block[domain.NaturalOrder[k]]
-						if thiscoef != 0 {
-							if state.BitsLeft < 1 {
-								if !fillBitBufferFlag(state, 1, unreadMarker, insufficientData) || state.BitsLeft < 1 {
-									return false
-								}
-							}
-							getBuffer := state.GetBuffer
-							bitsLeft := state.BitsLeft
-							if (getBuffer>>uint(bitsLeft-1))&1 != 0 {
-								if thiscoef&p1 == 0 {
-									if thiscoef >= 0 {
-										block[domain.NaturalOrder[k]] += p1
-									} else {
-										block[domain.NaturalOrder[k]] += m1
-									}
-								}
-							}
-							bitsLeft--
-							state.GetBuffer = getBuffer
-							state.BitsLeft = bitsLeft
-						} else {
-							r--
-							if r < 0 {
-								break
-							}
-						}
-						k++
-						if k > Se {
-							break
+				r := (sym >> 4) & 15
+				s := sym & 15
+				if s != 0 {
+					if bitsLeft < 1 {
+						state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+						state.NextInputByte, state.BytesInBuffer = data, len(data)
+						okFill := fillBitBufferFlag(state, 1, unreadMarker, insufficientData)
+						getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+						data = state.NextInputByte[:state.BytesInBuffer]
+						if !okFill || bitsLeft < 1 {
+							goto undoit
 						}
 					}
-					if s != 0 && k <= Se && numNewNZ < len(newNZPos) {
-						pos := domain.NaturalOrder[k]
-						block[pos] = domain.JCOEF(s)
-						newNZPos[numNewNZ] = pos
-						numNewNZ++
+					if getBuffer>>63 != 0 {
+						s = int(p1)
+					} else {
+						s = int(m1)
+					}
+					getBuffer <<= 1
+					bitsLeft--
+				} else {
+					if r != 15 {
+						EOBRUN = 1 << uint(r)
+						if r != 0 {
+							if bitsLeft < r {
+								state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+								state.NextInputByte, state.BytesInBuffer = data, len(data)
+								okFill := fillBitBufferFlag(state, r, unreadMarker, insufficientData)
+								getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+								data = state.NextInputByte[:state.BytesInBuffer]
+								if !okFill || bitsLeft < r {
+									goto undoit
+								}
+							}
+							nbits := r
+							extra := int(getBuffer >> (uint(64-nbits) & 63))
+							getBuffer <<= uint(nbits) & 15
+							bitsLeft -= nbits
+							EOBRUN += uint(extra)
+						}
+						break
+					}
+				}
+
+				// Advance over already-nonzero coefs and r still-zero coefs
+				for {
+					pos := naturalOrder128[k&127] & 63
+					thiscoef := block[pos]
+					if thiscoef != 0 {
+						if bitsLeft < 1 {
+							if *unreadMarker == 0 && len(data) >= 4 {
+								v := binary.BigEndian.Uint32(data)
+								if ((^v - 0x01010101) & v & 0x80808080) == 0 {
+									getBuffer |= uint64(v) << (uint(32-bitsLeft) & 63)
+									bitsLeft += 32
+									data = data[4:]
+								}
+							}
+							if bitsLeft < 1 {
+								state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+								state.NextInputByte, state.BytesInBuffer = data, len(data)
+								okFill := fillBitBufferFlag(state, 1, unreadMarker, insufficientData)
+								getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+								data = state.NextInputByte[:state.BytesInBuffer]
+								if !okFill || bitsLeft < 1 {
+									goto undoit
+								}
+							}
+						}
+						if getBuffer>>63 != 0 {
+							if thiscoef&p1 == 0 {
+								if thiscoef >= 0 {
+									block[pos] += p1
+								} else {
+									block[pos] += m1
+								}
+							}
+						}
+						getBuffer <<= 1
+						bitsLeft--
+					} else {
+						r--
+						if r < 0 {
+							break
+						}
 					}
 					k++
 					if k > Se {
 						break
 					}
 				}
-			}
-
-			if EOBRUN != 0 {
-				for k <= Se {
-					thiscoef := block[domain.NaturalOrder[k]]
-					if thiscoef != 0 {
-						if state.BitsLeft < 1 {
-							if !fillBitBufferFlag(state, 1, unreadMarker, insufficientData) || state.BitsLeft < 1 {
-								return false
-							}
-						}
-						getBuffer := state.GetBuffer
-						bitsLeft := state.BitsLeft
-						if (getBuffer>>uint(bitsLeft-1))&1 != 0 {
-							if thiscoef&p1 == 0 {
-								if thiscoef >= 0 {
-									block[domain.NaturalOrder[k]] += p1
-								} else {
-									block[domain.NaturalOrder[k]] += m1
-								}
-							}
-						}
-						bitsLeft--
-						state.GetBuffer = getBuffer
-						state.BitsLeft = bitsLeft
-					}
-					k++
+				if s != 0 && k <= Se && numNewNZ < len(newNZPos) {
+					pos := naturalOrder128[k&127] & 63
+					block[pos] = domain.JCOEF(s)
+					newNZPos[numNewNZ] = pos
+					numNewNZ++
 				}
-				EOBRUN--
+				k++
+				if k > Se {
+					break
+				}
 			}
-
-			return true
-		}()
-
-		if !ok {
-			// Re-zero any output coefficients that we made newly nonzero
-			for numNewNZ > 0 {
-				numNewNZ--
-				block[newNZPos[numNewNZ]] = 0
-			}
-			return false
 		}
 
-		permState.GetBuffer = state.GetBuffer
-		permState.BitsLeft = state.BitsLeft
+		if EOBRUN != 0 {
+			for k <= Se {
+				pos := naturalOrder128[k&127] & 63
+				thiscoef := block[pos]
+				if thiscoef != 0 {
+					if bitsLeft < 1 {
+						if *unreadMarker == 0 && len(data) >= 4 {
+							v := binary.BigEndian.Uint32(data)
+							if ((^v - 0x01010101) & v & 0x80808080) == 0 {
+								getBuffer |= uint64(v) << (uint(32-bitsLeft) & 63)
+								bitsLeft += 32
+								data = data[4:]
+							}
+						}
+						if bitsLeft < 1 {
+							state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+							state.NextInputByte, state.BytesInBuffer = data, len(data)
+							okFill := fillBitBufferFlag(state, 1, unreadMarker, insufficientData)
+							getBuffer, bitsLeft = state.GetBuffer, state.BitsLeft
+							data = state.NextInputByte[:state.BytesInBuffer]
+							if !okFill || bitsLeft < 1 {
+								goto undoit
+							}
+						}
+					}
+					if getBuffer>>63 != 0 {
+						if thiscoef&p1 == 0 {
+							if thiscoef >= 0 {
+								block[pos] += p1
+							} else {
+								block[pos] += m1
+							}
+						}
+					}
+					getBuffer <<= 1
+					bitsLeft--
+				}
+				k++
+			}
+			EOBRUN--
+		}
+
+		state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+		state.NextInputByte, state.BytesInBuffer = data, len(data)
+		permState.GetBuffer = getBuffer
+		permState.BitsLeft = bitsLeft
 		savedState.EOBRUN = EOBRUN
+		goto done
+
+	undoit:
+		state.GetBuffer, state.BitsLeft = getBuffer, bitsLeft
+		state.NextInputByte, state.BytesInBuffer = data, len(data)
+		for numNewNZ > 0 {
+			numNewNZ--
+			block[newNZPos[numNewNZ]] = 0
+		}
+		return false
 	}
 
+done:
 	if restartInterval != 0 {
 		*restartsToGo--
 	}
@@ -1208,18 +1794,9 @@ func GetBits(state *BitReadWorkingState, n int) int {
 	if state == nil || n <= 0 || n > 32 || state.BitsLeft < n {
 		return 0
 	}
-	getBuffer := state.GetBuffer
-	bitsLeft := state.BitsLeft
-	var mask uint32
-	if n == 32 {
-		mask = ^uint32(0)
-	} else {
-		mask = uint32((1 << uint(n)) - 1)
-	}
-	val := int((getBuffer >> uint(bitsLeft-n)) & mask)
-	bitsLeft -= n
-	state.GetBuffer = getBuffer
-	state.BitsLeft = bitsLeft
+	val := int(state.GetBuffer >> uint(64-n))
+	state.GetBuffer <<= uint(n) & 63
+	state.BitsLeft -= n
 	return val
 }
 
@@ -1228,11 +1805,5 @@ func PeekBits(state *BitReadWorkingState, n int) int {
 	if state == nil || n <= 0 || n > 32 || state.BitsLeft < n {
 		return 0
 	}
-	var mask uint32
-	if n == 32 {
-		mask = ^uint32(0)
-	} else {
-		mask = uint32((1 << uint(n)) - 1)
-	}
-	return int((state.GetBuffer >> uint(state.BitsLeft-n)) & mask)
+	return int(state.GetBuffer >> uint(64-n))
 }

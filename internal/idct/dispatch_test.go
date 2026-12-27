@@ -94,3 +94,54 @@ func TestDispatcherWritesAtColumnOffset(t *testing.T) {
 		t.Fatal("nothing written at the requested column")
 	}
 }
+
+func TestDispatcherBlockFlatMatchesBlock(t *testing.T) {
+	quants := [][domain.DCTSize2]int32{
+		flatQuant(),
+		func() [domain.DCTSize2]int32 {
+			var q [domain.DCTSize2]int32
+			for i := range q {
+				q[i] = 65535
+			}
+			return q
+		}(),
+	}
+	dcOnlyBlock := make([]domain.JCOEF, domain.DCTSize2)
+	dcOnlyBlock[0] = -123
+
+	for qi, q := range quants {
+		for _, m := range []domain.IDCTMethod{domain.IDCTISlow, domain.IDCTIFast, domain.IDCTFloat} {
+			d := NewDispatcher(m, [][domain.DCTSize2]int32{q})
+			for _, dims := range [][2]int{{8, 8}, {16, 16}, {4, 4}} {
+				rH, rW := dims[0], dims[1]
+				stride := rW + 7
+				for _, tc := range []struct {
+					name   string
+					coef   []domain.JCOEF
+					dcOnly bool
+				}{
+					{"full", testBlock(), false},
+					{"dcOnly", dcOnlyBlock, true},
+					{"dcFull", dcOnlyBlock, false},
+				} {
+					ref := rows(rH, stride)
+					d.Block(0, tc.coef, ref, 3, rH, rW)
+
+					flat := make([]byte, rH*stride)
+					d.BlockFlat(0, tc.coef, flat[3:], stride, rH, rW, tc.dcOnly)
+
+					for r := 0; r < rH; r++ {
+						for c := 0; c < rW; c++ {
+							got := flat[r*stride+3+c]
+							want := ref[r][3+c]
+							if got != want {
+								t.Fatalf("q=%d method=%d %dx%d %s at (%d,%d): got %d want %d",
+									qi, m, rH, rW, tc.name, r, c, got, want)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}

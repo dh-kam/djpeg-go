@@ -8,7 +8,7 @@ import (
 )
 
 func (dec *Decoder) ReadScanlines(scanlines [][]uint8) (int, error) {
-	return dec.p.ReadScanlines(scanlines)
+	return dec.readScanlines(scanlines)
 }
 
 func (dec *Decoder) readScanlines(scanlines [][]uint8) (int, error) {
@@ -26,13 +26,28 @@ func (dec *Decoder) readScanlines(scanlines [][]uint8) (int, error) {
 	maxLines := len(scanlines)
 	rowsRead := 0
 	if dec.streaming {
+		rowsPerIMCU := dec.streamRowsPerIMCU
+		lookahead := dec.streamLookahead
+		totalIMCURows := dec.totalIMCURows
+		curIMCU := dec.streamCurIMCU
+		nextBound := dec.streamNextBoundary
+		if scanline < nextBound-rowsPerIMCU || scanline >= nextBound+rowsPerIMCU {
+			curIMCU = scanline / rowsPerIMCU
+			nextBound = (curIMCU + 1) * rowsPerIMCU
+		}
 		for rowsRead < maxLines && scanline < outputHeight {
-			needIMCURow := scanline/dec.streamRowsPerIMCU + dec.streamLookahead
-			if needIMCURow >= dec.totalIMCURows {
-				needIMCURow = dec.totalIMCURows - 1
+			if scanline >= nextBound {
+				curIMCU++
+				nextBound += rowsPerIMCU
+			}
+			needIMCURow := curIMCU + lookahead
+			if needIMCURow >= totalIMCURows {
+				needIMCURow = totalIMCURows - 1
 			}
 			for dec.currentIMCURow <= needIMCURow {
 				if err := dec.decodeIMCURow(); err != nil {
+					dec.streamCurIMCU = curIMCU
+					dec.streamNextBoundary = nextBound
 					if rowsRead > 0 {
 						dec.p.AdvanceOutputScanline(rowsRead)
 					}
@@ -44,12 +59,14 @@ func (dec *Decoder) readScanlines(scanlines [][]uint8) (int, error) {
 			rowsRead++
 			scanline++
 		}
+		dec.streamCurIMCU = curIMCU
+		dec.streamNextBoundary = nextBound
 		if rowsRead > 0 {
 			dec.p.AdvanceOutputScanline(rowsRead)
 		}
-		if dec.currentIMCURow >= dec.totalIMCURows && !dec.allDecoded {
+		if dec.currentIMCURow >= totalIMCURows && !dec.allDecoded {
 			dec.allDecoded = true
-			dec.mcu = nil
+			dec.releaseMCU()
 			dec.releaseScanData()
 		}
 		return rowsRead, nil
@@ -62,7 +79,7 @@ func (dec *Decoder) readScanlines(scanlines [][]uint8) (int, error) {
 			dec.currentIMCURow++
 		}
 		dec.allDecoded = true
-		dec.mcu = nil
+		dec.releaseMCU()
 		dec.releaseScanData()
 		dec.rowGroupCtr = 0
 		dec.rowGroupsAvail = outputHeight
@@ -192,21 +209,56 @@ func (dec *Decoder) ReleaseDecodeBuffers() {
 	dec.releaseDecodeBuffers()
 }
 
+func (dec *Decoder) releaseMCU() {
+	if r, ok := dec.mcu.(releasableMCUDecoder); ok {
+		r.Release()
+	}
+	dec.mcu = nil
+	dec.fastMCU = nil
+}
+
 func (dec *Decoder) releaseDecodeBuffers() {
 	dec.scan = scanLayout{}
-	dec.mcu = nil
+	dec.releaseMCU()
 	dec.releaseScanData()
 	dec.idct = nil
+	dec.flatIDCT = nil
 	dec.outputBuf = [16]domain.BlockRow{}
 	dec.blocks = nil
+	dec.mcuDirty = 0
 	dec.quantTables = nil
 	dec.renderer = nil
 	dec.windowRenderer = nil
 	dec.componentBuf = nil
+	dec.compFlat = nil
+	dec.compStride = nil
 	dec.planeHeights = nil
+	dec.componentBufArr = [domain.MaxCompsInScan][][]byte{}
+	dec.compFlatArr = [domain.MaxCompsInScan][]byte{}
+	dec.compStrideArr = [domain.MaxCompsInScan]int{}
+	dec.planeHeightsArr = [domain.MaxCompsInScan]int{}
+	if dec.streamRowsPoolPtr != nil {
+		rows := *dec.streamRowsPoolPtr
+		clear(rows)
+		if cap(rows) <= maxPooledStreamRows {
+			*dec.streamRowsPoolPtr = rows[:0]
+			streamRowsPool.Put(dec.streamRowsPoolPtr)
+		}
+		dec.streamRowsPoolPtr = nil
+	}
+	if dec.streamFlatPoolPtr != nil {
+		flat := *dec.streamFlatPoolPtr
+		if cap(flat) <= maxPooledStreamFlatBytes {
+			*dec.streamFlatPoolPtr = flat[:0]
+			streamFlatPool.Put(dec.streamFlatPoolPtr)
+		}
+		dec.streamFlatPoolPtr = nil
+	}
 	dec.streaming = false
 	dec.streamLookahead = 0
 	dec.streamRowsPerIMCU = 0
+	dec.streamCurIMCU = 0
+	dec.streamNextBoundary = 0
 	dec.outputHeight = 0
 	dec.rowGroupCtr = 0
 	dec.rowGroupsAvail = 0

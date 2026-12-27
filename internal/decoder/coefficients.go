@@ -39,14 +39,19 @@ func (dec *Decoder) ReadCoefficients() ([]CoefficientComponent, error) {
 	if err := dec.prepareScan(); err != nil {
 		return nil, err
 	}
-	dec.blocks = make([]domain.Block, dec.scan.BlocksInMCU)
+	if dec.scan.BlocksInMCU <= len(dec.blocksBuf) {
+		dec.blocksBuf = [domain.MaxBlocksInMCU]domain.Block{}
+		dec.blocks = dec.blocksBuf[:dec.scan.BlocksInMCU]
+	} else {
+		dec.blocks = make([]domain.Block, dec.scan.BlocksInMCU)
+	}
 
 	if err := dec.readScanData(); err != nil {
 		dec.failDecompress()
 		return nil, err
 	}
 	defer func() {
-		dec.mcu = nil
+		dec.releaseMCU()
 		dec.releaseScanData()
 	}()
 	dec.mcu.Start(dec.scanData)
@@ -132,13 +137,59 @@ func (dec *Decoder) decodeScanToCoefficients(out []CoefficientComponent) error {
 		return err
 	}
 	defer func() {
-		dec.mcu = nil
+		dec.releaseMCU()
 		dec.releaseScanData()
 	}()
 	if len(dec.blocks) < dec.scan.BlocksInMCU {
-		dec.blocks = make([]domain.Block, dec.scan.BlocksInMCU)
+		if dec.scan.BlocksInMCU <= len(dec.blocksBuf) {
+			dec.blocks = dec.blocksBuf[:dec.scan.BlocksInMCU]
+		} else {
+			dec.blocks = make([]domain.Block, dec.scan.BlocksInMCU)
+		}
 	}
 	dec.mcu.Start(dec.scanData)
+	progressive := dec.p.FrameInfo().Progressive
+
+	// Fast path for single-block progressive scans (all AC scans and single-comp
+	// DC scans): decode directly in place into the component coefficient slice.
+	// Never used for non-progressive multi-scan streams, which require cleared blocks.
+	if progressive && dec.scan.BlocksInMCU == 1 && dec.scan.CompsInScan == 1 {
+		comp := &dec.scan.Comps[0]
+		if comp.Valid && comp.ComponentIndex >= 0 && comp.ComponentIndex < len(out) &&
+			comp.MCUWidth == 1 && comp.MCUHeight == 1 {
+			dst := &out[comp.ComponentIndex]
+			scratch := dec.blocks[:1]
+			widthInBlocks := dst.WidthInBlocks
+			heightInBlocks := dst.HeightInBlocks
+			mcusPerRow := dec.scan.MCUsPerRow
+			for dec.currentIMCURow = 0; dec.currentIMCURow < dec.scan.MCURowsInScan; dec.currentIMCURow++ {
+				if err := dec.checkContext(); err != nil {
+					return err
+				}
+				blockY := dec.currentIMCURow
+				rowBase := blockY * widthInBlocks
+				for mcuCol := 0; mcuCol < mcusPerRow; mcuCol++ {
+					if mcuCol&63 == 63 {
+						if err := dec.checkContext(); err != nil {
+							return err
+						}
+					}
+					if blockY < heightInBlocks && mcuCol < widthInBlocks {
+						idx := rowBase + mcuCol
+						if err := dec.mcu.DecodeMCU(dst.Blocks[idx : idx+1]); err != nil {
+							return err
+						}
+					} else {
+						scratch[0] = domain.Block{}
+						if err := dec.mcu.DecodeMCU(scratch); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			return nil
+		}
+	}
 
 	for dec.currentIMCURow = 0; dec.currentIMCURow < dec.scan.MCURowsInScan; dec.currentIMCURow++ {
 		if err := dec.checkContext(); err != nil {
@@ -150,7 +201,7 @@ func (dec *Decoder) decodeScanToCoefficients(out []CoefficientComponent) error {
 					return err
 				}
 			}
-			if err := dec.decodeProgressiveCoefficientMCU(out, mcuCol); err != nil {
+			if err := dec.decodeProgressiveCoefficientMCU(out, mcuCol, progressive); err != nil {
 				return err
 			}
 		}
@@ -158,9 +209,9 @@ func (dec *Decoder) decodeScanToCoefficients(out []CoefficientComponent) error {
 	return nil
 }
 
-func (dec *Decoder) decodeProgressiveCoefficientMCU(out []CoefficientComponent, mcuCol int) error {
+func (dec *Decoder) decodeProgressiveCoefficientMCU(out []CoefficientComponent, mcuCol int, progressive bool) error {
 	blocks := dec.blocks[:dec.scan.BlocksInMCU]
-	if dec.p.FrameInfo().Progressive {
+	if progressive {
 		dec.loadCoefficientMCUBlocks(out, blocks, mcuCol)
 	} else {
 		// Sequential multi-scan decoders assume pre-zeroed blocks; loading
@@ -176,9 +227,7 @@ func (dec *Decoder) decodeProgressiveCoefficientMCU(out []CoefficientComponent, 
 }
 
 func (dec *Decoder) loadCoefficientMCUBlocks(out []CoefficientComponent, blocks []domain.Block, mcuCol int) {
-	for i := range blocks {
-		blocks[i] = domain.Block{}
-	}
+	clear(blocks)
 	blkIdx := 0
 	for ci := 0; ci < dec.scan.CompsInScan; ci++ {
 		comp := &dec.scan.Comps[ci]
@@ -196,7 +245,7 @@ func (dec *Decoder) loadCoefficientMCUBlocks(out []CoefficientComponent, blocks 
 				blockX := mcuCol*comp.MCUWidth + xIndex
 				blockIndex := blkIdx + xIndex
 				if blockY < src.HeightInBlocks && blockX < src.WidthInBlocks && blockIndex < len(blocks) {
-					copy(blocks[blockIndex][:], src.Blocks[blockY*src.WidthInBlocks+blockX][:])
+					blocks[blockIndex] = src.Blocks[blockY*src.WidthInBlocks+blockX]
 				}
 			}
 			blkIdx += comp.MCUWidth
@@ -275,9 +324,8 @@ func (dec *Decoder) routeCoefficientBlocks(out []CoefficientComponent, blocks []
 				if blkIdx+xIndex >= len(blocks) {
 					continue
 				}
-				srcBlock := blocks[blkIdx+xIndex]
 				if blockY < dst.HeightInBlocks && blockX < dst.WidthInBlocks {
-					copy(dst.Blocks[blockY*dst.WidthInBlocks+blockX][:], srcBlock[:])
+					dst.Blocks[blockY*dst.WidthInBlocks+blockX] = blocks[blkIdx+xIndex]
 				}
 			}
 			blkIdx += comp.MCUWidth

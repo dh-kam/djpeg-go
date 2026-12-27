@@ -48,12 +48,7 @@ func DecodeRasterWithOptions(r io.Reader, opts *Options) (*Raster, error) {
 		return nil, fmt.Errorf("%w: raw data output requires DecodeRawComponents or Decoder.ReadRawData", ErrInvalidOption)
 	}
 	dec := newDecoderWithOptions(r, options)
-	finished := false
-	defer func() {
-		if !finished {
-			dec.Abort()
-		}
-	}()
+	defer dec.Abort()
 	if _, err := dec.ReadHeader(); err != nil {
 		return nil, err
 	}
@@ -76,13 +71,15 @@ func DecodeRasterWithOptions(r io.Reader, opts *Options) (*Raster, error) {
 				return nil, fmt.Errorf("%w: buffered image output suspended", ErrInvalidOption)
 			}
 		}
-		for y := 0; y < cfg.Height; y++ {
-			if options.Context != nil {
-				if err := options.Context.Err(); err != nil {
-					return nil, wrapDecodeError("read scanlines", err)
+		if options.Context != nil || options.ProgressMonitor != nil {
+			for y := 0; y < cfg.Height; y++ {
+				if options.Context != nil {
+					if err := options.Context.Err(); err != nil {
+						return nil, wrapDecodeError("read scanlines", err)
+					}
 				}
+				dec.reportProgress(y, cfg.Height)
 			}
-			dec.reportProgress(y, cfg.Height)
 		}
 		raster := dec.scaled
 		if cfg.PixelFormat == PixelFormatIndexed8 {
@@ -99,7 +96,6 @@ func DecodeRasterWithOptions(r io.Reader, opts *Options) (*Raster, error) {
 		if err := dec.Finish(); err != nil {
 			return nil, err
 		}
-		finished = true
 		return raster, nil
 	}
 
@@ -121,15 +117,38 @@ func DecodeRasterWithOptions(r io.Reader, opts *Options) (*Raster, error) {
 			return nil, fmt.Errorf("%w: buffered image output suspended", ErrInvalidOption)
 		}
 	}
-	rowSlice := make([][]byte, 1)
-	for y := 0; y < cfg.Height; y++ {
-		rowSlice[0] = raster.Pix[y*raster.Stride : y*raster.Stride+raster.Stride]
-		n, err := dec.ReadScanlines(rowSlice)
-		if err != nil {
-			return nil, err
+	if options.ProgressMonitor != nil {
+		var rowSlice [1][]byte
+		for y := 0; y < cfg.Height; y++ {
+			off := y * raster.Stride
+			rowSlice[0] = raster.Pix[off : off+raster.Stride]
+			n, err := dec.ReadScanlines(rowSlice[:])
+			if err != nil {
+				return nil, err
+			}
+			if n == 0 {
+				break
+			}
 		}
-		if n == 0 {
-			break
+	} else {
+		var rowBatch [32][]byte
+		for y := 0; y < cfg.Height; {
+			step := cfg.Height - y
+			if step > len(rowBatch) {
+				step = len(rowBatch)
+			}
+			for i := 0; i < step; i++ {
+				off := (y + i) * raster.Stride
+				rowBatch[i] = raster.Pix[off : off+raster.Stride]
+			}
+			n, err := dec.ReadScanlines(rowBatch[:step])
+			if err != nil {
+				return nil, err
+			}
+			if n == 0 {
+				break
+			}
+			y += n
 		}
 	}
 	if options.BufferedImage {
@@ -142,7 +161,6 @@ func DecodeRasterWithOptions(r io.Reader, opts *Options) (*Raster, error) {
 	if err := dec.Finish(); err != nil {
 		return nil, err
 	}
-	finished = true
 	return raster, nil
 }
 
@@ -163,12 +181,7 @@ func DecodeRawComponentsWithOptions(r io.Reader, opts *Options) ([]RawComponent,
 	options := optionsFromPointer(opts)
 	options.RawDataOut = true
 	dec := newDecoderWithOptions(r, options)
-	finished := false
-	defer func() {
-		if !finished {
-			dec.Abort()
-		}
-	}()
+	defer dec.Abort()
 	if _, err := dec.ReadHeader(); err != nil {
 		return nil, Config{}, err
 	}
@@ -197,7 +210,6 @@ func DecodeRawComponentsWithOptions(r io.Reader, opts *Options) ([]RawComponent,
 	if err := dec.FinishDecompress(); err != nil {
 		return nil, Config{}, err
 	}
-	finished = true
 	return components, cfg, nil
 }
 
@@ -239,5 +251,6 @@ func DecodeRasterConfigWithOptions(r io.Reader, opts *Options) (Config, error) {
 		return Config{}, fmt.Errorf("%w: source reader must not be nil", ErrInvalidOption)
 	}
 	dec := newDecoderWithOptions(r, optionsFromPointer(opts))
+	defer dec.Abort()
 	return dec.ReadHeader()
 }

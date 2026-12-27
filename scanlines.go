@@ -24,7 +24,10 @@ func (d *Decoder) ReadScanlines(rows [][]byte) (int, error) {
 	if d.opts.BufferedImage && !d.outputPass {
 		return 0, fmt.Errorf("%w: buffered image output requires StartOutput", ErrInvalidOption)
 	}
-	cfg := d.OutputConfig()
+	cfg := &d.output
+	if cfg.Width == 0 && cfg.Height == 0 {
+		cfg = &d.header
+	}
 	if cfg.Stride > 0 {
 		for i, row := range rows {
 			if len(row) < cfg.Stride {
@@ -32,7 +35,9 @@ func (d *Decoder) ReadScanlines(rows [][]byte) (int, error) {
 			}
 		}
 	}
-	d.reportProgress(d.OutputScanline(), cfg.Height)
+	if d.opts.ProgressMonitor != nil {
+		d.reportProgress(d.OutputScanline(), cfg.Height)
+	}
 	if d.scaled != nil {
 		rowsRead := 0
 		for rowsRead < len(rows) && d.scaledNextRow < d.scaled.Rect.Dy() {
@@ -331,20 +336,29 @@ func (d *Decoder) readAndScaleStartedDecoder(base Config, width, height int) (*R
 	if raster.Format == PixelFormatUnknown {
 		return nil, fmt.Errorf("%w: raster dimensions %dx%d overflow", ErrMemoryLimit, base.Width, base.Height)
 	}
-	for y := 0; y < base.Height; y++ {
+	var rowBatch [32][]byte
+	for y := 0; y < base.Height; {
 		if d.opts.Context != nil {
 			if err := d.opts.Context.Err(); err != nil {
 				return nil, wrapDecodeError("read scanlines", err)
 			}
 		}
-		row := raster.Pix[y*raster.Stride : y*raster.Stride+raster.Stride]
-		n, err := d.dec.ReadScanlines([][]byte{row})
+		step := base.Height - y
+		if step > len(rowBatch) {
+			step = len(rowBatch)
+		}
+		for i := 0; i < step; i++ {
+			off := (y + i) * raster.Stride
+			rowBatch[i] = raster.Pix[off : off+raster.Stride]
+		}
+		n, err := d.dec.ReadScanlines(rowBatch[:step])
 		if err != nil {
 			return nil, wrapDecodeError("read scanlines", err)
 		}
 		if n == 0 {
 			break
 		}
+		y += n
 	}
 	if err := d.dec.FinishDecompress(); err != nil {
 		return nil, wrapDecodeError("finish decompress", err)

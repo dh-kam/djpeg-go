@@ -174,11 +174,32 @@ type mcuDecoder interface {
 	DecodeMCU(blocks []domain.Block) error
 }
 
+// fastSequentialMCUDecoder is optionally implemented by mcuDecoder adapters
+// that can decode a sequential MCU with sparse block clearing and report a
+// bitmask of DC-only blocks so IDCT can take its fast DC-only fill path.
+type fastSequentialMCUDecoder interface {
+	CanFastSequential() bool
+	DecodeMCUFast(blocks []domain.Block, dirtyMask *uint16) (uint16, error)
+}
+
+// releasableMCUDecoder is optionally implemented by mcuDecoder adapters that
+// hold pooled derived tables to return when the scan finishes.
+type releasableMCUDecoder interface {
+	Release()
+}
+
 // blockTransformer dequantizes and inverse transforms coefficient blocks.
 type blockTransformer interface {
 	// Block transforms the block of component comp into the rows of out
 	// starting at column col; rows and cols are the scaled block size.
 	Block(comp int, coef []domain.JCOEF, out []domain.BlockRow, col, rows, cols int)
+}
+
+// flatBlockTransformer is optionally implemented by blockTransformer adapters
+// that can transform directly into a contiguous plane slice with constant row
+// stride and a DC-only shortcut.
+type flatBlockTransformer interface {
+	BlockFlat(comp int, coef []domain.JCOEF, dst []byte, stride, rows, cols int, dcOnly bool)
 }
 
 // rowRenderer upsamples and color converts component planes into output rows.

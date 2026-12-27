@@ -377,9 +377,9 @@ func latchQuantTables(d *Decompressor) error {
 		if qtblno < 0 || qtblno >= domain.NumQuantTbls || d.QuantTbls[qtblno] == nil {
 			return ErrNoQuantTable
 		}
-		// Save away the quantization table
-		qt := *d.QuantTbls[qtblno]
-		compptr.QuantTable = &qt
+		// Save away the quantization table inline on the component.
+		compptr.latchedQuant = *d.QuantTbls[qtblno]
+		compptr.QuantTable = &compptr.latchedQuant
 	}
 	return nil
 }
@@ -509,7 +509,8 @@ func resetInputController(d *Decompressor) {
 // initInputController initializes the input controller module.
 // Ported from jdinput.c jinit_input_controller().
 func initInputController(d *Decompressor) {
-	ic := &inputController{}
+	d.inputCtlStorage = inputController{}
+	ic := &d.inputCtlStorage
 	d.inputCtl = ic
 
 	// Initialize method pointers

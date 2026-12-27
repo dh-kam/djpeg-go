@@ -1,6 +1,7 @@
 package marker
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"github.com/dh-kam/djpeg-go/internal/domain"
@@ -434,6 +435,7 @@ func (d *Decompressor) SetSource(r io.Reader) {
 		return
 	}
 	d.Src = r
+	d.br, _ = r.(*bufio.Reader)
 }
 
 // ReadRestartMarker reads a restart marker. This is a public wrapper

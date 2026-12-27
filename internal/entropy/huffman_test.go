@@ -21,8 +21,8 @@ func TestMakeDerivedHuffTable(t *testing.T) {
 	if dtbl == nil {
 		t.Fatal("MakeDerivedHuffTable returned nil")
 	}
-	if dtbl.Pub != htbl {
-		t.Error("Pub should point back to original table")
+	if dtbl.Pub == nil || dtbl.Pub.Bits != htbl.Bits || dtbl.Pub.HuffVal != htbl.HuffVal {
+		t.Error("Pub should match original table contents")
 	}
 
 	// Verify MaxCode entries are set
@@ -43,13 +43,13 @@ func TestMakeDerivedHuffTable(t *testing.T) {
 
 	// Verify lookahead table has entries
 	nonZero := 0
-	for _, nb := range dtbl.LookNBits {
-		if nb != 0 {
+	for i := 0; i < 1<<HuffLookahead; i++ {
+		if dtbl.LookaheadNBits(i) != 0 {
 			nonZero++
 		}
 	}
 	if nonZero == 0 {
-		t.Error("expected non-zero entries in LookNBits")
+		t.Error("expected non-zero entries in lookahead table")
 	}
 }
 
@@ -65,15 +65,11 @@ func TestMakeDerivedHuffTableSimple(t *testing.T) {
 		t.Fatalf("MakeDerivedHuffTable error: %v", err)
 	}
 
-	// Code 0 (1 bit) should map to symbol 42
-	// LookNBits should show 1 bit for both possible 8-bit prefixes
-	// that start with bit 0 (codes 0-127) and 1 bit for codes 128-255
-	// With code 0 (1 bit), all lookBits values where top bit is 0 should
-	// have LookSym=42, LookNBits=1
-	for look := 0; look < 128; look++ {
-		if dtbl.LookSym[look] != 42 || dtbl.LookNBits[look] != 1 {
-			t.Errorf("LookSym[%d]=%d, LookNBits[%d]=%d; want 42, 1",
-				look, dtbl.LookSym[look], look, dtbl.LookNBits[look])
+	// Code 0 (1 bit) should map to symbol 42 for all prefixes whose top bit is 0.
+	for look := 0; look < 1<<(HuffLookahead-1); look++ {
+		if dtbl.LookaheadSym(look) != 42 || dtbl.LookaheadNBits(look) != 1 {
+			t.Errorf("LookaheadSym[%d]=%d, LookaheadNBits[%d]=%d; want 42, 1",
+				look, dtbl.LookaheadSym(look), look, dtbl.LookaheadNBits(look))
 		}
 	}
 }
@@ -651,8 +647,8 @@ func TestDecodeMCUSequentialInsufficientData(t *testing.T) {
 
 func TestGetBits(t *testing.T) {
 	var state BitReadWorkingState
-	// Load 0xA5 = 10100101 into getBuffer
-	state.GetBuffer = 0xA5000000
+	// Load 0xA5 = 10100101 into MSB-aligned 64-bit getBuffer
+	state.GetBuffer = 0xA500000000000000
 	state.BitsLeft = 32
 
 	// Get top 4 bits: 1010 = 10
@@ -674,7 +670,7 @@ func TestGetBits(t *testing.T) {
 
 func TestPeekBits(t *testing.T) {
 	var state BitReadWorkingState
-	state.GetBuffer = 0xFF000000
+	state.GetBuffer = 0xFF00000000000000
 	state.BitsLeft = 32
 
 	// Peek 8 bits should give 0xFF without consuming
@@ -745,13 +741,12 @@ func TestFillBitBufferSWARMatchesByteByByte(t *testing.T) {
 						break
 					}
 				}
-				getBuffer = (getBuffer << 8) | uint32(c)
+				getBuffer |= uint64(c) << uint(56-bitsLeft)
 				bitsLeft += 8
 			}
 		}
 		if *unreadMarker != 0 && nbits > bitsLeft {
 			if bitsLeft < minGetBits {
-				getBuffer <<= uint(minGetBits - bitsLeft)
 				bitsLeft = minGetBits
 			}
 			if nbits > bitsLeft {
@@ -766,29 +761,33 @@ func TestFillBitBufferSWARMatchesByteByByte(t *testing.T) {
 	}
 
 	patterns := [][]byte{
-		{0x00, 0x00, 0x00, 0x00, 0x11},
-		{0xFE, 0xFE, 0xFE, 0xFE, 0x22},
-		{0x80, 0x80, 0x80, 0x80, 0x33},
-		{0x01, 0x7F, 0x80, 0xFE, 0x44},
-		{0xFF, 0x00, 0x12, 0x34, 0x56},
-		{0x12, 0xFF, 0x00, 0x34, 0x56},
-		{0x12, 0x34, 0xFF, 0x00, 0x56},
-		{0x12, 0x34, 0x56, 0xFF, 0x00},
-		{0xFE, 0xFF, 0x00, 0xFE, 0x11},
-		{0x00, 0xFF, 0xFE, 0x00, 0x11},
-		{0x12, 0xFF, 0xD0, 0x34, 0x56},
-		{0x12, 0x34, 0xFF, 0xD9, 0x56},
+		{0x00, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55},
+		{0xFE, 0xFE, 0xFE, 0xFE, 0x22, 0xFE, 0xFE, 0xFE, 0xFE},
+		{0x80, 0x80, 0x80, 0x80, 0x33, 0x80, 0x80, 0x80, 0x80},
+		{0x01, 0x7F, 0x80, 0xFE, 0x44, 0x55, 0x66, 0x77, 0x88},
+		{0xFF, 0x00, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE},
+		{0x12, 0xFF, 0x00, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE},
+		{0x12, 0x34, 0xFF, 0x00, 0x56, 0x78, 0x9A, 0xBC, 0xDE},
+		{0x12, 0x34, 0x56, 0xFF, 0x00, 0x78, 0x9A, 0xBC, 0xDE},
+		{0xFE, 0xFF, 0x00, 0xFE, 0x11, 0x22, 0x33, 0x44, 0x55},
+		{0x00, 0xFF, 0xFE, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55},
+		{0x12, 0xFF, 0xD0, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE},
+		{0x12, 0x34, 0xFF, 0xD9, 0x56, 0x78, 0x9A, 0xBC, 0xDE},
 		{0x12, 0x34, 0x56},
-		{0xFF, 0xFF, 0x00, 0xAA, 0xBB},
+		{0xFF, 0xFF, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x11},
 	}
 
 	for _, data := range patterns {
-		for initBits := 0; initBits <= 25; initBits++ {
+		for initBits := 0; initBits <= 57; initBits++ {
+			var initBuf uint64
+			if initBits > 0 {
+				initBuf = 0x13579BDF2468ACE0 & (^uint64(0) << uint(64-initBits))
+			}
 			for _, nbits := range []int{0, 1, 8, 15} {
 				a := BitReadWorkingState{
 					NextInputByte: data,
 					BytesInBuffer: len(data),
-					GetBuffer:     0x13579BDF,
+					GetBuffer:     initBuf,
 					BitsLeft:      initBits,
 				}
 				b := a

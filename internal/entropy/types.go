@@ -4,8 +4,8 @@ import "github.com/dh-kam/djpeg-go/internal/domain"
 
 // Bit-reading constants.
 const (
-	HuffLookahead = 8  // # of bits of lookahead
-	BitBufSize    = 32 // size of buffer in bits
+	HuffLookahead = 10 // # of bits of lookahead
+	BitBufSize    = 64 // size of MSB-aligned bit buffer in bits
 )
 
 // ArithComponent is the per-component information the arithmetic decoder needs.
@@ -15,8 +15,10 @@ type ArithComponent struct {
 }
 
 // BitReadState holds the persistent bit-reading state (saved across MCUs).
+// GetBuffer is MSB-aligned: the top BitsLeft bits (0..64) hold the unread bits
+// and the bottom (64 - BitsLeft) bits are always zero.
 type BitReadState struct {
-	GetBuffer uint32 // current bit-extraction buffer
+	GetBuffer uint64 // current MSB-aligned bit-extraction buffer
 	BitsLeft  int    // # of unused bits in it
 }
 
@@ -28,33 +30,59 @@ type SavableState struct {
 }
 
 // DerivedHuffTable contains the precomputed decoding data for a Huffman table.
-// Ported from d_derived_tbl in jdhuff.c.
+// Ported from d_derived_tbl in jdhuff.c with 64-bit left-justified max codes
+// and combined sequential AC+extra-bits lookup.
 type DerivedHuffTable struct {
 	// MaxCode[l] = largest code of length l (-1 if none).
 	// Index 0 is unused; index 17 is a sentinel (0xFFFFF).
 	MaxCode [18]int32
 
+	// maxCodeLJ[l] = left-justified 16-bit upper bound for code length l
+	// (-1 if none; maxCodeLJ[17] = 0x7FFFFFFF).
+	maxCodeLJ [18]int32
+
 	// ValOffset[l] = huffval[] index for 1st symbol of code length l,
 	// minus the minimum code of length l.
 	ValOffset [17]int32
 
-	// Link to public Huffman table (needed for symbol lookup).
-	Pub *domain.HuffTable
+	// Link to public Huffman table (embedded in pubStorage for tables built by
+	// MakeDerivedHuffTableForClass so callers need not heap-copy HuffTable).
+	Pub        *domain.HuffTable
+	pubStorage domain.HuffTable
 
-	// Lookahead tables: indexed by the next HuffLookahead bits of
-	// the input data stream. If the next Huffman code is no more
-	// than HuffLookahead bits long, we can obtain its length and
-	// the corresponding symbol directly from these tables.
-	LookNBits [1 << HuffLookahead]int    // # bits, or 0 if too long
-	LookSym   [1 << HuffLookahead]uint8  // symbol, or unused
-	lookFast  [1 << HuffLookahead]uint16 // packed (nbits<<8)|sym for single-load lookup
+	// Lookahead table for symbol-only decoding (DC and progressive):
+	// packed (nbits<<8)|sym, or 0 if code length > HuffLookahead.
+	lookFast [1 << HuffLookahead]uint16
+
+	// Combined sequential AC+extra-bits lookahead table:
+	//   - low byte nb != 0:
+	//       bits 31..16 = int16(decoded AC value); 0 means sequential EOB.
+	//       bits 15..8  = zero run (0..15)
+	//       bits 7..0   = total bits consumed (codeLen + extraBits, 1..HuffLookahead)
+	//   - low byte == 0 and bits 15..8 (l) != 0:
+	//       Huffman-only hit (ZRL 0xF0 or codeLen+size > HuffLookahead):
+	//       bits 23..16 = raw symbol byte, bits 15..8 = code length l
+	//   - entry == 0: code length > HuffLookahead (use maxCodeLJ)
+	acFast [1 << HuffLookahead]int32
+}
+
+// LookaheadNBits returns the lookahead code length for prefix look (or 0 if > HuffLookahead).
+func (d *DerivedHuffTable) LookaheadNBits(look int) int {
+	return int(d.lookFast[look] >> 8)
+}
+
+// LookaheadSym returns the lookahead symbol for prefix look.
+func (d *DerivedHuffTable) LookaheadSym(look int) uint8 {
+	return uint8(d.lookFast[look] & 0xFF)
 }
 
 // BitReadWorkingState holds working bit-reading state within an MCU.
+// GetBuffer is MSB-aligned: the top BitsLeft bits hold the unread bits and the
+// remaining lower bits are always zero.
 type BitReadWorkingState struct {
 	NextInputByte []byte // next byte(s) to read from source
 	BytesInBuffer int    // # of bytes remaining in source buffer
-	GetBuffer     uint32 // current bit-extraction buffer
+	GetBuffer     uint64 // current MSB-aligned bit-extraction buffer
 	BitsLeft      int    // # of unused bits in it
 }
 

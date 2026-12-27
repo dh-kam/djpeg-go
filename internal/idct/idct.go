@@ -38,14 +38,23 @@ var aanscalefactor = [domain.DCTSize]float64{
 // quantization coefficients.
 func BuildISlowMultTable(quantVals [domain.DCTSize2]int32) *ISlowMultTable {
 	var tbl ISlowMultTable
-	copy(tbl[:], quantVals[:])
+	fillISlowMultTable(&tbl, quantVals)
 	return &tbl
+}
+
+func fillISlowMultTable(tbl *ISlowMultTable, quantVals [domain.DCTSize2]int32) {
+	copy(tbl[:], quantVals[:])
 }
 
 // BuildIFastMultTable creates the multiplier table for the fast integer IDCT.
 // The AA&N method uses scaled quantization coefficients.
 func BuildIFastMultTable(quantVals [domain.DCTSize2]int32) *IFASTMultTable {
 	var tbl IFASTMultTable
+	fillIFastMultTable(&tbl, quantVals)
+	return &tbl
+}
+
+func fillIFastMultTable(tbl *IFASTMultTable, quantVals [domain.DCTSize2]int32) {
 	const constBits = 14
 	const ifastScaleBits = 2
 	const shift = constBits - ifastScaleBits
@@ -61,12 +70,16 @@ func BuildIFastMultTable(quantVals [domain.DCTSize2]int32) *IFASTMultTable {
 		}
 		tbl[i] = int32(scaled)
 	}
-	return &tbl
 }
 
 // BuildFloatMultTable creates the multiplier table for the floating-point IDCT.
 func BuildFloatMultTable(quantVals [domain.DCTSize2]int32) *FloatMultTable {
 	var tbl FloatMultTable
+	fillFloatMultTable(&tbl, quantVals)
+	return &tbl
+}
+
+func fillFloatMultTable(tbl *FloatMultTable, quantVals [domain.DCTSize2]int32) {
 	i := 0
 	for row := 0; row < domain.DCTSize; row++ {
 		for col := 0; col < domain.DCTSize; col++ {
@@ -75,7 +88,6 @@ func BuildFloatMultTable(quantVals [domain.DCTSize2]int32) *FloatMultTable {
 			i++
 		}
 	}
-	return &tbl
 }
 
 // PerformIDCT dispatches to the appropriate IDCT implementation based on

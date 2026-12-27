@@ -180,6 +180,13 @@ type bytesBackend interface {
 	DecodeConfigBytes(ctx context.Context, data []byte, opts ...djpeg.Option) (djpeg.Config, error)
 }
 
+// optionsBackend is optionally implemented by cooperative backends that accept
+// a pre-resolved *djpeg.Options directly, avoiding repeated option merging.
+type optionsBackend interface {
+	DecodeRasterOptions(ctx context.Context, r io.Reader, opts *djpeg.Options) (*djpeg.Raster, error)
+	DecodeConfigOptions(ctx context.Context, r io.Reader, opts *djpeg.Options) (djpeg.Config, error)
+}
+
 // backendFactories maps each known backend to its constructor. Supporting a
 // new backend means adding an entry here and implementing backendImpl; neither
 // Validate nor NewDecoder changes. The table is deliberately unexported so
@@ -275,22 +282,37 @@ func (d *decoder) DecodeRasterContext(ctx context.Context, r io.Reader, opts ...
 	var res Result
 	err := d.run(effectiveCtx, r, resolved.MaxMemoryBytes, false, func(data []byte, src func() io.Reader) error {
 		return d.try(effectiveCtx, func(i int) error {
-			callOpts, err := d.adjustBufferedOptions(data, &resolved, opts, d.impls[i])
-			if err != nil {
-				return err
-			}
 			var raster *djpeg.Raster
-			if cb, ok := d.impls[i].(contextBackend); ok {
-				raster, err = cb.DecodeRasterContext(effectiveCtx, src(), callOpts...)
-			} else if bb, ok := d.impls[i].(bytesBackend); ok && data != nil {
-				raster, err = runNonCooperative(effectiveCtx, callOpts, func(co []djpeg.Option) (*djpeg.Raster, error) {
-					return bb.DecodeRasterBytes(effectiveCtx, data, co...)
-				})
+			var err error
+			if ob, ok := d.impls[i].(optionsBackend); ok {
+				callOpts := resolved
+				callOpts.Context = effectiveCtx
+				if len(data) > 0 && callOpts.MaxMemoryBytes > 0 {
+					remaining := callOpts.MaxMemoryBytes - int64(len(data))
+					if remaining <= 0 {
+						return fmt.Errorf("%w: buffered input (%d bytes) leaves no memory budget under limit %d",
+							djpeg.ErrMemoryLimit, len(data), callOpts.MaxMemoryBytes)
+					}
+					callOpts.MaxMemoryBytes = remaining
+				}
+				raster, err = ob.DecodeRasterOptions(effectiveCtx, src(), &callOpts)
 			} else {
-				raster, err = runNonCooperative(effectiveCtx, callOpts, func(co []djpeg.Option) (*djpeg.Raster, error) {
-					coWithCtx := append(append([]djpeg.Option(nil), co...), djpeg.WithContext(effectiveCtx))
-					return d.impls[i].DecodeRaster(src(), coWithCtx...)
-				})
+				callOpts, aerr := d.adjustBufferedOptions(data, &resolved, opts, d.impls[i])
+				if aerr != nil {
+					return aerr
+				}
+				if cb, ok := d.impls[i].(contextBackend); ok {
+					raster, err = cb.DecodeRasterContext(effectiveCtx, src(), callOpts...)
+				} else if bb, ok := d.impls[i].(bytesBackend); ok && data != nil {
+					raster, err = runNonCooperative(effectiveCtx, callOpts, func(co []djpeg.Option) (*djpeg.Raster, error) {
+						return bb.DecodeRasterBytes(effectiveCtx, data, co...)
+					})
+				} else {
+					raster, err = runNonCooperative(effectiveCtx, callOpts, func(co []djpeg.Option) (*djpeg.Raster, error) {
+						coWithCtx := append(append([]djpeg.Option(nil), co...), djpeg.WithContext(effectiveCtx))
+						return d.impls[i].DecodeRaster(src(), coWithCtx...)
+					})
+				}
 			}
 			if err == nil && raster == nil {
 				err = errNoImage
@@ -324,22 +346,37 @@ func (d *decoder) DecodeConfigContext(ctx context.Context, r io.Reader, opts ...
 	var res ConfigResult
 	err := d.run(effectiveCtx, r, resolved.MaxMemoryBytes, true, func(data []byte, src func() io.Reader) error {
 		return d.try(effectiveCtx, func(i int) error {
-			callOpts, err := d.adjustBufferedOptions(data, &resolved, opts, d.impls[i])
-			if err != nil {
-				return err
-			}
 			var cfg djpeg.Config
-			if cb, ok := d.impls[i].(configContextBackend); ok && data == nil {
-				cfg, err = cb.DecodeConfigContext(effectiveCtx, src(), callOpts...)
-			} else if bb, ok := d.impls[i].(bytesBackend); ok && data != nil {
-				cfg, err = bb.DecodeConfigBytes(effectiveCtx, data, callOpts...)
-			} else if cb, ok := d.impls[i].(contextBackend); ok {
-				cfg, err = cb.DecodeConfigContext(effectiveCtx, src(), callOpts...)
+			var err error
+			if ob, ok := d.impls[i].(optionsBackend); ok {
+				callOpts := resolved
+				callOpts.Context = effectiveCtx
+				if len(data) > 0 && callOpts.MaxMemoryBytes > 0 {
+					remaining := callOpts.MaxMemoryBytes - int64(len(data))
+					if remaining <= 0 {
+						return fmt.Errorf("%w: buffered input (%d bytes) leaves no memory budget under limit %d",
+							djpeg.ErrMemoryLimit, len(data), callOpts.MaxMemoryBytes)
+					}
+					callOpts.MaxMemoryBytes = remaining
+				}
+				cfg, err = ob.DecodeConfigOptions(effectiveCtx, src(), &callOpts)
 			} else {
-				cfg, err = runNonCooperative(effectiveCtx, callOpts, func(co []djpeg.Option) (djpeg.Config, error) {
-					coWithCtx := append(append([]djpeg.Option(nil), co...), djpeg.WithContext(effectiveCtx))
-					return d.impls[i].DecodeConfig(src(), coWithCtx...)
-				})
+				callOpts, aerr := d.adjustBufferedOptions(data, &resolved, opts, d.impls[i])
+				if aerr != nil {
+					return aerr
+				}
+				if cb, ok := d.impls[i].(configContextBackend); ok && data == nil {
+					cfg, err = cb.DecodeConfigContext(effectiveCtx, src(), callOpts...)
+				} else if bb, ok := d.impls[i].(bytesBackend); ok && data != nil {
+					cfg, err = bb.DecodeConfigBytes(effectiveCtx, data, callOpts...)
+				} else if cb, ok := d.impls[i].(contextBackend); ok {
+					cfg, err = cb.DecodeConfigContext(effectiveCtx, src(), callOpts...)
+				} else {
+					cfg, err = runNonCooperative(effectiveCtx, callOpts, func(co []djpeg.Option) (djpeg.Config, error) {
+						coWithCtx := append(append([]djpeg.Option(nil), co...), djpeg.WithContext(effectiveCtx))
+						return d.impls[i].DecodeConfig(src(), coWithCtx...)
+					})
+				}
 			}
 			if err == nil {
 				res = ConfigResult{Config: cfg, Backend: d.names[i]}

@@ -3,6 +3,7 @@
 package marker
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"github.com/dh-kam/djpeg-go/internal/domain"
@@ -127,7 +128,8 @@ type ComponentInfo struct {
 	LastRowHeight  int
 
 	// Saved quantization table for component
-	QuantTable *domain.QuantTable
+	QuantTable   *domain.QuantTable
+	latchedQuant domain.QuantTable
 
 	// Private per-component DCT/IDCT storage
 	DCTTable interface{}
@@ -258,13 +260,25 @@ type Decompressor struct {
 	CoefBits [][]int
 
 	// marker reader state
-	marker *markerReader
+	marker        *markerReader
+	markerStorage markerReader
 	// input controller state
-	inputCtl *inputController
+	inputCtl        *inputController
+	inputCtlStorage inputController
 	// master controller state
-	master *decompMaster
+	master        *decompMaster
+	masterStorage decompMaster
+
+	// Inline storage for common-case frame/table allocations.
+	compInfoBuf         [domain.MaxCompsInScan]ComponentInfo
+	quantStorage        [domain.NumQuantTbls]domain.QuantTable
+	dcHuffStorage       [domain.NumHuffTbls]domain.HuffTable
+	acHuffStorage       [domain.NumHuffTbls]domain.HuffTable
+	sampleRangeLimitBuf [256 + 128]uint8
+
 	// Source reader
 	Src io.Reader
+	br  *bufio.Reader
 	// Optional cancellation context checked during marker scanning.
 	ctx context.Context
 

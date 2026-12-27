@@ -3,13 +3,16 @@ package output
 import (
 	"fmt"
 	"io"
+	"strconv"
 )
 
 // ppmWriter writes PPM (color, P6) or PGM (grayscale, P5) binary format.
 type ppmWriter struct {
-	w      io.Writer
-	info   *ImageInfo
-	rowIdx int
+	w        io.Writer
+	info     *ImageInfo
+	rowIdx   int
+	rowBytes int
+	demapBuf []byte
 }
 
 // Start writes the PPM/PGM header.
@@ -17,6 +20,7 @@ func (p *ppmWriter) Start(w io.Writer, info *ImageInfo) error {
 	p.w = nil
 	p.info = nil
 	p.rowIdx = 0
+	p.rowBytes = 0
 	if err := validateWriterStart(w, info, "ppm"); err != nil {
 		return err
 	}
@@ -25,7 +29,8 @@ func (p *ppmWriter) Start(w io.Writer, info *ImageInfo) error {
 			return err
 		}
 	}
-	if _, err := expectedInputRowBytes(info); err != nil {
+	need, err := expectedInputRowBytes(info)
+	if err != nil {
 		return fmt.Errorf("ppm: %w", err)
 	}
 	maxInt := int(^uint(0) >> 1)
@@ -33,22 +38,26 @@ func (p *ppmWriter) Start(w io.Writer, info *ImageInfo) error {
 		return fmt.Errorf("ppm: row width %d overflows buffer size", info.Width)
 	}
 
-	var header string
+	var hdrBuf [48]byte
+	hdr := hdrBuf[:0]
 	switch info.ColorSpace {
 	case ColorSpaceGrayscale:
-		// P5 binary PGM: "P5\nwidth height\nmaxval\n"
-		header = fmt.Sprintf("P5\n%d %d\n255\n", info.Width, info.Height)
+		hdr = append(hdr, "P5\n"...)
 	case ColorSpaceRGB, ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr, ColorSpaceCMYK, ColorSpaceYCCK:
-		// P6 binary PPM: "P6\nwidth height\nmaxval\n"
-		header = fmt.Sprintf("P6\n%d %d\n255\n", info.Width, info.Height)
+		hdr = append(hdr, "P6\n"...)
 	default:
 		return fmt.Errorf("ppm: unsupported color space %d", info.ColorSpace)
 	}
-	if _, err := io.WriteString(w, header); err != nil {
+	hdr = strconv.AppendInt(hdr, int64(info.Width), 10)
+	hdr = append(hdr, ' ')
+	hdr = strconv.AppendInt(hdr, int64(info.Height), 10)
+	hdr = append(hdr, "\n255\n"...)
+	if _, err := w.Write(hdr); err != nil {
 		return fmt.Errorf("ppm: writing header: %w", err)
 	}
 	p.w = w
 	p.info = info
+	p.rowBytes = need
 	return nil
 }
 
@@ -64,12 +73,8 @@ func (p *ppmWriter) WriteScanline(line []byte) error {
 	if p.rowIdx >= p.info.Height {
 		return fmt.Errorf("ppm: too many scanlines")
 	}
-	need, err := expectedInputRowBytes(p.info)
-	if err != nil {
-		return fmt.Errorf("ppm: %w", err)
-	}
-	if len(line) < need {
-		return fmt.Errorf("ppm: scanline has %d bytes, want at least %d", len(line), need)
+	if len(line) < p.rowBytes {
+		return fmt.Errorf("ppm: scanline has %d bytes, want at least %d", len(line), p.rowBytes)
 	}
 	var out []byte
 
@@ -94,7 +99,10 @@ func (p *ppmWriter) demap(line []byte) []byte {
 	maxIdx := cm.NumColors - 1
 	switch p.info.ColorSpace {
 	case ColorSpaceGrayscale:
-		out := make([]byte, len(line))
+		if cap(p.demapBuf) < len(line) {
+			p.demapBuf = make([]byte, len(line))
+		}
+		out := p.demapBuf[:len(line)]
 		map0 := cm.Maps[0]
 		for i, rawIdx := range line {
 			idx := int(rawIdx)
@@ -105,7 +113,11 @@ func (p *ppmWriter) demap(line []byte) []byte {
 		}
 		return out
 	case ColorSpaceRGB:
-		out := make([]byte, len(line)*3)
+		need := len(line) * 3
+		if cap(p.demapBuf) < need {
+			p.demapBuf = make([]byte, need)
+		}
+		out := p.demapBuf[:need]
 		map0 := cm.Maps[0]
 		map1 := cm.Maps[1]
 		map2 := cm.Maps[2]
@@ -120,7 +132,11 @@ func (p *ppmWriter) demap(line []byte) []byte {
 		}
 		return out
 	case ColorSpaceYCbCr, ColorSpaceBigGamutYCbCr, ColorSpaceCMYK, ColorSpaceYCCK:
-		out := make([]byte, len(line)*3)
+		need := len(line) * 3
+		if cap(p.demapBuf) < need {
+			p.demapBuf = make([]byte, need)
+		}
+		out := p.demapBuf[:need]
 		for i, rawIdx := range line {
 			out[i*3+0], out[i*3+1], out[i*3+2] = colormapEntryToRGB(cm, rawIdx, p.info.ColorSpace, p.info.InvertedCMYK)
 		}

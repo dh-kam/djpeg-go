@@ -2,8 +2,29 @@ package decoder
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/dh-kam/djpeg-go/internal/domain"
+)
+
+const (
+	maxPooledStreamFlatBytes = 1 << 20
+	maxPooledStreamRows      = 256
+)
+
+var (
+	streamFlatPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 64*1024)
+			return &b
+		},
+	}
+	streamRowsPool = sync.Pool{
+		New: func() any {
+			r := make([][]byte, 0, 128)
+			return &r
+		},
+	}
 )
 
 func (dec *Decoder) ConsumeInput() (int, error) {
@@ -96,7 +117,13 @@ func (dec *Decoder) StartDecompress() error {
 		return err
 	}
 	dec.buildIDCTTables()
-	dec.blocks = make([]domain.Block, dec.scan.BlocksInMCU)
+	dec.mcuDirty = 0
+	if dec.scan.BlocksInMCU <= len(dec.blocksBuf) {
+		dec.blocksBuf = [domain.MaxBlocksInMCU]domain.Block{}
+		dec.blocks = dec.blocksBuf[:dec.scan.BlocksInMCU]
+	} else {
+		dec.blocks = make([]domain.Block, dec.scan.BlocksInMCU)
+	}
 
 	if err := dec.readScanData(); err != nil {
 		dec.failDecompress()
@@ -195,16 +222,23 @@ func (dec *Decoder) buildQuantTables() error {
 
 func (dec *Decoder) buildIDCTTables() {
 	dec.idct = dec.stages.NewTransformer(dec.idctMethod, dec.quantTables)
+	dec.flatIDCT, _ = dec.idct.(flatBlockTransformer)
 }
 
 // prepareScan creates the entropy decoder for the scan the parser has reached.
 func (dec *Decoder) prepareScan() error {
+	dec.releaseMCU()
 	dec.scan = dec.p.ScanLayout()
 	mcu, err := dec.stages.NewMCUDecoder(dec.p)
 	if err != nil {
 		return err
 	}
 	dec.mcu = mcu
+	if fm, ok := mcu.(fastSequentialMCUDecoder); ok && fm.CanFastSequential() {
+		dec.fastMCU = fm
+	} else {
+		dec.fastMCU = nil
+	}
 	return nil
 }
 
@@ -241,6 +275,8 @@ func (dec *Decoder) setupColorPipeline() error {
 	dec.streaming = false
 	dec.streamLookahead = 0
 	dec.streamRowsPerIMCU = 0
+	dec.streamCurIMCU = 0
+	dec.streamNextBoundary = 0
 	dec.planeHeights = nil
 
 	ringSlots := 0
@@ -248,13 +284,48 @@ func (dec *Decoder) setupColorPipeline() error {
 		if rowsPerScanRow, lookahead, slots, ok := dec.planSequentialStreaming(info, scan, comps); ok {
 			dec.streaming = true
 			dec.streamRowsPerIMCU = rowsPerScanRow
+			dec.streamNextBoundary = rowsPerScanRow
 			dec.streamLookahead = lookahead
 			ringSlots = slots
-			dec.planeHeights = make([]int, info.NumComponents)
+			if info.NumComponents <= len(dec.planeHeightsArr) {
+				clear(dec.planeHeightsArr[:info.NumComponents])
+				dec.planeHeights = dec.planeHeightsArr[:info.NumComponents]
+			} else {
+				dec.planeHeights = make([]int, info.NumComponents)
+			}
 		}
 	}
 
-	dec.componentBuf = make([][][]byte, info.NumComponents)
+	if info.NumComponents <= len(dec.componentBufArr) {
+		clear(dec.componentBufArr[:info.NumComponents])
+		clear(dec.compFlatArr[:info.NumComponents])
+		clear(dec.compStrideArr[:info.NumComponents])
+		dec.componentBuf = dec.componentBufArr[:info.NumComponents]
+		dec.compFlat = dec.compFlatArr[:info.NumComponents]
+		dec.compStride = dec.compStrideArr[:info.NumComponents]
+	} else {
+		dec.componentBuf = make([][][]byte, info.NumComponents)
+		dec.compFlat = make([][]byte, info.NumComponents)
+		dec.compStride = make([]int, info.NumComponents)
+	}
+
+	type compAllocSpec struct {
+		allocRows int
+		rowWidth  int
+		flatLen   int
+		needed    bool
+	}
+	var specsBuf [domain.MaxComponents]compAllocSpec
+	var specs []compAllocSpec
+	if info.NumComponents <= len(specsBuf) {
+		specs = specsBuf[:info.NumComponents]
+	} else {
+		specs = make([]compAllocSpec, info.NumComponents)
+	}
+
+	maxInt := int(^uint(0) >> 1)
+	totalFlat := 0
+	totalRows := 0
 	for ci := 0; ci < info.NumComponents && ci < len(comps); ci++ {
 		comp := comps[ci]
 		if !comp.ComponentNeeded {
@@ -298,7 +369,18 @@ func (dec *Decoder) setupColorPipeline() error {
 				return err
 			}
 			dec.planeHeights[ci] = decodedRows
-			ringRows, err := checkedBufferLen(ringSlots, stepRows)
+			compSlots := ringSlots
+			if dec.streamLookahead > 0 {
+				if stepRows == dec.streamRowsPerIMCU {
+					compSlots = 2
+				} else {
+					compSlots = 4
+				}
+				if scan.MCURowsInScan < compSlots {
+					compSlots = scan.MCURowsInScan
+				}
+			}
+			ringRows, err := checkedBufferLen(compSlots, stepRows)
 			if err != nil {
 				return err
 			}
@@ -314,13 +396,72 @@ func (dec *Decoder) setupColorPipeline() error {
 		if err != nil {
 			return err
 		}
-		if err := dec.reserveMemory(int64(flatLen)+int64(headerBytes), fmt.Sprintf("component %d buffer", ci)); err != nil {
-			return err
+		needBytes := int64(flatLen) + int64(headerBytes)
+		if dec.mem.limit > 0 && needBytes > dec.mem.limit-dec.mem.used {
+			return dec.reserveMemory(needBytes, fmt.Sprintf("component %d buffer", ci))
 		}
-		flatBuf := make([]byte, flatLen)
-		dec.componentBuf[ci] = make([][]byte, allocRows)
-		for r := 0; r < allocRows; r++ {
-			dec.componentBuf[ci][r] = flatBuf[r*rowWidth : (r+1)*rowWidth]
+		dec.mem.used += needBytes
+		if flatLen > maxInt-totalFlat || allocRows > maxInt-totalRows {
+			return fmt.Errorf("%w: total component buffer too large", ErrMemoryLimitExceeded)
+		}
+		totalFlat += flatLen
+		totalRows += allocRows
+		specs[ci] = compAllocSpec{
+			allocRows: allocRows,
+			rowWidth:  rowWidth,
+			flatLen:   flatLen,
+			needed:    true,
+		}
+	}
+
+	var allFlat []byte
+	var allRows [][]byte
+	if totalFlat > 0 {
+		if dec.streaming && dec.mem.limit == 0 && totalFlat <= maxPooledStreamFlatBytes {
+			fp := streamFlatPool.Get().(*[]byte)
+			if cap(*fp) < totalFlat {
+				*fp = make([]byte, totalFlat)
+			} else {
+				*fp = (*fp)[:totalFlat]
+				clear(*fp)
+			}
+			allFlat = *fp
+			dec.streamFlatPoolPtr = fp
+		} else {
+			allFlat = make([]byte, totalFlat)
+		}
+	}
+	if totalRows > 0 {
+		if dec.streaming && dec.mem.limit == 0 && totalRows <= maxPooledStreamRows {
+			rp := streamRowsPool.Get().(*[][]byte)
+			if cap(*rp) < totalRows {
+				*rp = make([][]byte, totalRows)
+			} else {
+				*rp = (*rp)[:totalRows]
+			}
+			allRows = *rp
+			dec.streamRowsPoolPtr = rp
+		} else {
+			allRows = make([][]byte, totalRows)
+		}
+	}
+
+	flatOff := 0
+	rowOff := 0
+	for ci := 0; ci < info.NumComponents && ci < len(comps); ci++ {
+		sp := specs[ci]
+		if !sp.needed {
+			continue
+		}
+		flatBuf := allFlat[flatOff : flatOff+sp.flatLen : flatOff+sp.flatLen]
+		flatOff += sp.flatLen
+		rowsSlice := allRows[rowOff : rowOff+sp.allocRows : rowOff+sp.allocRows]
+		rowOff += sp.allocRows
+		dec.compFlat[ci] = flatBuf
+		dec.compStride[ci] = sp.rowWidth
+		dec.componentBuf[ci] = rowsSlice
+		for r := 0; r < sp.allocRows; r++ {
+			rowsSlice[r] = flatBuf[r*sp.rowWidth : (r+1)*sp.rowWidth]
 		}
 	}
 

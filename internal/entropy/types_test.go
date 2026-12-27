@@ -41,11 +41,11 @@ func TestDerivedHuffTableType(t *testing.T) {
 	if len(dt.ValOffset) != 17 {
 		t.Errorf("ValOffset length = %d, want 17", len(dt.ValOffset))
 	}
-	if len(dt.LookNBits) != (1 << HuffLookahead) {
-		t.Errorf("LookNBits length = %d, want %d", len(dt.LookNBits), 1<<HuffLookahead)
+	if len(dt.lookFast) != (1 << HuffLookahead) {
+		t.Errorf("lookFast length = %d, want %d", len(dt.lookFast), 1<<HuffLookahead)
 	}
-	if len(dt.LookSym) != (1 << HuffLookahead) {
-		t.Errorf("LookSym length = %d, want %d", len(dt.LookSym), 1<<HuffLookahead)
+	if len(dt.acFast) != (1 << HuffLookahead) {
+		t.Errorf("acFast length = %d, want %d", len(dt.acFast), 1<<HuffLookahead)
 	}
 }
 
@@ -111,10 +111,10 @@ func TestConstants(t *testing.T) {
 	if domain.MaxJSample != 255 {
 		t.Errorf("MaxJSample = %d, want 255", domain.MaxJSample)
 	}
-	if HuffLookahead != 8 {
-		t.Errorf("HuffLookahead = %d, want 8", HuffLookahead)
+	if HuffLookahead != 10 {
+		t.Errorf("HuffLookahead = %d, want 10", HuffLookahead)
 	}
-	if BitBufSize != 32 {
-		t.Errorf("BitBufSize = %d, want 32", BitBufSize)
+	if BitBufSize != 64 {
+		t.Errorf("BitBufSize = %d, want 64", BitBufSize)
 	}
 }

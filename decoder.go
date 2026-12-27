@@ -407,6 +407,9 @@ func (d *Decoder) SetSource(r io.Reader) error {
 	if r == nil {
 		return fmt.Errorf("%w: source reader must not be nil", ErrInvalidOption)
 	}
+	if d.dec != nil {
+		d.dec.Abort()
+	}
 	d.dec = newEngine(r)
 	d.clearPublicState()
 	return nil

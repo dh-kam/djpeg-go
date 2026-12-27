@@ -62,7 +62,8 @@ func decodeMCUSequentialRef(
 				}
 				getBuffer = state.GetBuffer
 				bitsLeft = state.BitsLeft
-				r = int((getBuffer >> uint(bitsLeft-s)) & uint32((1<<uint(s))-1))
+				r = int(getBuffer >> uint(64-s))
+				getBuffer <<= uint(s) & 63
 				bitsLeft -= s
 				state.GetBuffer = getBuffer
 				state.BitsLeft = bitsLeft
@@ -97,7 +98,8 @@ func decodeMCUSequentialRef(
 					}
 					getBuffer = state.GetBuffer
 					bitsLeft = state.BitsLeft
-					r = int((getBuffer >> uint(bitsLeft-s)) & uint32((1<<uint(s))-1))
+					r = int(getBuffer >> uint(64-s))
+					getBuffer <<= uint(s) & 63
 					bitsLeft -= s
 					state.GetBuffer = getBuffer
 					state.BitsLeft = bitsLeft

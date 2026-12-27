@@ -42,28 +42,43 @@ type Decoder struct {
 	rawRowReserved   int64
 	memSavedCharged  int64
 
-	mcu    mcuDecoder // entropy decoder of the current scan
-	stages stageFactory
+	mcu     mcuDecoder // entropy decoder of the current scan
+	fastMCU fastSequentialMCUDecoder
+	stages  stageFactory
 
 	idctMethod domain.IDCTMethod
 
-	idct blockTransformer
+	idct     blockTransformer
+	flatIDCT flatBlockTransformer
 
 	outputBuf [16]domain.BlockRow
+	blocksBuf [domain.MaxBlocksInMCU]domain.Block
 	blocks    []domain.Block
+	mcuDirty  uint16
 
 	quantTables [][domain.DCTSize2]int32
 
 	renderer       rowRenderer
 	windowRenderer windowedRowRenderer
 
-	componentBuf [][][]byte
-	planeHeights []int
+	componentBufArr [domain.MaxCompsInScan][][]byte
+	compFlatArr     [domain.MaxCompsInScan][]byte
+	compStrideArr   [domain.MaxCompsInScan]int
+	planeHeightsArr [domain.MaxCompsInScan]int
 
-	streaming         bool
-	streamLookahead   int
-	streamRowsPerIMCU int
-	outputHeight      int
+	componentBuf      [][][]byte
+	compFlat          [][]byte
+	compStride        []int
+	planeHeights      []int
+	streamFlatPoolPtr *[]byte
+	streamRowsPoolPtr *[][]byte
+
+	streaming          bool
+	streamLookahead    int
+	streamRowsPerIMCU  int
+	streamCurIMCU      int
+	streamNextBoundary int
+	outputHeight       int
 
 	rowGroupCtr    int
 	rowGroupsAvail int

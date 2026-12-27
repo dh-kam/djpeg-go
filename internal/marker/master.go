@@ -27,12 +27,12 @@ var sharedRangeLimitTemplate = func() [256 + 128]uint8 {
 }()
 
 // prepareRangeLimitTable attaches an isolated per-decompressor sample_range_limit
-// slice so mutating d.SampleRangeLimit cannot affect other instances.
+// slice backed by inline Decompressor storage so mutating d.SampleRangeLimit
+// cannot affect other instances while avoiding a heap allocation.
 // Ported from jdmaster.c prepare_range_limit_table().
 func prepareRangeLimitTable(d *Decompressor) {
-	limit := make([]uint8, len(sharedRangeLimitTemplate))
-	copy(limit, sharedRangeLimitTemplate[:])
-	d.SampleRangeLimit = limit
+	d.sampleRangeLimitBuf = sharedRangeLimitTemplate
+	d.SampleRangeLimit = d.sampleRangeLimitBuf[:]
 }
 
 // CalcOutputDimensions computes output image dimensions for full decompression.
@@ -106,7 +106,8 @@ func masterSelection(d *Decompressor) error {
 // initMasterDecompress initializes the master decompression controller.
 // Ported from jdmaster.c jinit_master_decompress().
 func initMasterDecompress(d *Decompressor) error {
-	d.master = &decompMaster{}
+	d.masterStorage = decompMaster{}
+	d.master = &d.masterStorage
 	return masterSelection(d)
 }
 

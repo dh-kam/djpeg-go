@@ -13,7 +13,18 @@ type djpegDecoder struct {
 	defaults []djpeg.Option
 }
 
-var _ contextBackend = (*djpegDecoder)(nil)
+var (
+	_ contextBackend = (*djpegDecoder)(nil)
+	_ optionsBackend = (*djpegDecoder)(nil)
+)
+
+func (d *djpegDecoder) DecodeRasterOptions(_ context.Context, r io.Reader, opts *djpeg.Options) (*djpeg.Raster, error) {
+	return djpeg.DecodeRasterWithOptions(r, opts)
+}
+
+func (d *djpegDecoder) DecodeConfigOptions(_ context.Context, r io.Reader, opts *djpeg.Options) (djpeg.Config, error) {
+	return djpeg.DecodeRasterConfigWithOptions(r, opts)
+}
 
 func (d *djpegDecoder) DecodeRaster(r io.Reader, opts ...djpeg.Option) (*djpeg.Raster, error) {
 	return djpeg.DecodeRaster(r, portable.Merge(d.defaults, opts)...)

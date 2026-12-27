@@ -6,10 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/dh-kam/djpeg-go/internal/domain"
 	"github.com/dh-kam/djpeg-go/internal/marker"
 )
+
+const pooledReaderBufSize = 32 * 1024
+
+var bufioReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, pooledReaderBufSize)
+	},
+}
 
 // Sentinel errors forwarded from the marker adapter so the session core stays
 // independent of internal/marker while preserving errors.Is matching.
@@ -20,8 +29,10 @@ var (
 
 // markerParser adapts *marker.Decompressor to the session's frameParser port.
 type markerParser struct {
-	d       *marker.Decompressor
-	lenHint int
+	d        *marker.Decompressor
+	lenHint  int
+	origSrc  io.Reader
+	pooledBR *bufio.Reader
 }
 
 var _ frameParser = (*markerParser)(nil)
@@ -34,35 +45,75 @@ type markerDecompressorProvider interface {
 
 func newMarkerParser(r io.Reader) *markerParser {
 	d := marker.NewDecompressor()
-	lenHint := 0
+	m := &markerParser{d: d, origSrc: r}
 	if r != nil {
 		if lr, ok := r.(interface{ Len() int }); ok {
 			if n := lr.Len(); n > 0 {
-				lenHint = n
+				m.lenHint = n
 			}
 		}
 		if _, ok := r.(*bufio.Reader); !ok {
-			r = bufio.NewReaderSize(r, 8192)
+			br := bufioReaderPool.Get().(*bufio.Reader)
+			br.Reset(r)
+			m.pooledBR = br
+			r = br
 		}
 	}
 	d.SetSource(r)
 	d.DoFancyUpsampling = true
-	return &markerParser{d: d, lenHint: lenHint}
+	return m
+}
+
+func (m *markerParser) ensureBufferedReader() {
+	if m.pooledBR != nil || m.origSrc == nil || m.d.Src != m.origSrc {
+		return
+	}
+	if _, ok := m.origSrc.(*bufio.Reader); ok {
+		return
+	}
+	br := bufioReaderPool.Get().(*bufio.Reader)
+	br.Reset(m.origSrc)
+	m.pooledBR = br
+	m.d.SetSource(br)
+}
+
+func (m *markerParser) releasePooledReader(force bool) {
+	if m.pooledBR == nil {
+		return
+	}
+	if !force && m.pooledBR.Buffered() > 0 {
+		return
+	}
+	br := m.pooledBR
+	m.pooledBR = nil
+	m.d.SetSource(m.origSrc)
+	br.Reset(nil)
+	bufioReaderPool.Put(br)
 }
 
 func (m *markerParser) markerDecompressor() *marker.Decompressor { return m.d }
 
 func (m *markerParser) ReadHeader(requireImage bool) (int, error) {
+	m.ensureBufferedReader()
 	return m.d.ReadHeader(requireImage)
 }
 
-func (m *markerParser) ConsumeInput() (int, error) { return m.d.ConsumeInput() }
+func (m *markerParser) ConsumeInput() (int, error) {
+	m.ensureBufferedReader()
+	return m.d.ConsumeInput()
+}
 
 func (m *markerParser) StartInputPass() error { return m.d.StartInputPass() }
 
 func (m *markerParser) StartDecompress() error { return m.d.StartDecompress() }
 
-func (m *markerParser) FinishDecompress() error { return m.d.FinishDecompress() }
+func (m *markerParser) FinishDecompress() error {
+	err := m.d.FinishDecompress()
+	if err == nil {
+		m.releasePooledReader(false)
+	}
+	return err
+}
 
 func (m *markerParser) ReadScanlines(scanlines [][]uint8) (int, error) {
 	return m.d.ReadScanlines(scanlines)
@@ -82,7 +133,10 @@ func (m *markerParser) CalcOutputDimensions() { marker.CalcOutputDimensions(m.d)
 
 func (m *markerParser) Reset() { m.d.Reset() }
 
-func (m *markerParser) Abort() { m.d.Abort() }
+func (m *markerParser) Abort() {
+	m.d.Abort()
+	m.releasePooledReader(true)
+}
 
 func (m *markerParser) State() parserState {
 	switch m.d.GlobalState {

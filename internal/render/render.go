@@ -58,9 +58,11 @@ type Config struct {
 // Renderer produces output rows from component planes. It reuses scratch
 // buffers between rows and is not safe for concurrent use.
 type Renderer struct {
-	cfg    Config
-	tables *colorconv.Tables
-	clamp  []byte
+	cfg     Config
+	compBuf [4]Component
+	tables  *colorconv.Tables
+	clamp   []byte
+	hasYCC  bool
 
 	planes       [][][]byte // [component][row][column]
 	planeHeights []int      // non-nil when planes are ring-buffered (logical heights)
@@ -75,13 +77,19 @@ type Renderer struct {
 
 // New returns a Renderer for cfg using the given color conversion tables.
 func New(cfg Config, tables *colorconv.Tables) *Renderer {
-	if len(cfg.CompInfo) > 0 {
-		cloned := make([]Component, len(cfg.CompInfo))
-		copy(cloned, cfg.CompInfo)
-		cfg.CompInfo = cloned
+	rd := &Renderer{cfg: cfg, tables: tables, clamp: sharedClamp[:], hRatio: 1, vRatio: 1}
+	if n := len(cfg.CompInfo); n > 0 {
+		if n <= len(rd.compBuf) {
+			copy(rd.compBuf[:n], cfg.CompInfo)
+			rd.cfg.CompInfo = rd.compBuf[:n]
+		} else {
+			cloned := make([]Component, n)
+			copy(cloned, cfg.CompInfo)
+			rd.cfg.CompInfo = cloned
+		}
 	}
-	rd := &Renderer{cfg: cfg, tables: tables, clamp: clampTable(), hRatio: 1, vRatio: 1}
-	if cfg.NumComponents >= 3 && len(cfg.CompInfo) >= 2 {
+	rd.hasYCC = rd.hasYCCTables()
+	if cfg.NumComponents >= 3 && len(rd.cfg.CompInfo) >= 2 {
 		rd.hRatio = chromaRatio(&rd.cfg, 0)
 		rd.vRatio = chromaRatio(&rd.cfg, 1)
 	}
@@ -158,9 +166,8 @@ func (rd *Renderer) ScratchBytes() int64 {
 	case cfg.NumComponents == 1 && cfg.OutputComponents == 3:
 		ints = 0
 	case cfg.NumComponents >= 3 && yccSymmetricFastPath(cfg):
-		if cfg.FancyUpsampling && fancyChroma(cfg) != fancyNone {
-			ints = 2 * (w + 2)
-		}
+		// Fused H2V2/H2V1/H1V2 fancy YCbCr->RGB and replication use no row scratch.
+		ints = 0
 	case cfg.NumComponents >= 3:
 		ints = 3 * w
 		if cfg.FancyUpsampling {
@@ -181,8 +188,8 @@ func (rd *Renderer) hasRGBYTables() bool {
 		len(rd.tables.RY) >= 256 && len(rd.tables.GY) >= 256 && len(rd.tables.BY) >= 256
 }
 
-var sharedClamp = func() []byte {
-	t := make([]byte, 1024+2*rlColorOffset)
+var sharedClamp = func() [2048]byte {
+	var t [2048]byte
 	for i := range t {
 		v := i - rlColorOffset
 		switch {
@@ -199,7 +206,7 @@ var sharedClamp = func() []byte {
 
 // clampTable returns the shared table mapping out-of-range intermediate sample
 // values (offset by rlColorOffset) to 0..255.
-func clampTable() []byte { return sharedClamp }
+func clampTable() []byte { return sharedClamp[:] }
 
 // convertFunc renders the current row group into one output row.
 type convertFunc func(rd *Renderer, out []byte)
@@ -345,6 +352,9 @@ func (rd *Renderer) planeRow(p, r int) []byte {
 		}
 		if r >= logical {
 			r = logical - 1
+		}
+		if n&(n-1) == 0 {
+			return plane[r&(n-1)]
 		}
 		return plane[r%n]
 	}
@@ -497,7 +507,7 @@ func (rd *Renderer) replicateRow(out, yData, cbRow, crRow []byte, hRatio int) {
 			last = dw - 1
 		}
 	}
-	if !rd.hasYCCTables() {
+	if !rd.hasYCC {
 		px := 0
 		oi := 0
 		for c := 0; px < width; c++ {
@@ -519,78 +529,108 @@ func (rd *Renderer) replicateRow(out, yData, cbRow, crRow []byte, hRatio int) {
 		return
 	}
 	t := rd.tables
-	crR, cbB, cbG, crG := t.CrR, t.CbB, t.CbG, t.CrG
-	clamp := rd.clamp
-	_, _, _, _ = crR[255], cbB[255], cbG[255], crG[255]
 	yData = yData[:width]
 	out = out[:width*3]
 
-	// Specialized 1:1 path (4:4:4 and IJG 9f scaled-IDCT 4:2:0).
-	if hRatio == 1 && last >= width-1 {
-		cb := cbRow[:width]
-		cr := crRow[:width]
-		oi := 0
-		for px := 0; px < width; px++ {
-			y := int(yData[px]) + rlColorOffset
-			cbv := cb[px]
-			crv := cr[px]
-			out[oi] = clamp[y+crR[crv]]
-			out[oi+1] = clamp[y+((cbG[cbv]+crG[crv])>>16)]
-			out[oi+2] = clamp[y+cbB[cbv]]
-			oi += 3
+	// Fast compact-array path (all colorconv.NewTables* instances).
+	if t.HasYCC {
+		crR, cbB, cbG, crG := &t.CrRArr, &t.CbBArr, &t.CbGArr, &t.CrGArr
+
+		// Specialized 1:1 path (4:4:4 and IJG 9f scaled-IDCT 4:2:0) with zero per-pixel BCE.
+		if hRatio == 1 && last >= width-1 {
+			cb := cbRow[:width]
+			cr := crRow[:width]
+			o := out
+			for px := 0; px < len(yData) && len(o) >= 3; px++ {
+				y := int(yData[px]) + rlColorOffset
+				cbv := cb[px]
+				crv := cr[px]
+				o[0] = sharedClamp[uint(y+int(crR[crv]))&2047]
+				o[1] = sharedClamp[uint(y+int((cbG[cbv]+crG[crv])>>16))&2047]
+				o[2] = sharedClamp[uint(y+int(cbB[cbv]))&2047]
+				o = o[3:]
+			}
+			return
+		}
+
+		// Specialized 2:1 path (4:2:0 / 4:2:2 nearest-neighbor upsampling) with zero per-pixel BCE.
+		if hRatio == 2 {
+			pairs := width >> 1
+			if pairs > 0 && last >= pairs-1 {
+				cb := cbRow[:pairs]
+				cr := crRow[:pairs]
+				y := yData[:pairs*2]
+				o := out[:pairs*6]
+				for c := 0; c < len(cb) && len(y) >= 2 && len(o) >= 6; c++ {
+					cbv := cb[c]
+					crv := cr[c]
+					rOff := int(crR[crv]) + rlColorOffset
+					gOff := int((cbG[cbv]+crG[crv])>>16) + rlColorOffset
+					bOff := int(cbB[cbv]) + rlColorOffset
+					y0 := int(y[0])
+					y1 := int(y[1])
+					o[0] = sharedClamp[uint(y0+rOff)&2047]
+					o[1] = sharedClamp[uint(y0+gOff)&2047]
+					o[2] = sharedClamp[uint(y0+bOff)&2047]
+					o[3] = sharedClamp[uint(y1+rOff)&2047]
+					o[4] = sharedClamp[uint(y1+gOff)&2047]
+					o[5] = sharedClamp[uint(y1+bOff)&2047]
+					y = y[2:]
+					o = o[6:]
+				}
+				if pairs*2 < width {
+					cc := pairs
+					if cc > last {
+						cc = last
+					}
+					cbv := cbRow[cc]
+					crv := crRow[cc]
+					yv := int(yData[pairs*2]) + rlColorOffset
+					oi := pairs * 6
+					out[oi] = sharedClamp[uint(yv+int(crR[crv]))&2047]
+					out[oi+1] = sharedClamp[uint(yv+int((cbG[cbv]+crG[crv])>>16))&2047]
+					out[oi+2] = sharedClamp[uint(yv+int(cbB[cbv]))&2047]
+				}
+				return
+			}
+		}
+
+		px := 0
+		o := out
+		for c := 0; px < width; c++ {
+			cc := c
+			if cc > last {
+				cc = last
+			}
+			cbv, crv := cbRow[cc], crRow[cc]
+			rOff := int(crR[crv]) + rlColorOffset
+			gOff := int((cbG[cbv]+crG[crv])>>16) + rlColorOffset
+			bOff := int(cbB[cbv]) + rlColorOffset
+			end := px + hRatio
+			if end > width {
+				end = width
+			}
+			for ; px < end && len(o) >= 3; px++ {
+				yv := int(yData[px])
+				o[0] = sharedClamp[uint(yv+rOff)&2047]
+				o[1] = sharedClamp[uint(yv+gOff)&2047]
+				o[2] = sharedClamp[uint(yv+bOff)&2047]
+				o = o[3:]
+			}
 		}
 		return
 	}
 
-	// Specialized 2:1 path (4:2:0 / 4:2:2 nearest-neighbor upsampling).
-	if hRatio == 2 {
-		pairs := width >> 1
-		if pairs > 0 && last >= pairs-1 {
-			cb := cbRow[:pairs]
-			cr := crRow[:pairs]
-			oi := 0
-			px := 0
-			for c := 0; c < pairs; c++ {
-				cbv := cb[c]
-				crv := cr[c]
-				rOff := crR[crv] + rlColorOffset
-				gOff := ((cbG[cbv] + crG[crv]) >> 16) + rlColorOffset
-				bOff := cbB[cbv] + rlColorOffset
-				y0 := int(yData[px])
-				y1 := int(yData[px+1])
-				out[oi] = clamp[y0+rOff]
-				out[oi+1] = clamp[y0+gOff]
-				out[oi+2] = clamp[y0+bOff]
-				out[oi+3] = clamp[y1+rOff]
-				out[oi+4] = clamp[y1+gOff]
-				out[oi+5] = clamp[y1+bOff]
-				px += 2
-				oi += 6
-			}
-			if px < width {
-				cc := pairs
-				if cc > last {
-					cc = last
-				}
-				cbv := cbRow[cc]
-				crv := crRow[cc]
-				y := int(yData[px]) + rlColorOffset
-				out[oi] = clamp[y+crR[crv]]
-				out[oi+1] = clamp[y+((cbG[cbv]+crG[crv])>>16)]
-				out[oi+2] = clamp[y+cbB[cbv]]
-			}
-			return
-		}
-	}
-
+	crR, cbB, cbG, crG := t.CrR, t.CbB, t.CbG, t.CrG
+	_, _, _, _ = crR[255], cbB[255], cbG[255], crG[255]
 	px := 0
-	oi := 0
+	o := out
 	for c := 0; px < width; c++ {
 		cc := c
 		if cc > last {
 			cc = last
 		}
-		cb, cr := int(cbRow[cc]), int(crRow[cc])
+		cb, cr := cbRow[cc], crRow[cc]
 		rOff := crR[cr] + rlColorOffset
 		gOff := ((cbG[cb] + crG[cr]) >> 16) + rlColorOffset
 		bOff := cbB[cb] + rlColorOffset
@@ -598,12 +638,12 @@ func (rd *Renderer) replicateRow(out, yData, cbRow, crRow []byte, hRatio int) {
 		if end > width {
 			end = width
 		}
-		for ; px < end; px++ {
-			y := int(yData[px])
-			out[oi] = clamp[y+rOff]
-			out[oi+1] = clamp[y+gOff]
-			out[oi+2] = clamp[y+bOff]
-			oi += 3
+		for ; px < end && len(o) >= 3; px++ {
+			yv := int(yData[px])
+			o[0] = sharedClamp[uint(yv+rOff)&2047]
+			o[1] = sharedClamp[uint(yv+gOff)&2047]
+			o[2] = sharedClamp[uint(yv+bOff)&2047]
+			o = o[3:]
 		}
 	}
 }
@@ -706,7 +746,12 @@ func (rd *Renderer) lumaRow() (yRow int, yData []byte) {
 		if yRow >= logical {
 			yRow = logical - 1
 		}
-		return yRow, rd.planes[0][yRow%len(rd.planes[0])]
+		plane := rd.planes[0]
+		n := len(plane)
+		if n&(n-1) == 0 {
+			return yRow, plane[yRow&(n-1)]
+		}
+		return yRow, plane[yRow%n]
 	}
 	if yRow >= len(rd.planes[0]) {
 		yRow = len(rd.planes[0]) - 1
@@ -742,14 +787,15 @@ func h2v2Row(dst []int, near, far []byte, srcLen int) {
 }
 
 // yccFancyH2V2ToRGB converts 2x2 subsampled YCbCr to RGB with the libjpeg h2v2
-// "fancy" triangle filter.
+// "fancy" triangle filter in a single fused pass without intermediate []int
+// scratch buffers or per-pixel bounds checks.
 func (rd *Renderer) yccFancyH2V2ToRGB(out []byte) {
 	width := rd.cfg.OutputWidth
 	yRow, yData := rd.lumaRow()
 	if width <= 0 || len(yData) < width || len(out)/3 < width || len(rd.cfg.CompInfo) < 3 {
 		return
 	}
-	c := yRow / 2
+	c := yRow >> 1
 	far := c - 1
 	if yRow&1 == 1 {
 		far = c + 1
@@ -760,10 +806,142 @@ func (rd *Renderer) yccFancyH2V2ToRGB(out []byte) {
 	if srcLen <= 0 {
 		return
 	}
-	cbUp, crUp := rd.scratchChroma(2 * srcLen)
-	h2v2Row(cbUp, cbNear, cbFar, srcLen)
-	h2v2Row(crUp, crNear, crFar, srcLen)
-	rd.emitUpsampled(out, yData, cbUp, crUp)
+	if rd.tables == nil || !rd.tables.HasYCC {
+		cbUp, crUp := rd.scratchChroma(2 * srcLen)
+		h2v2Row(cbUp, cbNear, cbFar, srcLen)
+		h2v2Row(crUp, crNear, crFar, srcLen)
+		rd.emitUpsampled(out, yData, cbUp, crUp)
+		return
+	}
+
+	t := rd.tables
+	crR, cbB, cbG, crG := &t.CrRArr, &t.CbBArr, &t.CbGArr, &t.CrGArr
+	yData = yData[:width]
+	out = out[:width*3]
+
+	cbThis := int(cbNear[0])*3 + int(cbFar[0])
+	crThis := int(crNear[0])*3 + int(crFar[0])
+	cbNext, crNext := cbThis, crThis
+	if srcLen > 1 {
+		cbNext = int(cbNear[1])*3 + int(cbFar[1])
+		crNext = int(crNear[1])*3 + int(crFar[1])
+	}
+
+	// Column 0 (left boundary: (this*4 + 8) >> 4).
+	cb0 := byte((cbThis*4 + 8) >> 4)
+	cr0 := byte((crThis*4 + 8) >> 4)
+	y0 := int(yData[0]) + rlColorOffset
+	out[0] = sharedClamp[uint(y0+int(crR[cr0]))&2047]
+	out[1] = sharedClamp[uint(y0+int((cbG[cb0]+crG[cr0])>>16))&2047]
+	out[2] = sharedClamp[uint(y0+int(cbB[cb0]))&2047]
+	if width == 1 {
+		return
+	}
+
+	// Column 1 ((this*3 + next + 7) >> 4).
+	cb1 := byte((cbThis*3 + cbNext + 7) >> 4)
+	cr1 := byte((crThis*3 + crNext + 7) >> 4)
+	y1 := int(yData[1]) + rlColorOffset
+	out[3] = sharedClamp[uint(y1+int(crR[cr1]))&2047]
+	out[4] = sharedClamp[uint(y1+int((cbG[cb1]+crG[cr1])>>16))&2047]
+	out[5] = sharedClamp[uint(y1+int(cbB[cb1]))&2047]
+	if width == 2 {
+		return
+	}
+
+	if srcLen == 1 {
+		rOff := int(crR[cr1]) + rlColorOffset
+		gOff := int((cbG[cb1]+crG[cr1])>>16) + rlColorOffset
+		bOff := int(cbB[cb1]) + rlColorOffset
+		o := out[6:]
+		for col := 2; col < len(yData) && len(o) >= 3; col++ {
+			yv := int(yData[col])
+			o[0] = sharedClamp[uint(yv+rOff)&2047]
+			o[1] = sharedClamp[uint(yv+gOff)&2047]
+			o[2] = sharedClamp[uint(yv+bOff)&2047]
+			o = o[3:]
+		}
+		return
+	}
+
+	cbLast, cbThis := cbThis, cbNext
+	crLast, crThis := crThis, crNext
+
+	interiorEnd := srcLen - 1
+	if halfW := width >> 1; halfW < interiorEnd {
+		interiorEnd = halfW
+	}
+	if interiorEnd > 1 {
+		cbN := cbNear[2 : interiorEnd+1]
+		cbF := cbFar[2 : interiorEnd+1]
+		crN := crNear[2 : interiorEnd+1]
+		crF := crFar[2 : interiorEnd+1]
+		_ = cbF[len(cbN)-1]
+		_ = crN[len(cbN)-1]
+		_ = crF[len(cbN)-1]
+		y := yData[2 : interiorEnd*2]
+		o := out[6 : interiorEnd*6]
+		for i := 0; i < len(cbN) && len(y) >= 2 && len(o) >= 6; i++ {
+			cbNext = int(cbN[i])*3 + int(cbF[i])
+			crNext = int(crN[i])*3 + int(crF[i])
+			c0b := byte((cbThis*3 + cbLast + 8) >> 4)
+			c0r := byte((crThis*3 + crLast + 8) >> 4)
+			c1b := byte((cbThis*3 + cbNext + 7) >> 4)
+			c1r := byte((crThis*3 + crNext + 7) >> 4)
+			cbLast, cbThis = cbThis, cbNext
+			crLast, crThis = crThis, crNext
+
+			ya := int(y[0]) + rlColorOffset
+			o[0] = sharedClamp[uint(ya+int(crR[c0r]))&2047]
+			o[1] = sharedClamp[uint(ya+int((cbG[c0b]+crG[c0r])>>16))&2047]
+			o[2] = sharedClamp[uint(ya+int(cbB[c0b]))&2047]
+
+			yb := int(y[1]) + rlColorOffset
+			o[3] = sharedClamp[uint(yb+int(crR[c1r]))&2047]
+			o[4] = sharedClamp[uint(yb+int((cbG[c1b]+crG[c1r])>>16))&2047]
+			o[5] = sharedClamp[uint(yb+int(cbB[c1b]))&2047]
+
+			y = y[2:]
+			o = o[6:]
+		}
+	}
+
+	col := interiorEnd * 2
+	if col < 2 {
+		col = 2
+	}
+	if col >= width {
+		return
+	}
+
+	// Emit the even pixel of chroma column interiorEnd (either odd-width interior
+	// pixel or the 2*(srcLen-1) right-boundary pixel). Both use (this*3+last+8)>>4.
+	cEvenB := byte((cbThis*3 + cbLast + 8) >> 4)
+	cEvenR := byte((crThis*3 + crLast + 8) >> 4)
+	ye := int(yData[col]) + rlColorOffset
+	oi := col * 3
+	out[oi] = sharedClamp[uint(ye+int(crR[cEvenR]))&2047]
+	out[oi+1] = sharedClamp[uint(ye+int((cbG[cEvenB]+crG[cEvenR])>>16))&2047]
+	out[oi+2] = sharedClamp[uint(ye+int(cbB[cEvenB]))&2047]
+	col++
+	if col >= width {
+		return
+	}
+
+	// Rightmost pixel (2*srcLen - 1) and any trailing pixels if chroma is short.
+	cOddB := byte((cbThis*4 + 7) >> 4)
+	cOddR := byte((crThis*4 + 7) >> 4)
+	rOff := int(crR[cOddR]) + rlColorOffset
+	gOff := int((cbG[cOddB]+crG[cOddR])>>16) + rlColorOffset
+	bOff := int(cbB[cOddB]) + rlColorOffset
+	o := out[col*3:]
+	for ; col < len(yData) && len(o) >= 3; col++ {
+		yv := int(yData[col])
+		o[0] = sharedClamp[uint(yv+rOff)&2047]
+		o[1] = sharedClamp[uint(yv+gOff)&2047]
+		o[2] = sharedClamp[uint(yv+bOff)&2047]
+		o = o[3:]
+	}
 }
 
 // h2v1Row doubles one chroma row with the triangle filter of
@@ -789,7 +967,7 @@ func h2v1Row(dst []int, src []byte, srcLen int) {
 }
 
 // yccFancyH2V1ToRGB converts horizontally 2x subsampled YCbCr (4:2:2) with the
-// libjpeg h2v1 fancy filter.
+// libjpeg h2v1 fancy filter in a single fused pass.
 func (rd *Renderer) yccFancyH2V1ToRGB(out []byte) {
 	width := rd.cfg.OutputWidth
 	yRow, yData := rd.lumaRow()
@@ -801,10 +979,118 @@ func (rd *Renderer) yccFancyH2V1ToRGB(out []byte) {
 	if srcLen <= 0 {
 		return
 	}
-	cbUp, crUp := rd.scratchChroma(2 * srcLen)
-	h2v1Row(cbUp, cbRow, srcLen)
-	h2v1Row(crUp, crRow, srcLen)
-	rd.emitUpsampled(out, yData, cbUp, crUp)
+	if rd.tables == nil || !rd.tables.HasYCC {
+		cbUp, crUp := rd.scratchChroma(2 * srcLen)
+		h2v1Row(cbUp, cbRow, srcLen)
+		h2v1Row(crUp, crRow, srcLen)
+		rd.emitUpsampled(out, yData, cbUp, crUp)
+		return
+	}
+
+	t := rd.tables
+	crR, cbB, cbG, crG := &t.CrRArr, &t.CbBArr, &t.CbGArr, &t.CrGArr
+	yData = yData[:width]
+	out = out[:width*3]
+
+	cb0, cr0 := cbRow[0], crRow[0]
+	y0 := int(yData[0]) + rlColorOffset
+	out[0] = sharedClamp[uint(y0+int(crR[cr0]))&2047]
+	out[1] = sharedClamp[uint(y0+int((cbG[cb0]+crG[cr0])>>16))&2047]
+	out[2] = sharedClamp[uint(y0+int(cbB[cb0]))&2047]
+	if width == 1 {
+		return
+	}
+
+	cb1, cr1 := cb0, cr0
+	if srcLen > 1 {
+		cb1 = byte((int(cb0)*3 + int(cbRow[1]) + 2) >> 2)
+		cr1 = byte((int(cr0)*3 + int(crRow[1]) + 2) >> 2)
+	}
+	y1 := int(yData[1]) + rlColorOffset
+	out[3] = sharedClamp[uint(y1+int(crR[cr1]))&2047]
+	out[4] = sharedClamp[uint(y1+int((cbG[cb1]+crG[cr1])>>16))&2047]
+	out[5] = sharedClamp[uint(y1+int(cbB[cb1]))&2047]
+	if width == 2 {
+		return
+	}
+
+	if srcLen == 1 {
+		rOff := int(crR[cr1]) + rlColorOffset
+		gOff := int((cbG[cb1]+crG[cr1])>>16) + rlColorOffset
+		bOff := int(cbB[cb1]) + rlColorOffset
+		o := out[6:]
+		for col := 2; col < len(yData) && len(o) >= 3; col++ {
+			yv := int(yData[col])
+			o[0] = sharedClamp[uint(yv+rOff)&2047]
+			o[1] = sharedClamp[uint(yv+gOff)&2047]
+			o[2] = sharedClamp[uint(yv+bOff)&2047]
+			o = o[3:]
+		}
+		return
+	}
+
+	interiorEnd := srcLen - 1
+	if halfW := width >> 1; halfW < interiorEnd {
+		interiorEnd = halfW
+	}
+	if interiorEnd > 1 {
+		cbSlice := cbRow[:interiorEnd+1]
+		crSlice := crRow[:interiorEnd+1]
+		y := yData[2 : interiorEnd*2]
+		o := out[6 : interiorEnd*6]
+		for c := 1; c < interiorEnd && len(y) >= 2 && len(o) >= 6; c++ {
+			cb3 := int(cbSlice[c]) * 3
+			cr3 := int(crSlice[c]) * 3
+			c0b := byte((cb3 + int(cbSlice[c-1]) + 1) >> 2)
+			c0r := byte((cr3 + int(crSlice[c-1]) + 1) >> 2)
+			c1b := byte((cb3 + int(cbSlice[c+1]) + 2) >> 2)
+			c1r := byte((cr3 + int(crSlice[c+1]) + 2) >> 2)
+
+			ya := int(y[0]) + rlColorOffset
+			o[0] = sharedClamp[uint(ya+int(crR[c0r]))&2047]
+			o[1] = sharedClamp[uint(ya+int((cbG[c0b]+crG[c0r])>>16))&2047]
+			o[2] = sharedClamp[uint(ya+int(cbB[c0b]))&2047]
+
+			yb := int(y[1]) + rlColorOffset
+			o[3] = sharedClamp[uint(yb+int(crR[c1r]))&2047]
+			o[4] = sharedClamp[uint(yb+int((cbG[c1b]+crG[c1r])>>16))&2047]
+			o[5] = sharedClamp[uint(yb+int(cbB[c1b]))&2047]
+
+			y = y[2:]
+			o = o[6:]
+		}
+	}
+
+	col := interiorEnd * 2
+	if col < 2 {
+		col = 2
+	}
+	if col >= width {
+		return
+	}
+	cEvenB := byte((int(cbRow[interiorEnd])*3 + int(cbRow[interiorEnd-1]) + 1) >> 2)
+	cEvenR := byte((int(crRow[interiorEnd])*3 + int(crRow[interiorEnd-1]) + 1) >> 2)
+	ye := int(yData[col]) + rlColorOffset
+	oi := col * 3
+	out[oi] = sharedClamp[uint(ye+int(crR[cEvenR]))&2047]
+	out[oi+1] = sharedClamp[uint(ye+int((cbG[cEvenB]+crG[cEvenR])>>16))&2047]
+	out[oi+2] = sharedClamp[uint(ye+int(cbB[cEvenB]))&2047]
+	col++
+	if col >= width {
+		return
+	}
+	cOddB, cOddR := cbRow[srcLen-1], crRow[srcLen-1]
+	rOff := int(crR[cOddR]) + rlColorOffset
+	gOff := int((cbG[cOddB]+crG[cOddR])>>16) + rlColorOffset
+	bOff := int(cbB[cOddB]) + rlColorOffset
+	o := out[col*3:]
+	for ; col < len(yData) && len(o) >= 3; col++ {
+		yv := int(yData[col])
+		o[0] = sharedClamp[uint(yv+rOff)&2047]
+		o[1] = sharedClamp[uint(yv+gOff)&2047]
+		o[2] = sharedClamp[uint(yv+bOff)&2047]
+		o = o[3:]
+	}
 }
 
 // h1v2Row applies the vertical triangle filter of h1v2_fancy_upsample:
@@ -817,14 +1103,14 @@ func h1v2Row(dst []int, near, far []byte, n, bias int) {
 }
 
 // yccFancyH1V2ToRGB converts vertically 2x subsampled YCbCr (4:4:0) with the
-// libjpeg-turbo h1v2 fancy filter.
+// libjpeg-turbo h1v2 fancy filter in a single fused pass.
 func (rd *Renderer) yccFancyH1V2ToRGB(out []byte) {
 	width := rd.cfg.OutputWidth
 	yRow, yData := rd.lumaRow()
 	if width <= 0 || len(yData) < width || len(out)/3 < width || len(rd.cfg.CompInfo) < 3 {
 		return
 	}
-	c := yRow / 2
+	c := yRow >> 1
 	far, bias := c-1, 1
 	if yRow&1 == 1 {
 		far, bias = c+1, 2
@@ -835,10 +1121,51 @@ func (rd *Renderer) yccFancyH1V2ToRGB(out []byte) {
 	if n <= 0 {
 		return
 	}
-	cbUp, crUp := rd.scratchChroma(n)
-	h1v2Row(cbUp, cbNear, cbFar, n, bias)
-	h1v2Row(crUp, crNear, crFar, n, bias)
-	rd.emitUpsampled(out, yData, cbUp, crUp)
+	if rd.tables == nil || !rd.tables.HasYCC {
+		cbUp, crUp := rd.scratchChroma(n)
+		h1v2Row(cbUp, cbNear, cbFar, n, bias)
+		h1v2Row(crUp, crNear, crFar, n, bias)
+		rd.emitUpsampled(out, yData, cbUp, crUp)
+		return
+	}
+
+	t := rd.tables
+	crR, cbB, cbG, crG := &t.CrRArr, &t.CbBArr, &t.CbGArr, &t.CrGArr
+	yData = yData[:width]
+	out = out[:width*3]
+	limit := n
+	if width < limit {
+		limit = width
+	}
+	cbN, cbF := cbNear[:limit], cbFar[:limit]
+	crN, crF := crNear[:limit], crFar[:limit]
+	_ = cbF[limit-1]
+	_ = crN[limit-1]
+	_ = crF[limit-1]
+	o := out
+	for col := 0; col < limit && len(o) >= 3; col++ {
+		cbv := byte((int(cbN[col])*3 + int(cbF[col]) + bias) >> 2)
+		crv := byte((int(crN[col])*3 + int(crF[col]) + bias) >> 2)
+		yv := int(yData[col]) + rlColorOffset
+		o[0] = sharedClamp[uint(yv+int(crR[crv]))&2047]
+		o[1] = sharedClamp[uint(yv+int((cbG[cbv]+crG[crv])>>16))&2047]
+		o[2] = sharedClamp[uint(yv+int(cbB[cbv]))&2047]
+		o = o[3:]
+	}
+	if limit < width {
+		cbLast := byte((int(cbNear[n-1])*3 + int(cbFar[n-1]) + bias) >> 2)
+		crLast := byte((int(crNear[n-1])*3 + int(crFar[n-1]) + bias) >> 2)
+		rOff := int(crR[crLast]) + rlColorOffset
+		gOff := int((cbG[cbLast]+crG[crLast])>>16) + rlColorOffset
+		bOff := int(cbB[cbLast]) + rlColorOffset
+		for col := limit; col < len(yData) && len(o) >= 3; col++ {
+			yv := int(yData[col])
+			o[0] = sharedClamp[uint(yv+rOff)&2047]
+			o[1] = sharedClamp[uint(yv+gOff)&2047]
+			o[2] = sharedClamp[uint(yv+bOff)&2047]
+			o = o[3:]
+		}
+	}
 }
 
 func (rd *Renderer) upsampleAndConvert4(outputRow []byte) {

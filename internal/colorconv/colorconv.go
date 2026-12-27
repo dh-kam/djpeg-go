@@ -31,6 +31,13 @@ func fix(x float64) int32 {
 type Tables struct {
 	CrR, CbB, CrG, CbG []int
 
+	// Compact fixed-size copies for zero-BCE L1-friendly inner loops.
+	CrRArr [256]int16
+	CbBArr [256]int16
+	CrGArr [256]int32
+	CbGArr [256]int32
+	HasYCC bool
+
 	// RGB to luma: Y = (RY[R] + GY[G] + BY[B]) >> 16 (BY includes rounding).
 	RY, GY, BY []int32
 
@@ -127,11 +134,20 @@ func (t *Tables) buildYCCTables() {
 	}
 	for i := 0; i <= domain.MaxJSample; i++ {
 		x := int32(i - domain.CenterJSample)
-		t.CrR[i] = int((fix(1.402)*x + oneHalf) >> scaleBits)
-		t.CbB[i] = int((fix(1.772)*x + oneHalf) >> scaleBits)
-		t.CrG[i] = int((-fix(crG)) * x)
-		t.CbG[i] = int((-fix(cbG))*x + oneHalf)
+		crR := (fix(1.402)*x + oneHalf) >> scaleBits
+		cbB := (fix(1.772)*x + oneHalf) >> scaleBits
+		crGVal := (-fix(crG)) * x
+		cbGVal := (-fix(cbG))*x + oneHalf
+		t.CrR[i] = int(crR)
+		t.CbB[i] = int(cbB)
+		t.CrG[i] = int(crGVal)
+		t.CbG[i] = int(cbGVal)
+		t.CrRArr[i] = int16(crR)
+		t.CbBArr[i] = int16(cbB)
+		t.CrGArr[i] = crGVal
+		t.CbGArr[i] = cbGVal
 	}
+	t.HasYCC = true
 }
 
 // buildBigGamutYCCTables builds the wide gamut (bg-sYCC) tables, which use
@@ -140,11 +156,20 @@ func (t *Tables) buildBigGamutYCCTables() {
 	t.alloc()
 	for i := 0; i <= domain.MaxJSample; i++ {
 		x := int32(i - domain.CenterJSample)
-		t.CrR[i] = int((fix(2.804)*x + oneHalf) >> scaleBits)
-		t.CbB[i] = int((fix(3.544)*x + oneHalf) >> scaleBits)
-		t.CrG[i] = int((-fix(1.428272572)) * x)
-		t.CbG[i] = int((-fix(0.688272572))*x + oneHalf)
+		crR := (fix(2.804)*x + oneHalf) >> scaleBits
+		cbB := (fix(3.544)*x + oneHalf) >> scaleBits
+		crGVal := (-fix(1.428272572)) * x
+		cbGVal := (-fix(0.688272572))*x + oneHalf
+		t.CrR[i] = int(crR)
+		t.CbB[i] = int(cbB)
+		t.CrG[i] = int(crGVal)
+		t.CbG[i] = int(cbGVal)
+		t.CrRArr[i] = int16(crR)
+		t.CbBArr[i] = int16(cbB)
+		t.CrGArr[i] = crGVal
+		t.CbGArr[i] = cbGVal
 	}
+	t.HasYCC = true
 }
 
 // buildRGBYTables builds the RGB to luma tables:

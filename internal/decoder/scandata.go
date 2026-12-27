@@ -2,6 +2,7 @@ package decoder
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"sync"
@@ -130,7 +131,10 @@ func (dec *Decoder) maxFillBytes() int64 {
 	return maxScanFillBytes
 }
 
-func (dec *Decoder) appendScanBytes(buf []byte, maxBytes int64, src ...byte) ([]byte, error) {
+func (dec *Decoder) appendScanSlice(buf []byte, maxBytes int64, src []byte) ([]byte, error) {
+	if len(src) == 0 {
+		return buf, nil
+	}
 	maxInt := int64(int(^uint(0) >> 1))
 	if int64(len(src)) > maxInt-int64(len(buf)) {
 		return nil, fmt.Errorf("%w: entropy stream exceeds maximum slice length", ErrMemoryLimitExceeded)
@@ -163,6 +167,20 @@ func (dec *Decoder) appendScanBytes(buf []byte, maxBytes int64, src ...byte) ([]
 	return append(buf, src...), nil
 }
 
+func (dec *Decoder) appendScanPair(buf []byte, maxBytes int64, b0, b1 byte) ([]byte, error) {
+	if maxBytes < 0 {
+		maxInt := int64(int(^uint(0) >> 1))
+		if int64(len(buf)) > maxInt-2 {
+			return nil, fmt.Errorf("%w: entropy stream exceeds maximum slice length", ErrMemoryLimitExceeded)
+		}
+		return append(buf, b0, b1), nil
+	}
+	var pair [2]byte
+	pair[0] = b0
+	pair[1] = b1
+	return dec.appendScanSlice(buf, maxBytes, pair[:])
+}
+
 func (dec *Decoder) readScanDataBuffered(br *bufio.Reader, buf []byte, maxBytes int64) ([]byte, error) {
 	maxFill := dec.maxFillBytes()
 	var skippedFF int64
@@ -170,75 +188,139 @@ func (dec *Decoder) readScanDataBuffered(br *bufio.Reader, buf []byte, maxBytes 
 		if err := dec.checkContext(); err != nil {
 			return nil, err
 		}
-		chunk, err := br.ReadSlice(0xFF)
-		if err == nil {
-			// chunk ends with 0xFF; everything before it contains no 0xFF.
-			if len(chunk) > 1 {
-				var aerr error
-				buf, aerr = dec.appendScanBytes(buf, maxBytes, chunk[:len(chunk)-1]...)
-				if aerr != nil {
-					return nil, aerr
-				}
-			}
-			next, berr := br.ReadByte()
-			if berr != nil {
-				if berr == io.EOF {
+		n := br.Buffered()
+		if n == 0 {
+			_, err := br.Peek(1)
+			n = br.Buffered()
+			if n == 0 {
+				if err == io.EOF {
 					return buf, nil
 				}
-				return nil, berr
+				return nil, err
 			}
-			for next == 0xFF {
+		}
+		avail, err := br.Peek(n)
+		if len(avail) == 0 {
+			if err == io.EOF {
+				return buf, nil
+			}
+			return nil, err
+		}
+
+		pos := 0
+		for pos < len(avail) {
+			idx := bytes.IndexByte(avail[pos:], 0xFF)
+			if idx < 0 {
+				var aerr error
+				buf, aerr = dec.appendScanSlice(buf, maxBytes, avail[pos:])
+				if aerr != nil {
+					_, _ = br.Discard(pos)
+					return nil, aerr
+				}
+				pos = len(avail)
+				break
+			}
+			if idx > 0 {
+				var aerr error
+				buf, aerr = dec.appendScanSlice(buf, maxBytes, avail[pos:pos+idx])
+				if aerr != nil {
+					_, _ = br.Discard(pos)
+					return nil, aerr
+				}
+				pos += idx
+			}
+			pos++ // consume the 0xFF
+
+			for pos < len(avail) && avail[pos] == 0xFF {
+				pos++
 				skippedFF++
 				if skippedFF&255 == 0 {
 					if cerr := dec.checkContext(); cerr != nil {
+						_, _ = br.Discard(pos)
 						return nil, cerr
 					}
 				}
 				if skippedFF > maxFill {
+					_, _ = br.Discard(pos)
 					return nil, fmt.Errorf("%w: excessive 0xFF fill bytes in entropy stream", ErrMemoryLimitExceeded)
 				}
-				next, berr = br.ReadByte()
+			}
+
+			if pos == len(avail) {
+				// 0xFF sits right on the bufio window boundary; resolve via ReadByte.
+				_, _ = br.Discard(pos)
+				pos = 0
+				next, berr := br.ReadByte()
 				if berr != nil {
 					if berr == io.EOF {
 						return buf, nil
 					}
 					return nil, berr
 				}
+				for next == 0xFF {
+					skippedFF++
+					if skippedFF&255 == 0 {
+						if cerr := dec.checkContext(); cerr != nil {
+							return nil, cerr
+						}
+					}
+					if skippedFF > maxFill {
+						return nil, fmt.Errorf("%w: excessive 0xFF fill bytes in entropy stream", ErrMemoryLimitExceeded)
+					}
+					next, berr = br.ReadByte()
+					if berr != nil {
+						if berr == io.EOF {
+							return buf, nil
+						}
+						return nil, berr
+					}
+				}
+				switch {
+				case next == 0x00:
+					var aerr error
+					buf, aerr = dec.appendScanPair(buf, maxBytes, 0xFF, 0x00)
+					if aerr != nil {
+						return nil, aerr
+					}
+				case next >= markerRST0 && next <= markerRST7:
+					var aerr error
+					buf, aerr = dec.appendScanPair(buf, maxBytes, 0xFF, next)
+					if aerr != nil {
+						return nil, aerr
+					}
+				default:
+					dec.p.SetUnreadMarker(int(next))
+					return buf, nil
+				}
+				break
 			}
+
+			next := avail[pos]
+			pos++
 			switch {
 			case next == 0x00:
 				var aerr error
-				buf, aerr = dec.appendScanBytes(buf, maxBytes, 0xFF, 0x00)
+				buf, aerr = dec.appendScanPair(buf, maxBytes, 0xFF, 0x00)
 				if aerr != nil {
+					_, _ = br.Discard(pos)
 					return nil, aerr
 				}
 			case next >= markerRST0 && next <= markerRST7:
 				var aerr error
-				buf, aerr = dec.appendScanBytes(buf, maxBytes, 0xFF, next)
+				buf, aerr = dec.appendScanPair(buf, maxBytes, 0xFF, next)
 				if aerr != nil {
+					_, _ = br.Discard(pos)
 					return nil, aerr
 				}
 			default:
+				_, _ = br.Discard(pos)
 				dec.p.SetUnreadMarker(int(next))
 				return buf, nil
 			}
-			continue
 		}
-
-		if len(chunk) > 0 {
-			var aerr error
-			buf, aerr = dec.appendScanBytes(buf, maxBytes, chunk...)
-			if aerr != nil {
-				return nil, aerr
-			}
+		if pos > 0 {
+			_, _ = br.Discard(pos)
 		}
-		if err == bufio.ErrBufferFull {
-			continue
-		}
-		if err == io.EOF {
-			return buf, nil
-		}
-		return nil, err
 	}
 }
 
@@ -261,7 +343,7 @@ func (dec *Decoder) readScanDataUnbuffered(src io.Reader, buf []byte, maxBytes i
 		c := scratch[0]
 		if c != 0xFF {
 			var aerr error
-			buf, aerr = dec.appendScanBytes(buf, maxBytes, c)
+			buf, aerr = dec.appendScanSlice(buf, maxBytes, scratch[:])
 			if aerr != nil {
 				return nil, aerr
 			}
@@ -296,13 +378,13 @@ func (dec *Decoder) readScanDataUnbuffered(src io.Reader, buf []byte, maxBytes i
 		switch {
 		case next == 0x00:
 			var aerr error
-			buf, aerr = dec.appendScanBytes(buf, maxBytes, 0xFF, 0x00)
+			buf, aerr = dec.appendScanPair(buf, maxBytes, 0xFF, 0x00)
 			if aerr != nil {
 				return nil, aerr
 			}
 		case next >= markerRST0 && next <= markerRST7:
 			var aerr error
-			buf, aerr = dec.appendScanBytes(buf, maxBytes, 0xFF, next)
+			buf, aerr = dec.appendScanPair(buf, maxBytes, 0xFF, next)
 			if aerr != nil {
 				return nil, aerr
 			}

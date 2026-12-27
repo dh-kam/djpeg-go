@@ -59,6 +59,9 @@ func (mr *markerReader) readBytes(d *Decompressor, n int) ([]byte, error) {
 
 // readByte reads one byte from the source.
 func (mr *markerReader) readByte(d *Decompressor) (byte, error) {
+	if d.br != nil {
+		return d.br.ReadByte()
+	}
 	if d.Src == nil {
 		return 0, ErrBadState
 	}
@@ -68,6 +71,20 @@ func (mr *markerReader) readByte(d *Decompressor) (byte, error) {
 
 // readUint16 reads a big-endian uint16 from the source.
 func (mr *markerReader) readUint16(d *Decompressor) (uint16, error) {
+	if d.br != nil {
+		b0, err := d.br.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		b1, err := d.br.ReadByte()
+		if err != nil {
+			if err == io.EOF {
+				return 0, io.ErrUnexpectedEOF
+			}
+			return 0, err
+		}
+		return uint16(b0)<<8 | uint16(b1), nil
+	}
 	if d.Src == nil {
 		return 0, ErrBadState
 	}
@@ -87,6 +104,22 @@ func (mr *markerReader) skipBytes(d *Decompressor, n int64) error {
 		return ErrBadState
 	}
 	const chunk = 4096
+	if d.br != nil {
+		for n > 0 {
+			if err := d.checkContext(); err != nil {
+				return err
+			}
+			step := n
+			if step > chunk {
+				step = chunk
+			}
+			if _, err := d.br.Discard(int(step)); err != nil {
+				return err
+			}
+			n -= step
+		}
+		return nil
+	}
 	for n > 0 {
 		if err := d.checkContext(); err != nil {
 			return err
@@ -185,7 +218,13 @@ func getSOF(d *Decompressor, isBaseline, isProg, isArith bool) error {
 		return ErrComponentCount
 	}
 
-	compInfo := make([]ComponentInfo, numComp)
+	var compInfo []ComponentInfo
+	if numComp <= len(d.compInfoBuf) {
+		clear(d.compInfoBuf[:numComp])
+		compInfo = d.compInfoBuf[:numComp]
+	} else {
+		compInfo = make([]ComponentInfo, numComp)
+	}
 
 	for ci := 0; ci < numComp; ci++ {
 		c, err := mr.readByte(d)
@@ -383,9 +422,10 @@ func getDHT(d *Decompressor) error {
 	type stagedHuff struct {
 		ac  bool
 		idx int
-		tbl *domain.HuffTable
+		tbl domain.HuffTable
 	}
-	var staged []stagedHuff
+	var stagedBuf [8]stagedHuff
+	staged := stagedBuf[:0]
 
 	for length > 16 {
 		index, err := mr.readByte(d)
@@ -393,16 +433,29 @@ func getDHT(d *Decompressor) error {
 			return err
 		}
 
-		var bits [17]uint8
-		bits[0] = 0
-		count := 0
-		for i := 1; i <= 16; i++ {
-			b, err := mr.readByte(d)
-			if err != nil {
+		var tbl domain.HuffTable
+		if d.br != nil {
+			for i := 1; i <= 16; i++ {
+				b, err := d.br.ReadByte()
+				if err != nil {
+					return err
+				}
+				tbl.Bits[i] = b
+			}
+		} else {
+			if d.Src == nil {
+				return ErrBadState
+			}
+			if _, err := io.ReadFull(d.Src, tbl.Bits[1:17]); err != nil {
+				if err == io.ErrUnexpectedEOF {
+					return io.EOF
+				}
 				return err
 			}
-			bits[i] = b
-			count += int(b)
+		}
+		count := 0
+		for i := 1; i <= 16; i++ {
+			count += int(tbl.Bits[i])
 		}
 
 		length -= 1 + 16
@@ -411,13 +464,21 @@ func getDHT(d *Decompressor) error {
 			return ErrBadHuffTable
 		}
 
-		var huffval [256]uint8
-		for i := 0; i < count; i++ {
-			v, err := mr.readByte(d)
-			if err != nil {
+		if count > 0 {
+			if d.br != nil {
+				for i := 0; i < count; i++ {
+					v, err := d.br.ReadByte()
+					if err != nil {
+						return err
+					}
+					tbl.HuffVal[i] = v
+				}
+			} else if _, err := io.ReadFull(d.Src, tbl.HuffVal[:count]); err != nil {
+				if err == io.ErrUnexpectedEOF {
+					return io.EOF
+				}
 				return err
 			}
-			huffval[i] = v
 		}
 
 		length -= count
@@ -435,7 +496,7 @@ func getDHT(d *Decompressor) error {
 		staged = append(staged, stagedHuff{
 			ac:  ac,
 			idx: idx,
-			tbl: &domain.HuffTable{Bits: bits, HuffVal: huffval},
+			tbl: tbl,
 		})
 	}
 
@@ -444,11 +505,14 @@ func getDHT(d *Decompressor) error {
 	}
 
 	// Commit atomically only after the entire DHT segment validates cleanly.
-	for _, s := range staged {
+	for i := range staged {
+		s := &staged[i]
 		if s.ac {
-			d.ACHuffTbls[s.idx] = s.tbl
+			d.acHuffStorage[s.idx] = s.tbl
+			d.ACHuffTbls[s.idx] = &d.acHuffStorage[s.idx]
 		} else {
-			d.DCHuffTbls[s.idx] = s.tbl
+			d.dcHuffStorage[s.idx] = s.tbl
+			d.DCHuffTbls[s.idx] = &d.dcHuffStorage[s.idx]
 		}
 	}
 
@@ -470,9 +534,10 @@ func getDQT(d *Decompressor) error {
 
 	type stagedQuant struct {
 		idx int
-		qt  *domain.QuantTable
+		qt  domain.QuantTable
 	}
-	var staged []stagedQuant
+	var stagedBuf [domain.NumQuantTbls]stagedQuant
+	staged := stagedBuf[:0]
 
 	for length > 0 {
 		length--
@@ -500,22 +565,56 @@ func getDQT(d *Decompressor) error {
 			return ErrBadLength
 		}
 
-		// Stage into a fresh table so truncated or invalid DQT data never
+		// Stage into a stack table so truncated or invalid DQT data never
 		// corrupts an existing permanent quantization table.
-		qt := new(domain.QuantTable)
-		for i := 0; i < count; i++ {
-			if prec != 0 {
-				v, err := mr.readUint16(d)
-				if err != nil {
-					return err
+		var qt domain.QuantTable
+		if prec != 0 {
+			if d.br != nil {
+				for i := 0; i < count; i++ {
+					v, err := mr.readUint16(d)
+					if err != nil {
+						return err
+					}
+					qt.QuantVal[domain.NaturalOrder[i]] = v
 				}
-				qt.QuantVal[domain.NaturalOrder[i]] = v
 			} else {
-				v, err := mr.readByte(d)
-				if err != nil {
+				var raw [count * 2]byte
+				if d.Src == nil {
+					return ErrBadState
+				}
+				if nRead, err := io.ReadFull(d.Src, raw[:]); err != nil {
+					if err == io.ErrUnexpectedEOF && nRead%2 == 0 {
+						return io.EOF
+					}
 					return err
 				}
-				qt.QuantVal[domain.NaturalOrder[i]] = uint16(v)
+				for i := 0; i < count; i++ {
+					qt.QuantVal[domain.NaturalOrder[i]] = binary.BigEndian.Uint16(raw[i*2 : i*2+2])
+				}
+			}
+		} else {
+			if d.br != nil {
+				for i := 0; i < count; i++ {
+					v, err := d.br.ReadByte()
+					if err != nil {
+						return err
+					}
+					qt.QuantVal[domain.NaturalOrder[i]] = uint16(v)
+				}
+			} else {
+				var raw [count]byte
+				if d.Src == nil {
+					return ErrBadState
+				}
+				if _, err := io.ReadFull(d.Src, raw[:]); err != nil {
+					if err == io.ErrUnexpectedEOF {
+						return io.EOF
+					}
+					return err
+				}
+				for i := 0; i < count; i++ {
+					qt.QuantVal[domain.NaturalOrder[i]] = uint16(raw[i])
+				}
 			}
 		}
 		staged = append(staged, stagedQuant{idx: n, qt: qt})
@@ -527,8 +626,10 @@ func getDQT(d *Decompressor) error {
 	}
 
 	// Commit atomically only after the entire DQT segment validates cleanly.
-	for _, s := range staged {
-		d.QuantTbls[s.idx] = s.qt
+	for i := range staged {
+		s := &staged[i]
+		d.quantStorage[s.idx] = s.qt
+		d.QuantTbls[s.idx] = &d.quantStorage[s.idx]
 	}
 
 	return nil
@@ -628,9 +729,12 @@ func getLSE(d *Decompressor) error {
 		return ErrBadLength
 	}
 
-	// Read the LSE parameters
-	data, err := mr.readBytes(d, 22) // 24 - 2 (length field already read)
-	if err != nil {
+	// Read the LSE parameters directly into stack storage.
+	if d.Src == nil {
+		return ErrBadState
+	}
+	var data [22]byte
+	if _, err := io.ReadFull(d.Src, data[:]); err != nil {
 		return err
 	}
 
@@ -776,11 +880,12 @@ func getInterestingAppn(d *Decompressor) error {
 
 	var b [appNDataLen]byte
 	if numToRead > 0 {
-		data, err := mr.readBytes(d, int(numToRead))
-		if err != nil {
+		if d.Src == nil {
+			return ErrBadState
+		}
+		if _, err := io.ReadFull(d.Src, b[:numToRead]); err != nil {
 			return err
 		}
-		copy(b[:numToRead], data)
 	}
 	remaining := int32(length - int(numToRead))
 
@@ -1285,7 +1390,8 @@ func resetMarkerReader(d *Decompressor) {
 
 // initMarkerReader initializes the marker reader module.
 func initMarkerReader(d *Decompressor) {
-	mr := &markerReader{}
+	d.markerStorage = markerReader{}
+	mr := &d.markerStorage
 
 	d.marker = mr
 

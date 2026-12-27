@@ -15,11 +15,21 @@ import (
 	"runtime/pprof"
 	"strconv"
 	"strings"
+	"sync"
 
 	djpeg "github.com/dh-kam/djpeg-go"
 	"github.com/dh-kam/djpeg-go/internal/output"
 	"github.com/spf13/cobra"
 )
+
+const maxPooledCLIScanlineBytes = 256 * 1024
+
+var cliScanlinePool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 32*1024)
+		return &b
+	},
+}
 
 // Build metadata is set by release builds through -ldflags.
 var (
@@ -420,7 +430,7 @@ func NewRootCommand() *cobra.Command {
 			}
 
 			// Buffer output for performance
-			bufOut := bufio.NewWriter(outWriter)
+			bufOut := bufio.NewWriterSize(outWriter, 64*1024)
 			if err := Decompress(input, bufOut, opts); err != nil {
 				if lazyOut != nil {
 					lazyOut.Abort()
@@ -690,21 +700,59 @@ func Decompress(input io.Reader, out io.Writer, opts *Options) error {
 	}
 
 	// Read and write scanlines
-	scanline := make([]byte, rowStride)
-	scanlineRows := [][]byte{scanline}
+	batchRows := 1
+	if maxMemBytes == 0 && outputHeight > 1 {
+		batchRows = 16
+		if outputHeight < batchRows {
+			batchRows = outputHeight
+		}
+		if int64(batchRows) > maxInt/int64(rowStride) {
+			batchRows = 1
+		}
+	}
+	needBuf := batchRows * rowStride
+	var scanlineBuf []byte
+	if maxMemBytes == 0 && needBuf <= maxPooledCLIScanlineBytes {
+		bp := cliScanlinePool.Get().(*[]byte)
+		if cap(*bp) < needBuf {
+			*bp = make([]byte, needBuf)
+		} else {
+			*bp = (*bp)[:needBuf]
+			clear(*bp)
+		}
+		scanlineBuf = *bp
+		defer func() {
+			if cap(*bp) <= maxPooledCLIScanlineBytes {
+				*bp = (*bp)[:0]
+				cliScanlinePool.Put(bp)
+			}
+		}()
+	} else {
+		scanlineBuf = make([]byte, needBuf)
+	}
+	var scanlineRows [16][]byte
+	for i := 0; i < batchRows; i++ {
+		scanlineRows[i] = scanlineBuf[i*rowStride : (i+1)*rowStride]
+	}
 	rowsWritten := 0
-	for y := 0; y < outputHeight; y++ {
-		n, err := dec.ReadScanlines(scanlineRows)
+	for rowsWritten < outputHeight {
+		want := outputHeight - rowsWritten
+		if want > batchRows {
+			want = batchRows
+		}
+		n, err := dec.ReadScanlines(scanlineRows[:want])
 		if err != nil {
-			return fmt.Errorf("reading scanline %d: %w", y, err)
+			return fmt.Errorf("reading scanline %d: %w", rowsWritten, err)
 		}
 		if n == 0 {
 			break
 		}
-		if err := w.WriteScanline(scanline); err != nil {
-			return fmt.Errorf("writing scanline %d: %w", y, err)
+		for i := 0; i < n; i++ {
+			if err := w.WriteScanline(scanlineRows[i]); err != nil {
+				return fmt.Errorf("writing scanline %d: %w", rowsWritten+i, err)
+			}
 		}
-		rowsWritten++
+		rowsWritten += n
 	}
 	if rowsWritten != outputHeight {
 		return fmt.Errorf("%w: decoded %d scanlines, want %d", djpeg.ErrInvalidJPEG, rowsWritten, outputHeight)
@@ -909,22 +957,28 @@ func colorSpaceNeedsGIFPalette(colorSpace output.ColorSpace) bool {
 }
 
 func readDecodedRows(dec *djpeg.Decoder, outputHeight, rowStride int) ([][]byte, error) {
-	rows := make([][]byte, 0, outputHeight)
-	scanline := make([]byte, rowStride)
+	flat := make([]byte, outputHeight*rowStride)
+	rows := make([][]byte, outputHeight)
 	for y := 0; y < outputHeight; y++ {
-		n, err := dec.ReadScanlines([][]byte{scanline})
+		rows[y] = flat[y*rowStride : (y+1)*rowStride]
+	}
+	read := 0
+	for read < outputHeight {
+		step := outputHeight - read
+		if step > 16 {
+			step = 16
+		}
+		n, err := dec.ReadScanlines(rows[read : read+step])
 		if err != nil {
-			return nil, fmt.Errorf("reading scanline %d: %w", y, err)
+			return nil, fmt.Errorf("reading scanline %d: %w", read, err)
 		}
 		if n == 0 {
 			break
 		}
-		row := make([]byte, rowStride)
-		copy(row, scanline)
-		rows = append(rows, row)
+		read += n
 	}
-	if len(rows) != outputHeight {
-		return nil, fmt.Errorf("decoded %d scanlines, want %d", len(rows), outputHeight)
+	if read != outputHeight {
+		return nil, fmt.Errorf("decoded %d scanlines, want %d", read, outputHeight)
 	}
 	return rows, nil
 }
